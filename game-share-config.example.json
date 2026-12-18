@@ -1,0 +1,6 @@
+{
+  "default_target": "games",
+  "hosts": {"games": "192.168.1.100", "second": "gamebox.local"},
+  "presets": {"custom-game": [{"proto": "both", "port": 7777, "name": "Game"}]},
+  "profiles": {"Minecraft": {"preset": "minecraft-java"}, "Palworld": {"preset": "palworld", "target": "second"}}
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Stop expired game-share forwards
+After=tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/game-share expire
+TimeoutStartSec=120
+StateDirectory=game-share
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/game-share
+CapabilityBoundingSet=CAP_NET_ADMIN

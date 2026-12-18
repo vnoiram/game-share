@@ -1,0 +1,300 @@
+#!/bin/sh
+# game-share integration test in isolated network namespaces.
+#
+#   sudo sh tests/integration_netns.sh [path/to/game-share]
+#
+# Builds three namespaces (pi / lan / friend) joined by TUN pairs relayed in
+# userspace (no veth module needed); the Pi's TUN towards the friend is
+# named tailscale0, like the real Tailscale interface. Real nftables and real
+# TCP/UDP traffic are used; Tailscale itself is not (a stub prints the
+# Tailscale IP, and a systemctl stub reports the expire timer state).
+# game-share's state/config paths are redirected to a temp dir, so the
+# host's /var/lib/game-share, /etc/game-share and host network are not
+# touched. Needs root, iproute2 (ip, ss), nftables, python3.
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+GS=$(cd "$(dirname "${1:-$HERE/../game-share}")" && pwd)/$(basename "${1:-$HERE/../game-share}")
+[ "$(id -u)" = 0 ] || { echo "run as root (sudo)"; exit 2; }
+for c in ip nft python3; do
+  command -v "$c" >/dev/null 2>&1 || { echo "missing command: $c"; exit 2; }
+done
+[ -f "$GS" ] || { echo "game-share script not found: $GS"; exit 2; }
+
+P=gsit-pi-$$; L=gsit-lan-$$; F=gsit-fr-$$
+TS4=100.101.102.103; TS6=fd7a:115c:a1e0::1
+LANIP=192.168.77.10; PILAN=192.168.77.1
+WORK=$(mktemp -d /tmp/gs-it.XXXXXX)
+PIDS=''
+PASS=0; FAIL=0
+
+cleanup() {
+  for pid in $PIDS; do kill "$pid" 2>/dev/null || true; done
+  ip netns del "$P" 2>/dev/null || true
+  ip netns del "$L" 2>/dev/null || true
+  ip netns del "$F" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$WORK/state" "$WORK/etc" "$WORK/bin"
+echo up > "$WORK/ts_state"; echo active > "$WORK/timer_state"
+
+cat > "$WORK/bin/tailscale" <<EOF
+#!/bin/sh
+[ "\$(cat $WORK/ts_state)" = up ] || { echo "tailscaled not running (stub)" >&2; exit 1; }
+case "\$1" in
+  ip) echo $TS4 ;;
+  status) echo "$TS4 pi stub linux -" ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "$WORK/bin/systemctl" <<EOF
+#!/bin/sh
+case "\$1" in
+  is-active) cat $WORK/timer_state ;;
+  is-enabled) echo enabled ;;
+  show) echo success ;;
+esac
+EOF
+chmod 755 "$WORK/bin/tailscale" "$WORK/bin/systemctl"
+echo '{}' > "$WORK/etc/config.json"; chmod 600 "$WORK/etc/config.json"
+
+# Runs the real game-share main() with state/config paths and the two stubs
+# redirected; everything else (nft, ip, ss, sysctl) is the real tool.
+cat > "$WORK/gs.py" <<'EOF'
+import argparse, importlib.machinery, importlib.util, subprocess, sys
+from pathlib import Path
+gs_path, work = sys.argv[1], Path(sys.argv[2])
+sys.argv = ['game-share'] + sys.argv[3:]
+loader = importlib.machinery.SourceFileLoader('game_share', gs_path)
+spec = importlib.util.spec_from_loader('game_share', loader)
+g = importlib.util.module_from_spec(spec); loader.exec_module(g)
+g.DIR = work / 'state'; g.DB = g.DIR / 'rules.json'
+g.CONFIG = work / 'etc' / 'config.json'
+g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
+real = g.cmd_path
+g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl') else real(n)
+try:
+    sys.exit(g.main())
+except (ValueError, RuntimeError, OSError, IndexError, KeyError, TypeError, RecursionError,
+        subprocess.SubprocessError, argparse.ArgumentTypeError) as e:
+    sys.exit(f'Error: {e}')
+EOF
+
+# serve PROTO PORT TAG [v6] | probe PROTO HOST PORT | hold HOST PORT FLAG OUT
+# relay NS_A IF_A NS_B IF_B ...  (TUN pairs copied in both directions)
+cat > "$WORK/net.py" <<'EOF'
+import os, socket, sys, time
+cmd = sys.argv[1]
+if cmd == 'relay':
+    import ctypes, fcntl, select, struct
+    libc = ctypes.CDLL(None, use_errno=True)
+    def open_tun(nspath, name):
+        nsfd = os.open(nspath, os.O_RDONLY)
+        if libc.setns(nsfd, 0x40000000) != 0:  # CLONE_NEWNET
+            raise OSError(ctypes.get_errno(), 'setns ' + nspath)
+        os.close(nsfd)
+        fd = os.open('/dev/net/tun', os.O_RDWR)
+        fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH', name.encode(), 0x0001 | 0x1000))  # TUNSETIFF, IFF_TUN|IFF_NO_PI
+        return fd
+    args = sys.argv[2:]; peer = {}
+    for i in range(0, len(args), 4):
+        a = open_tun(args[i], args[i+1]); b = open_tun(args[i+2], args[i+3])
+        peer[a] = b; peer[b] = a
+    open(os.environ['GSIT_READY'], 'w').close()
+    while True:
+        for fd in select.select(list(peer), [], [])[0]:
+            try: os.write(peer[fd], os.read(fd, 65535))
+            except OSError: pass
+def reply_tag(tag, peer): return f'{tag}:{peer[0]}'.encode()
+if cmd == 'serve':
+    proto, port, tag = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+    fam = socket.AF_INET6 if len(sys.argv) > 5 else socket.AF_INET
+    kind = socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM
+    s = socket.socket(fam, kind)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if fam == socket.AF_INET6: s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    s.bind(('::' if fam == socket.AF_INET6 else '0.0.0.0', port))
+    if proto == 'udp':
+        while True:
+            data, peer = s.recvfrom(2048); s.sendto(reply_tag(tag, peer), peer)
+    s.listen(16)
+    while True:
+        c, peer = s.accept()
+        if os.fork() == 0:
+            s.close()
+            try:
+                while True:
+                    d = c.recv(2048)
+                    if not d: break
+                    c.sendall(reply_tag(tag, peer))
+            finally: os._exit(0)
+        c.close()
+elif cmd == 'probe':
+    proto, host, port = sys.argv[2], sys.argv[3], int(sys.argv[4])
+    fam = socket.AF_INET6 if ':' in host else socket.AF_INET
+    try:
+        s = socket.socket(fam, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
+        s.settimeout(1.5)
+        if proto == 'tcp':
+            s.connect((host, port)); s.sendall(b'hi'); print(s.recv(2048).decode())
+        else:
+            s.sendto(b'hi', (host, port)); print(s.recvfrom(2048)[0].decode())
+    except socket.timeout: print('TIMEOUT')
+    except ConnectionRefusedError: print('REFUSED')
+    except OSError as e: print('ERROR', e)
+elif cmd == 'hold':
+    host, port, flag, out = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
+    s = socket.create_connection((host, port), timeout=1.5); s.sendall(b'1')
+    first = s.recv(2048).decode()
+    while not os.path.exists(flag): time.sleep(0.05)
+    try: s.sendall(b'2'); second = s.recv(2048).decode() or 'CLOSED'
+    except socket.timeout: second = 'TIMEOUT'
+    except OSError as e: second = f'ERROR {e}'
+    open(out, 'w').write(f'{first}|{second}\n')
+EOF
+
+inp() { ip netns exec "$P" "$@"; }
+gs() { ip netns exec "$P" "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK" "$@"; }
+probe() { ip netns exec "$F" python3 -I "$WORK/net.py" probe "$@"; }
+ok() { PASS=$((PASS+1)); echo "  ok   $1"; }
+ng() { FAIL=$((FAIL+1)); echo "  FAIL $1 (got: $2)"; }
+expect6() { # like expect, but only when IPv6 works here
+  if [ $HAVE6 = 1 ]; then expect "$@"; else echo "  skip $1 (no IPv6)"; fi
+}
+expect() { # name actual pattern
+  case "$2" in $3) ok "$1" ;; *) ng "$1" "$2" ;; esac
+}
+run_ok() { # name cmd...
+  name=$1; shift
+  if out=$("$@" 2>&1); then ok "$name"; else ng "$name" "$(echo "$out" | tail -2 | tr '\n' ' ')"; fi
+}
+run_fail() { # name pattern cmd...
+  name=$1; pat=$2; shift 2
+  if out=$("$@" 2>&1); then ng "$name" "unexpected success"; else expect "$name" "$out" "*$pat*"; fi
+}
+kernel_line() { gs list 2>&1 | grep '^Kernel' || true; }
+
+echo "== setup namespaces"
+ip netns add "$P"; ip netns add "$L"; ip netns add "$F"
+GSIT_READY="$WORK/relay.ready" python3 -I "$WORK/net.py" relay \
+  "/run/netns/$P" tailscale0 "/run/netns/$F" ts-peer \
+  "/run/netns/$P" lan0 "/run/netns/$L" eth0 & PIDS="$PIDS $!"
+i=0; while [ ! -e "$WORK/relay.ready" ]; do
+  i=$((i+1)); [ $i -lt 100 ] || { echo "TUN relay did not start"; exit 1; }; sleep 0.05
+done
+for n in "$P" "$L" "$F"; do ip -n "$n" link set lo up; done
+ip -n "$P" addr add "$TS4/10" dev tailscale0
+HAVE6=1
+ip -n "$P" addr add "$TS6/64" dev tailscale0 nodad 2>/dev/null || HAVE6=0
+ip -n "$P" addr add "$PILAN/24" dev lan0
+ip -n "$F" addr add 100.64.0.2/10 dev ts-peer
+[ $HAVE6 = 0 ] || ip -n "$F" addr add fd7a:115c:a1e0::2/64 dev ts-peer nodad
+[ $HAVE6 = 1 ] || echo "  (IPv6 unavailable in this kernel: IPv6 checks are skipped)"
+ip -n "$L" addr add "$LANIP/24" dev eth0
+ip -n "$P" link set tailscale0 up; ip -n "$P" link set lan0 up
+ip -n "$F" link set ts-peer up; ip -n "$L" link set eth0 up
+inp sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+# The LAN host has no route to 100.64.0.0/10: replies only work via masquerade.
+
+ip netns exec "$L" python3 -I "$WORK/net.py" serve tcp 25565 lan & PIDS="$PIDS $!"
+ip netns exec "$L" python3 -I "$WORK/net.py" serve udp 2456 lan & PIDS="$PIDS $!"
+V6ARG=; [ $HAVE6 = 0 ] || V6ARG=v6
+ip netns exec "$P" python3 -I "$WORK/net.py" serve tcp 25565 pi $V6ARG & PIDS="$PIDS $!"
+ip netns exec "$P" python3 -I "$WORK/net.py" serve tcp 2222 pi $V6ARG & PIDS="$PIDS $!"
+sleep 0.5
+
+echo "== baseline (no game-share rules)"
+expect "friend reaches Pi-local tcp/25565 over IPv4" "$(probe tcp $TS4 25565)" "pi:*"
+expect6 "friend reaches Pi-local tcp/25565 over IPv6" "$(probe tcp $TS6 25565)" "pi:*"
+expect "doctor on fresh install" "$(gs doctor 2>&1 | tail -1)" "Doctor: OK"
+
+echo "== register OFF"
+run_ok "add tcp/25565 OFF" gs add tcp 25565 "$LANIP" --profile mc --off
+run_ok "add udp/2456 OFF" gs add udp 2456 "$LANIP" --profile val --off
+expect "OFF: Pi-local tcp/25565 blocked (IPv4 guard)" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect6 "OFF: Pi-local tcp/25565 blocked (IPv6 guard)" "$(probe tcp $TS6 25565)" "TIMEOUT"
+expect "unrelated Pi-local port still reachable" "$(probe tcp $TS4 2222)" "pi:*"
+expect "OFF: udp/2456 not forwarded" "$(probe udp $TS4 2456)" "TIMEOUT"
+
+echo "== ON forwards TCP/UDP with masquerade"
+run_ok "on --profile mc" gs on --profile mc
+expect "TCP forwarded to LAN host, source masqueraded" "$(probe tcp $TS4 25565)" "lan:$PILAN"
+run_ok "on --profile val" gs on --profile val
+expect "UDP forwarded to LAN host, source masqueraded" "$(probe udp $TS4 2456)" "lan:$PILAN"
+expect6 "IPv6 to forwarded port still blocked" "$(probe tcp $TS6 25565)" "TIMEOUT"
+expect "list: kernel matches" "$(kernel_line)" "*matching revision*"
+gs doctor >"$WORK/doctor.txt" 2>&1 || true
+expect "doctor warns about Pi-local listener overlap" "$(cat "$WORK/doctor.txt")" "*Local listener overlaps tcp/25565*"
+
+echo "== OFF cuts an established connection"
+rm -f "$WORK/flag"
+ip netns exec "$F" python3 -I "$WORK/net.py" hold $TS4 25565 "$WORK/flag" "$WORK/hold.txt" & HOLD=$!
+sleep 0.5
+run_ok "off --profile mc" gs off --profile mc
+touch "$WORK/flag"; wait "$HOLD" || true
+expect "established TCP: works before, cut after off" "$(cat "$WORK/hold.txt")" "lan:*|TIMEOUT"
+expect "new TCP after off blocked" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect "other profile (UDP) still forwarded" "$(probe udp $TS4 2456)" "lan:*"
+expect "doctor OK with only UDP ON" "$(gs doctor 2>&1 | tail -1)" "Doctor: OK"
+
+echo "== TTL"
+echo inactive > "$WORK/timer_state"
+run_fail "on --ttl refused while timer inactive" "expire.timer" gs on --profile mc --ttl 1h
+echo active > "$WORK/timer_state"
+run_ok "on --ttl 1h" gs on --profile mc --ttl 1h
+expect "TTL rule forwards" "$(probe tcp $TS4 25565)" "lan:*"
+python3 -I -c 'import json,sys
+p=sys.argv[1]; s=json.load(open(p))
+for r in s["rules"]:
+    if "expires" in r: r["expires"]=1
+json.dump(s,open(p,"w"))' "$WORK/state/rules.json"
+run_fail "on of a still-ON but elapsed rule needs --ttl/--no-ttl" "TTL already elapsed" gs on --profile mc
+gs expire >"$WORK/expire.txt" 2>&1 && ok "expire exits 0" || ng "expire exits 0" "$(cat "$WORK/expire.txt")"
+expect "normal expiry prints no mismatch warning" "$(grep -c mismatch "$WORK/expire.txt" || true)" "0"
+expect "expired TCP blocked" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect "permanent UDP untouched by expiry" "$(probe udp $TS4 2456)" "lan:*"
+expect "second expire tick is a no-op" "$(gs expire 2>&1 && echo rc=0 || echo rc=$?)" "*rc=0"
+
+echo "== reboot simulation (tables gone, permanent UDP saved ON)"
+inp nft delete table ip game_share_managed
+inp nft delete table ip6 game_share_managed
+expect "without table Pi-local tcp/25565 is exposed" "$(probe tcp $TS4 25565)" "pi:*"
+gs expire >/dev/null 2>&1 && ok "expire after reboot exits 0" || ng "expire after reboot exits 0" "rc!=0"
+expect "guard re-installed: Pi-local tcp/25565 blocked" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect6 "guard re-installed: IPv6 blocked" "$(probe tcp $TS6 25565)" "TIMEOUT"
+expect "permanent UDP not reopened by expire" "$(probe udp $TS4 2456)" "TIMEOUT"
+expect "list shows mismatch until apply" "$(kernel_line)" "*MISMATCH*"
+expect "next expire tick leaves guard alone" "$(gs expire 2>&1 && echo rc=0 || echo rc=$?)" "*rc=0"
+run_ok "apply" gs apply
+expect "UDP forwarded again after apply" "$(probe udp $TS4 2456)" "lan:*"
+
+echo "== Tailscale down: stopping still works"
+echo down > "$WORK/ts_state"
+run_fail "on refused while Tailscale is down" "tailscaled" gs on --profile mc --no-ttl
+run_ok "off --profile val with Tailscale down" gs off --profile val
+expect "UDP stopped" "$(probe udp $TS4 2456)" "TIMEOUT"
+echo up > "$WORK/ts_state"
+
+echo "== suspend / del / unreserve"
+run_ok "on --profile mc --no-ttl" gs on --profile mc --no-ttl
+run_ok "suspend" gs suspend
+expect "suspend stops TCP" "$(probe tcp $TS4 25565)" "TIMEOUT"
+run_ok "del all --yes" gs del all --yes
+expect "deleted rule's port stays guard-reserved" "$(probe tcp $TS4 25565)" "TIMEOUT"
+run_ok "unreserve tcp 25565 --yes" gs unreserve tcp 25565 --yes
+expect "unreserved: Pi-local tcp/25565 reachable again" "$(probe tcp $TS4 25565)" "pi:*"
+
+echo "== foreign table is never replaced"
+run_ok "unreserve udp 2456 --yes" gs unreserve udp 2456 --yes
+inp nft delete table ip game_share_managed
+inp nft delete table ip6 game_share_managed
+inp nft add table ip game_share_managed
+inp nft add chain ip game_share_managed somebody_elses
+run_fail "apply refuses foreign table" "refusing to replace" gs apply
+expect "foreign table left intact" "$(inp nft list table ip game_share_managed)" "*somebody_elses*"
+
+echo
+echo "passed: $PASS  failed: $FAIL"
+[ "$FAIL" -eq 0 ]

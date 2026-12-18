@@ -1,0 +1,640 @@
+import unittest, importlib.machinery, importlib.util, argparse, copy, tempfile, sys, io, json, subprocess, time
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+loader=importlib.machinery.SourceFileLoader('game_share',str(Path(__file__).with_name('game-share')))
+spec=importlib.util.spec_from_loader(loader.name,loader); g=importlib.util.module_from_spec(spec); loader.exec_module(g)
+# Never touch an installed game-share: on a Pi where it is already set up,
+# running this suite as root must not overwrite /var/lib/game-share or read
+# /etc/game-share. Every test sees private, empty paths instead.
+_ISOLATED=tempfile.TemporaryDirectory(prefix='game-share-test-')
+g.DIR=Path(_ISOLATED.name)/'state'; g.DB=g.DIR/'rules.json'
+g.CONFIG=Path(_ISOLATED.name)/'config.json'; g.PRESET_FILE=Path(_ISOLATED.name)/'game-presets.json'
+def live_for(s,ts):
+ # Realistic nft -j shape: both families, base-chain metadata, verdict exprs.
+ enabled=sum(len(g.keys(r)) for r in s['rules'] if r['enabled'])
+ reserved=len({tuple(x) for x in s['reserved']})
+ rev=g.fingerprint(s,ts)
+ live=[{'metainfo':{'version':'1.1.3','release_name':'test','json_schema_version':1}},
+       {'table':{'family':'ip','name':g.TABLE}},
+       {'metainfo':{'version':'1.1.3','release_name':'test','json_schema_version':1}},
+       {'table':{'family':'ip6','name':g.TABLE}}]
+ chains={('ip',rev):{},('ip','prerouting'):{'type':'nat','hook':'prerouting','prio':-101,'policy':'accept'},
+  ('ip','postrouting'):{'type':'nat','hook':'postrouting','prio':99,'policy':'accept'},
+  ('ip','gate'):{},('ip','forward'):{'type':'filter','hook':'forward','prio':-5,'policy':'accept'},
+  ('ip','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'},
+  ('ip6',rev):{},('ip6','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'}}
+ for (fam,name),meta in chains.items():
+  live.append({'chain':{'family':fam,'table':g.TABLE,'name':name,**meta}})
+ def rules(fam,chain,verdict,n):
+  return [{'rule':{'family':fam,'table':g.TABLE,'chain':chain,
+                   'expr':[{'counter':{'packets':0,'bytes':0}},{verdict:None}]}} for _ in range(n)]
+ live+=rules('ip','prerouting','dnat',enabled)
+ live+=rules('ip','postrouting','masquerade',enabled)
+ live+=rules('ip','gate','return',enabled)+rules('ip','gate','drop',reserved)
+ live+=[{'rule':{'family':'ip','table':g.TABLE,'chain':'forward',
+                 'expr':[{'jump':{'target':'gate'}}]}} for _ in range(2)]
+ live+=rules('ip','input','drop',reserved)+rules('ip6','input','drop',reserved)
+ return live
+class Tests(unittest.TestCase):
+ def setUp(self): self.s={'next_id':1,'rules':[],'reserved':[]}; self.ts='100.100.10.20'
+ def add(self,proto='both',off=False,target='192.168.1.100',port=25565):
+  g.mutate(self.s,argparse.Namespace(cmd='add',proto=proto,port=port,target=target,target_port=12345,name='test',off=off))
+ def op(self,cmd,*ids): g.mutate(self.s,argparse.Namespace(cmd=cmd,ids=list(ids)))
+ def test_both(self):
+  self.add(); r=g.render(self.s,self.ts); self.assertIn('tcp dport 25565 counter dnat to 192.168.1.100:12345',r); self.assertIn('udp dport 25565 counter dnat',r); self.assertIn('ct reply proto-src 12345 return',r)
+ def test_off_on(self):
+  self.add(); self.op('off','1'); r=g.render(self.s,self.ts); self.assertNotIn('counter dnat to',r); self.assertIn('counter drop',r); self.op('on','1'); self.assertIn('counter dnat to',g.render(self.s,self.ts))
+ def test_delete_stable_id(self):
+  self.add(); self.op('del','1'); self.assertIn('counter drop',g.render(self.s,self.ts)); self.add(); self.assertEqual(self.s['rules'][0]['id'],2)
+ def test_conflict(self):
+  self.add(); self.add('tcp',True); self.assertRaises(ValueError,self.op,'on','2')
+ def test_invalid_target(self): self.assertRaises(ValueError,self.add,target='8.8.8.8')
+ def test_missing_id(self): self.assertRaises(ValueError,self.op,'off','99')
+ def test_revision(self):
+  self.add(); live=live_for(self.s,self.ts); self.assertTrue(g.matches(live,self.s,self.ts)); self.op('off','1'); self.assertFalse(g.matches(live,self.s,self.ts))
+ def test_batch(self):
+  self.add(); b=g.batch(self.s,self.ts,live_for(self.s,self.ts))
+  self.assertTrue(b.startswith('delete table ip game_share_managed\ndelete table ip6 game_share_managed\n'))
+  self.assertNotIn('flush ruleset',b); self.assertIn('table ip6 game_share_managed',b)
+ def test_save_load(self):
+  self.add();
+  with tempfile.TemporaryDirectory() as d, patch.object(g,'DIR',Path(d)),patch.object(g,'DB',Path(d)/'rules.json'):
+   g.save(self.s); self.assertEqual(g.load(),self.s)
+ def test_apply_failure(self):
+  self.add();
+  with patch.object(g,'run',side_effect=['',RuntimeError('test')]),patch.object(g,'save') as save:
+   with self.assertRaisesRegex(RuntimeError,'OLD kernel rules'): g.commit(self.s,self.ts,None,check=False)
+   save.assert_called_once()
+ def test_check_failure_no_save(self):
+  self.add();
+  with patch.object(g,'run',side_effect=RuntimeError('test')),patch.object(g,'save') as save:
+   with self.assertRaises(RuntimeError): g.commit(self.s,self.ts,None,check=False)
+   save.assert_not_called()
+ def test_profiles(self):
+  self.add(); self.add('tcp',True); self.s['rules'][0]['profile']='A'; self.s['rules'][1]['profile']='B'
+  self.assertEqual(len(list(g.conflicts(self.s))),1)
+  g.switch(self.s,'B'); self.assertEqual([r['enabled'] for r in self.s['rules']],[False,True])
+ def test_profile_selector(self):
+  self.add(); self.s['rules'][0]['profile']='ARK'
+  g.mutate(self.s,argparse.Namespace(cmd='off',ids=[],profile='ARK')); self.assertFalse(self.s['rules'][0]['enabled'])
+ def test_protocol_independence(self):
+  self.add('tcp'); self.add('udp'); self.assertEqual(list(g.conflicts(self.s)),[])
+ def test_conflict_detail(self):
+  self.add(); self.add('tcp',True)
+  with self.assertRaisesRegex(ValueError,r'#1.*#2.*tcp/25565'): self.op('on','2')
+ def test_legacy_profile(self):
+  self.add(); del self.s['rules'][0]['profile']; g.validate(self.s)
+ def test_default_alias(self):
+  self.assertEqual(g.resolve_target(None,{'default_target':'games','hosts':{'games':'192.168.1.50'}}),'192.168.1.50')
+ def test_dns(self):
+  with patch.object(g.socket,'getaddrinfo',return_value=[(2,1,6,'',('192.168.1.51',0))]): self.assertEqual(g.resolve_target('games.local',{}),'192.168.1.51')
+ def test_ambiguous_dns(self):
+  with patch.object(g.socket,'getaddrinfo',return_value=[(2,1,6,'',('192.168.1.51',0)),(2,1,6,'',('192.168.1.52',0))]): self.assertRaises(ValueError,g.resolve_target,'games.local',{})
+ def test_preset_off(self):
+  result=g.register_profile(self.s,'V','valheim','192.168.1.50',{}); self.assertEqual(len(result['rules']),2); self.assertFalse(any(r['enabled'] for r in result['rules'])); self.assertEqual(self.s['rules'],[])
+ def test_import_atomic(self):
+  c={'default_target':'192.168.1.50','profiles':{'A':{'preset':'palworld'},'B':{'preset':'bad'}}}; self.assertRaises(ValueError,g.import_profiles,self.s,c); self.assertEqual(self.s['rules'],[])
+ def test_retarget(self):
+  self.add(off=True); self.s['rules'][0]['profile']='A'; r=g.retarget(self.s,'A','192.168.1.51',{}); self.assertEqual(r['rules'][0]['target'],'192.168.1.51'); self.assertEqual(r['rules'][0]['id'],1)
+ def test_retarget_active(self):
+  self.add(); self.s['rules'][0]['profile']='A'; self.assertRaises(ValueError,g.retarget,self.s,'A','192.168.1.51',{})
+class V5Tests(unittest.TestCase):
+ setUp=Tests.setUp
+ add=Tests.add
+ def test_duration(self):
+  self.assertEqual(g.duration('3h'),10800)
+  with self.assertRaises(argparse.ArgumentTypeError): g.duration('1s')
+ def test_expire(self):
+  self.add(); self.s['rules'][0]['expires']=100
+  g.expire_rules(self.s,99); self.assertTrue(self.s['rules'][0]['enabled'])
+  g.expire_rules(self.s,100); self.assertFalse(self.s['rules'][0]['enabled'])
+ def test_sync_idempotent(self):
+  c={'default_target':'192.168.1.100','profiles':{'MC':{'preset':'minecraft-java'}}}
+  a=g.sync_profiles(self.s,c); b=g.sync_profiles(a,c); self.assertEqual(a,b)
+ def test_sync_active_change_rejected(self):
+  c={'default_target':'192.168.1.100','profiles':{'MC':{'preset':'minecraft-java'}}}
+  a=g.sync_profiles(self.s,c); a['rules'][0]['enabled']=True; c['default_target']='192.168.1.101'
+  with self.assertRaises(ValueError): g.sync_profiles(a,c)
+ def test_refresh(self):
+  c={'default_target':'games','hosts':{'games':'192.168.1.100'}}
+  a=g.register_profile(self.s,'MC','minecraft-java',None,c); c['hosts']['games']='192.168.1.101'
+  self.assertEqual(g.refresh_targets(a,c)['rules'][0]['target'],'192.168.1.101')
+ def test_listener(self):
+  self.add(); responses=['LISTEN 0 128 0.0.0.0:25565 0.0.0.0:*','','{"nftables": []}']
+  with patch.object(g,'run',side_effect=responses): self.assertTrue(any('Local listener' in x for x in g.external_warnings(self.s,self.ts)))
+
+class CatalogTests(unittest.TestCase):
+ def test_count(self): self.assertEqual(len(g.catalog({})),54)
+ def test_duplicate(self):
+  with self.assertRaises(ValueError): g.validate_entries('test',[{'proto':'both','port':1234},{'proto':'tcp','port':1234}])
+ def test_bad_protocol(self):
+  with self.assertRaises(ValueError): g.validate_entries('test',[{'proto':'icmp','port':1234}])
+ def test_override(self): self.assertEqual(g.catalog({'presets':{'valheim':[{'proto':'udp','port':1234}]}})['valheim'],[('udp',1234,'Game')])
+ def test_candidate_on(self):
+  with self.assertRaisesRegex(ValueError,'Candidate preset'): g.register_profile({'next_id':1,'rules':[],'reserved':[]},'MC','minecraft-java','192.168.1.10',{},True)
+ def test_external_file(self):
+  with tempfile.TemporaryDirectory() as d:
+   path=Path(d)/'catalog.json'; path.write_text('{"schema":1,"games":{}}')
+   self.assertEqual(g.catalog({'preset_file':str(path)}),{})
+
+class ReviewTests(unittest.TestCase):
+ def test_duplicate_json(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'x.json'; p.write_text('{"games": {}, "games": {}}')
+   with self.assertRaisesRegex(ValueError,'duplicate JSON key'): g.read_json(p)
+ def test_control_character(self):
+  with self.assertRaises(ValueError): g.validate_entries('x',[{'proto':'tcp','port':1234,'name':'bad\x1b'}])
+ def test_typo_field(self):
+  with self.assertRaises(ValueError): g.validate_entries('x',[{'proto':'tcp','port':1234,'target_port':4321}])
+ def test_bad_config_profile(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'x.json'; p.write_text('{"profiles":{"x":{"presett":"valheim"}}}')
+   with self.assertRaisesRegex(ValueError,'Invalid profile definition'): g.read_config(p)
+ def test_off_clears_expiry(self):
+  s={'next_id':1,'rules':[],'reserved':[]}; g.mutate(s,argparse.Namespace(cmd='add',proto='tcp',port=7777,target='192.168.1.10',target_port=None,name='test',off=False)); s['rules'][0]['expires']=12345
+  g.mutate(s,argparse.Namespace(cmd='off',ids=['1'])); self.assertNotIn('expires',s['rules'][0])
+ def test_gateway_route_rejected(self):
+  s={'rules':[{'enabled':True,'target':'192.168.2.10'}]}
+  with patch.object(g.Path,'read_text',return_value='1'), patch.object(g,'run',return_value='[{"dev":"eth0","gateway":"192.168.1.1"}]'):
+   with self.assertRaisesRegex(RuntimeError,'directly reachable'): g.check_routes(s)
+ def test_schema_bool(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'x.json'; p.write_text('{"schema":true,"games":{}}')
+   with self.assertRaises(ValueError): g.preset_metadata({'preset_file':str(p)})
+
+class FixTests(unittest.TestCase):
+ def setUp(self): self.s={'next_id':1,'rules':[],'reserved':[]}; self.ts='100.100.10.20'
+ def add(self,off=False,port=25565):
+  g.mutate(self.s,argparse.Namespace(cmd='add',proto='tcp',port=port,target='192.168.1.100',target_port=None,name='t',off=off))
+ def test_timer_active_inactive(self):
+  # systemctl is-active exits non-zero with "inactive" on stdout
+  done=subprocess.CompletedProcess([],4,stdout='inactive\n',stderr='')
+  with patch.object(g.subprocess,'run',return_value=done): self.assertFalse(g.timer_active())
+  done=subprocess.CompletedProcess([],0,stdout='active\n',stderr='')
+  with patch.object(g.subprocess,'run',return_value=done): self.assertTrue(g.timer_active())
+ def test_alias_chain_cycle_and_ip_precedence(self):
+  c={'hosts':{'a':'b','b':'192.168.1.50'}}
+  self.assertEqual(g.resolve_target('a',c),'192.168.1.50')
+  with self.assertRaisesRegex(ValueError,'cycle'):
+   g.resolve_target('a',{'hosts':{'a':'b','b':'a'}})
+  # an IP literal is never redirected by a same-named alias
+  self.assertEqual(g.resolve_target('192.168.1.9',{'hosts':{'192.168.1.9':'192.168.1.50'}}),'192.168.1.9')
+ def test_config_strictness(self):
+  with tempfile.TemporaryDirectory() as d:
+   missing=Path(d)/'nope.json'
+   self.assertEqual(g.read_config(missing),{})
+   with self.assertRaisesRegex(ValueError,'not found'): g.read_config(missing,required=True)
+   for payload in ('{"hosts":{"a":123}}',
+                   '{"presets":{"x":[{"proto":"icmp","port":1}]}}',
+                   '{"profiles":{"x":{"presett":"valheim"}}}'):
+    p=Path(d)/'c.json'; p.write_text(payload)
+    with self.assertRaises(ValueError): g.read_config(p)
+   # 6.1-accepted configs stay accepted: relative preset_file resolves
+   # against the config directory, IP-literal alias keys and non-ASCII
+   # custom preset names are tolerated.
+   p=Path(d)/'c.json'
+   p.write_text('{"preset_file":"cat.json","hosts":{"192.168.1.9":"192.168.1.50"},'
+                '"presets":{"日本語 ゲーム":[{"proto":"tcp","port":1}]}}')
+   cfg=g.read_config(p)
+   self.assertEqual(cfg['preset_file'],str(Path(d).resolve()/'cat.json'))
+   self.assertIn('日本語 ゲーム',cfg['presets'])
+   p.write_text('{}')
+   with patch.object(g.os,'access',return_value=False):
+    with redirect_stderr(io.StringIO()):
+     self.assertEqual(g.read_config(p,allow_unreadable=True),{})
+    with self.assertRaisesRegex(ValueError,'sudo'): g.read_config(p)
+ def test_validate_malformed_db(self):
+  self.add()
+  bad=copy.deepcopy(self.s); del bad['rules'][0]['target']
+  with self.assertRaises(ValueError): g.validate(bad)
+  bad=copy.deepcopy(self.s); bad['rules'][0]['target_spec']=123
+  with self.assertRaises(ValueError): g.validate(bad)
+  legacy=copy.deepcopy(self.s); legacy['reserved']=legacy['reserved']*2
+  legacy['rules'][0]['name']='x'*500  # 6.1-creatable state must still load/stop
+  g.validate(legacy)
+  bad=copy.deepcopy(self.s); bad['last_ts']='192.168.1.1'
+  with self.assertRaises(ValueError): g.validate(bad)
+ def test_bad_port_is_value_error(self):
+  with self.assertRaises(ValueError): g.validate_entries('x',[{'proto':'tcp','port':70000}])
+ def test_catalog_strictness(self):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'cat.json'
+   for payload in ('{"schema":1,"games":{"x":{"title":"X","status":"bogus","ports":[{"proto":"tcp","port":1}]}}}',
+                   '{"schema":1,"games":{"x":{"title":"X","status":"candidate","ports":[{"proto":"tcp","port":70000}]}}}',
+                   '{"schema":2,"games":{}}'):
+    p.write_text(payload)
+    with self.assertRaises(ValueError): g.preset_metadata({'preset_file':str(p)})
+   # Forward compatibility: unknown fields / http sources are tolerated.
+   p.write_text('{"schema":1,"future":1,"games":{"x":{"title":"X","status":"candidate",'
+                '"source":"http://e.example/","extra":1,"ports":[{"proto":"tcp","port":1}]}}}')
+   self.assertIn('x',g.preset_metadata({'preset_file':str(p)}))
+ def test_explicit_preset_file_no_fallback(self):
+  with tempfile.TemporaryDirectory() as d:
+   missing=Path(d)/'game-presets.json'
+   with patch.object(g,'PRESET_FILE',missing):
+    with self.assertRaises(ValueError): g.preset_metadata({'preset_file':str(missing)})
+    self.assertEqual(len(g.preset_metadata({})),54)  # bundle fallback only when unset
+ def test_matches_strict_counts(self):
+  self.add(); live=live_for(self.s,self.ts)
+  flushed=[x for x in live if x.get('rule',{}).get('chain')!='prerouting']
+  self.assertFalse(g.matches(flushed,self.s,self.ts))
+  extra=live+[{'rule':{'family':'ip','table':g.TABLE,'chain':'input'}}]
+  self.assertFalse(g.matches(extra,self.s,self.ts))
+  foreign=[{'table':{'family':'ip','name':g.TABLE}},{'chain':{'family':'ip','table':g.TABLE,'name':'mine'}}]
+  self.assertFalse(g.is_ours(foreign)); self.assertFalse(g.matches(foreign,self.s,self.ts))
+ def test_commit_refuses_foreign_table(self):
+  self.add()
+  foreign=[{'chain':{'family':'ip','table':g.TABLE,'name':'mine'}}]
+  with patch.object(g,'save') as save, patch.object(g,'run') as run:
+   with self.assertRaisesRegex(RuntimeError,'refusing to replace'): g.commit(self.s,self.ts,foreign,check=False)
+   save.assert_not_called(); run.assert_not_called()
+  self.s['rules'][0]['enabled']=False
+  with patch.object(g,'save') as save, patch.object(g,'run') as run:
+   with self.assertRaisesRegex(RuntimeError,'refusing to replace'): g.commit(self.s,self.ts,foreign,check=False)
+   save.assert_called_once(); run.assert_not_called()  # OFF state recorded, table untouched
+ def test_switch_preserves_selected_ttl(self):
+  self.add(port=1111); self.add(off=True,port=2222)
+  self.s['rules'][0]['profile']='A'; self.s['rules'][1]['profile']='B'
+  self.s['rules'][0]['expires']=9999999999; self.s['rules'][1]['expires']=8888888888
+  g.switch(self.s,'B')
+  self.assertEqual(self.s['rules'][1]['expires'],8888888888)
+  self.assertNotIn('expires',self.s['rules'][0])
+ def test_sync_metadata_and_expiry_preserved(self):
+  c={'default_target':'games','hosts':{'games':'192.168.1.100'},'profiles':{'MC':{'preset':'minecraft-java'}}}
+  a=g.sync_profiles(self.s,c); a['rules'][0]['enabled']=True
+  c2={'default_target':'other','hosts':{'other':'192.168.1.100'},'profiles':{'MC':{'preset':'minecraft-java'}}}
+  b=g.sync_profiles(a,c2)
+  self.assertEqual(b['rules'][0]['target_spec'],'other'); self.assertTrue(b['rules'][0]['enabled'])
+  a['rules'][0]['enabled']=False; a['rules'][0]['expires']=7777777777
+  self.assertEqual(g.sync_profiles(a,c2)['rules'][0]['expires'],7777777777)
+ def test_parse_ids(self):
+  self.assertIsNone(g.parse_ids(['all']))
+  self.assertEqual(g.parse_ids(['1','2','2']),{1,2})
+  with self.assertRaisesRegex(ValueError,'IDs must be'): g.parse_ids(['all','1'])
+  with self.assertRaisesRegex(ValueError,'IDs must be'): g.parse_ids(['x'])
+ def test_display_expired_and_orphan(self):
+  self.add(); self.s['rules'][0]['expires']=1; self.s['reserved'].append(['tcp',22])
+  out=io.StringIO()
+  with redirect_stdout(out): g.display(self.s,True)
+  self.assertIn('EXPIRED',out.getvalue()); self.assertIn('tcp/22',out.getvalue())
+ def test_doctor_timed_timer_inactive(self):
+  self.add(); self.s['rules'][0]['expires']=int(time.time())+3600
+  with tempfile.TemporaryDirectory() as d, \
+       patch.object(g,'DIR',Path(d)), patch.object(g,'DB',Path(d)/'rules.json'), \
+       patch.object(g,'run',side_effect=[self.ts,'status','nftables v1','net.ipv4.ip_forward = 1']), \
+       patch.object(g,'timer_active',return_value=False), \
+       patch.object(g,'ts_ip',return_value=self.ts), \
+       patch.object(g,'inspect',return_value=live_for(self.s,self.ts)), \
+       patch.object(g,'external_warnings',return_value=[]), \
+       patch.object(g,'check_routes',return_value=None):
+   out=io.StringIO()
+   with redirect_stdout(out): rc=g.doctor(self.s,Path(d)/'config.json',False)
+  self.assertEqual(rc,1); self.assertIn('Expiry timer: inactive',out.getvalue())
+
+class IsolationTests(unittest.TestCase):
+ def test_suite_never_uses_installed_paths(self):
+  for path in (g.DIR,g.DB,g.CONFIG,g.PRESET_FILE):
+   self.assertTrue(str(path).startswith(_ISOLATED.name),path)
+
+class MainTests(unittest.TestCase):
+ def run_main(self,argv,state,inspect_value=None,extra_patches=(),config_text=None):
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d); db=d/'rules.json'; db.write_text(json.dumps(state))
+   if config_text is not None: (d/'config.json').write_text(config_text)
+   captured={}
+   def fake_commit(s,ts,live,persist=True,check=True,**kw): captured['s']=copy.deepcopy(s); captured['kw']=kw
+   patches=[patch.object(g,'DIR',d),patch.object(g,'DB',db),
+            patch.object(g,'CONFIG',d/'config.json'),
+            patch.object(g,'ts_ip',return_value='100.100.10.20'),
+            patch.object(g,'inspect',return_value=inspect_value),
+            patch.object(g,'commit',side_effect=fake_commit),
+            patch.object(g,'external_warnings',return_value=[]),
+            patch.object(sys,'argv',['game-share']+argv)]
+   for p in patches+list(extra_patches): p.start()
+   err=io.StringIO()
+   try:
+    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+     result=g.main()
+   finally:
+    captured['stderr']=err.getvalue()
+    for p in patches+list(extra_patches): p.stop()
+   saved=json.loads(db.read_text()) if db.exists() else None
+   return result,captured,saved,d
+ def state(self,enabled=True,expires=None):
+  s={'next_id':2,'rules':[{'id':1,'name':'t','proto':'tcp','port':25565,'target':'192.168.1.100',
+     'target_port':25565,'enabled':enabled,'profile':'MC'}],'reserved':[['tcp',25565]]}
+  if expires: s['rules'][0]['expires']=expires
+  return s
+ def test_expire_installs_guard_when_table_missing(self):
+  s=self.state(expires=1)
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
+  self.assertIn('s',captured)  # guard commit happened despite live=None
+  self.assertFalse(captured['s']['rules'][0]['enabled'])
+  self.assertFalse(saved['rules'][0]['enabled'])
+ def test_expire_no_reopen_when_not_due(self):
+  s=self.state(expires=int(time.time())+3600)
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
+  # 6.5.1: the guard table is installed after reboot even when no TTL is
+  # due, but the permanent ON rule is still not reopened (guard_only).
+  self.assertTrue(captured['kw'].get('guard_only'))
+  self.assertTrue(saved['rules'][0]['enabled'])
+ def test_on_preserves_ttl_and_no_ttl_clears(self):
+  exp=int(time.time())+3600; s=self.state(expires=exp)
+  result,captured,_,_=self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'),
+      extra_patches=[patch.object(g,'timer_active',return_value=True)])
+  self.assertEqual(captured['s']['rules'][0]['expires'],exp)
+  result,captured,_,_=self.run_main(['on','1','--no-ttl'],s,inspect_value=live_for(s,'100.100.10.20'),
+      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+  self.assertNotIn('expires',captured['s']['rules'][0])
+ def test_on_ttl_timer_inactive_clear_error(self):
+  s=self.state(enabled=False)
+  with self.assertRaisesRegex(RuntimeError,'expire.timer'):
+   self.run_main(['on','1','--ttl','1h'],s,inspect_value=live_for(s,'100.100.10.20'),
+      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+ def test_unreserve(self):
+  s={'next_id':1,'rules':[],'reserved':[['tcp',22]]}
+  result,captured,_,_=self.run_main(['unreserve','tcp','22','--yes'],s,
+      inspect_value=live_for(s,'100.100.10.20'))
+  self.assertEqual(captured['s']['reserved'],[])
+ def test_explicit_missing_config_rejected(self):
+  with patch.object(sys,'argv',['game-share','--config','/nonexistent-xyz/config.json','validate-config']):
+   with self.assertRaisesRegex(ValueError,'not found'): g.main()
+ def test_confirm_before_lock(self):
+  s=self.state()
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d); db=d/'rules.json'; db.write_text(json.dumps(s)); state_dir=d/'state'
+   with patch.object(g,'DIR',state_dir), patch.object(g,'DB',db), \
+        patch.object(sys,'argv',['game-share','del','1']), \
+        patch.object(sys.stdin,'isatty',return_value=False):
+    out=io.StringIO()
+    with redirect_stdout(out): g.main()
+   self.assertIn('Cancelled',out.getvalue())
+   self.assertFalse(state_dir.exists())  # no lock/state dir created while prompting
+
+
+class SelfReviewTests(unittest.TestCase):
+ def setUp(self): self.s={'next_id':1,'rules':[],'reserved':[]}; self.ts='100.100.10.20'
+ def add(self,off=False,port=25565,profile=''):
+  g.mutate(self.s,argparse.Namespace(cmd='add',proto='tcp',port=port,target='192.168.1.100',target_port=None,name='t',off=off,profile=profile))
+ def test_fingerprint_metadata_only(self):
+  self.add(); a=g.fingerprint(self.s,self.ts)
+  self.s['rules'][0].update(name='renamed',expires=123,target_spec='games',preset='x')
+  self.s['last_ts']=self.ts; self.s['next_id']=99
+  self.assertEqual(g.fingerprint(self.s,self.ts),a)
+  self.s['rules'][0]['enabled']=False
+  self.assertNotEqual(g.fingerprint(self.s,self.ts),a)
+ def test_matches_same_count_tamper(self):
+  self.add(); live=live_for(self.s,self.ts); self.assertTrue(g.matches(live,self.s,self.ts))
+  tampered=copy.deepcopy(live)
+  for x in tampered:
+   if 'rule' in x: x['rule']['expr']=[{'accept':None}]
+  self.assertFalse(g.matches(tampered,self.s,self.ts))
+  tampered=copy.deepcopy(live)
+  for x in tampered:
+   if x.get('chain',{}).get('name')=='input' and x['chain']['family']=='ip':
+    x['chain']['prio']=999
+  self.assertFalse(g.matches(tampered,self.s,self.ts))
+  foreign=[{'table':{'family':'ip','name':g.TABLE}},
+           {'chain':{'family':'ip','table':g.TABLE,'name':'rev_'+'0'*24}},
+           {'chain':{'family':'ip','table':g.TABLE,'name':'mine'}}]
+  self.assertFalse(g.is_ours(foreign))
+ def test_render_ipv6_guard_and_ts_validation(self):
+  self.add(); r=g.render(self.s,self.ts)
+  self.assertIn('table ip6 game_share_managed',r)
+  self.assertIn('iifname "tailscale0" tcp dport 25565 counter drop',r)
+  guard=g.render(self.s,self.ts,guard_only=True)
+  self.assertNotIn('dnat to',guard); self.assertIn('counter drop',guard)
+  with self.assertRaises(ValueError): g.render(self.s,'100.100.10.20 } evil {')
+ def test_read_json_special_and_deep(self):
+  with self.assertRaises(ValueError): g.read_json('/dev/null')
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'deep.json'; p.write_text('['*20000+']'*20000)
+   with self.assertRaises(ValueError): g.read_json(p)
+ def test_external_warnings_ipv6_device_and_malformed(self):
+  self.add()
+  ss='LISTEN 0 128 [fd7a:115c:a1e0::1]:25565 [::]:*\nLISTEN 0 128 0.0.0.0%tailscale0:25565 0.0.0.0:*\n'
+  with patch.object(g,'run',side_effect=[ss,'', '{"nftables":["oops",{"rule":{"family":"inet","table":"x","chain":"c","expr":[123]}}]}']):
+   w=g.external_warnings(self.s,self.ts)
+  self.assertEqual(sum(x.startswith('Local listener') for x in w),2)
+ def test_check_routes_multipath_and_malformed(self):
+  self.add()
+  route='[{"dst":"192.168.1.100","prefsrc":"192.168.1.2","nexthops":[{"dev":"eth0"},{"dev":"eth1"}]}]'
+  with patch.object(g.Path,'read_text',return_value='1'), patch.object(g,'run',return_value=route):
+   g.check_routes(self.s)
+  with patch.object(g.Path,'read_text',return_value='1'), patch.object(g,'run',return_value='[{"dev":"eth0"}]'):
+   with self.assertRaisesRegex(RuntimeError,'no source'): g.check_routes(self.s)
+  with patch.object(g.Path,'read_text',return_value='1'), patch.object(g,'run',return_value='["oops"]'):
+   with self.assertRaisesRegex(RuntimeError,'unexpected route'): g.check_routes(self.s)
+ def test_config_static_checks(self):
+  entries=g.catalog({})
+  with self.assertRaisesRegex(ValueError,'cycle'):
+   g.config_static_checks({'hosts':{'a':'b','b':'a'},'default_target':'a'},entries)
+  with self.assertRaisesRegex(ValueError,'RFC1918'):
+   g.config_static_checks({'default_target':'8.8.8.8'},entries)
+  w=g.config_static_checks({'default_target':'192.168.1.10',
+    'hosts':{'192.168.1.9':'192.168.1.50'},
+    'presets':{'valheim':[{'proto':'tcp','port':22}]}},entries)
+  self.assertTrue(any('shadowed by the IP literal' in x for x in w))
+  self.assertTrue(any('shadows the catalog' in x for x in w))
+ def doctor_run(self,state,live,warnings):
+  with tempfile.TemporaryDirectory() as d, \
+       patch.object(g,'run',side_effect=[self.ts,'status','nftables v1','net.ipv4.ip_forward = 1']), \
+       patch.object(g,'timer_active',return_value=False), \
+       patch.object(g,'systemctl_value',side_effect=lambda a: 'disabled' if a[0]=='is-enabled' else 'success'), \
+       patch.object(g,'ts_ip',return_value=self.ts), \
+       patch.object(g,'inspect',return_value=live), \
+       patch.object(g,'external_warnings',return_value=warnings), \
+       patch.object(g,'check_routes',return_value=None), \
+       patch.object(g,'save',return_value=None):
+   out=io.StringIO()
+   with redirect_stdout(out): rc=g.doctor(state,Path(d)/'config.json',False)
+  return rc,out.getvalue()
+ def test_doctor_fresh_install_ok(self):
+  rc,out=self.doctor_run({'next_id':1,'rules':[],'reserved':[]},None,[])
+  self.assertEqual(rc,0); self.assertIn('initial state',out)
+ def test_doctor_external_nat_note_vs_listener_problem(self):
+  self.add(); live=live_for(self.s,self.ts)
+  rc,_=self.doctor_run(copy.deepcopy(self.s),live,['External NAT rule (manual overlap check): ip x/y'])
+  self.assertEqual(rc,0)
+  rc,_=self.doctor_run(copy.deepcopy(self.s),live,['Local listener overlaps tcp/25565: 0.0.0.0:25565'])
+  self.assertEqual(rc,1)
+ def test_systemd_unit_state_directory(self):
+  unit=(Path(__file__).with_name('game-share-expire.service')).read_text()
+  self.assertIn('StateDirectory=game-share',unit)
+  self.assertIn('TimeoutStartSec=',unit)
+
+class SelfReviewMainTests(MainTests):
+ def test_on_expired_requires_explicit_ttl_choice(self):
+  s=self.state(expires=1)
+  with self.assertRaisesRegex(RuntimeError,'already elapsed'):
+   self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'),
+       extra_patches=[patch.object(g,'timer_active',return_value=False)])
+  result,captured,_,_=self.run_main(['on','1','--no-ttl'],s,inspect_value=live_for(s,'100.100.10.20'),
+      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+  self.assertNotIn('expires',captured['s']['rules'][0])
+ def test_switch_expired_rejected(self):
+  s=self.state(expires=1)
+  with self.assertRaisesRegex(RuntimeError,'already elapsed'):
+   self.run_main(['switch','MC','--yes'],s,inspect_value=live_for(s,'100.100.10.20'))
+ def test_expire_mismatch_not_due_keeps_permanent(self):
+  s=self.state()  # permanent ON
+  old=self.state(enabled=False)
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=live_for(old,'100.100.10.20'))
+  self.assertEqual(result,1); self.assertNotIn('s',captured); self.assertTrue(saved['rules'][0]['enabled'])
+ def test_expire_mismatch_due_keeps_permanent(self):
+  s=self.state(); s['next_id']=3
+  s['rules'].append({'id':2,'name':'t','proto':'udp','port':8211,'target':'192.168.1.100',
+                     'target_port':8211,'enabled':True,'profile':'PW','expires':1})
+  s['reserved'].append(['udp',8211])
+  old=copy.deepcopy(s); old['rules'][0]['enabled']=False; old['rules'][1]['enabled']=False
+  del old['rules'][1]['expires']
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=live_for(old,'100.100.10.20'))
+  self.assertTrue(captured['s']['rules'][0]['enabled'])
+  self.assertFalse(captured['s']['rules'][1]['enabled'])
+  self.assertFalse(captured['kw'].get('guard_only'))
+ def test_expire_guard_only_after_table_missing(self):
+  s=self.state(); s['next_id']=3
+  s['rules'].append({'id':2,'name':'t','proto':'udp','port':8211,'target':'192.168.1.100',
+                     'target_port':8211,'enabled':True,'profile':'PW','expires':1})
+  s['reserved'].append(['udp',8211])
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
+  self.assertTrue(captured['kw'].get('guard_only'))
+  self.assertTrue(saved['rules'][0]['enabled'])  # desired state kept, not reopened
+ def test_expire_all_off_reserved_installs_guard(self):
+  s={'next_id':1,'rules':[],'reserved':[['tcp',22]]}
+  result,captured,_,_=self.run_main(['expire'],s,inspect_value=None)
+  self.assertIn('s',captured); self.assertFalse(captured['kw'].get('guard_only'))
+ def test_targeted_stop_in_mismatch(self):
+  s=self.state()
+  result,captured,_,_=self.run_main(['off','1'],s,inspect_value=None)
+  self.assertFalse(captured['s']['rules'][0]['enabled'])
+  s2=self.state(); s2['next_id']=3
+  s2['rules'].append({'id':2,'name':'t','proto':'udp','port':8211,'target':'192.168.1.100',
+                      'target_port':8211,'enabled':True,'profile':'PW'})
+  s2['reserved'].append(['udp',8211])
+  with self.assertRaisesRegex(RuntimeError,'targeted stop'):
+   self.run_main(['off','1'],s2,inspect_value=None)
+ def test_candidate_warning_legacy_and_bad_config(self):
+  s=self.state(enabled=False); s['rules'][0]['profile']='minecraft-java'
+  result,captured,_,_=self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'),
+      config_text='{"hosts":{"a":123}}')
+  self.assertIn('cannot check candidate',captured['stderr'])
+  result,captured,_,_=self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'))
+  self.assertIn('unverified candidates',captured['stderr'])
+ def test_sync_candidate_warning(self):
+  s={'next_id':1,'rules':[],'reserved':[]}
+  result,captured,_,_=self.run_main(['sync-config'],s,inspect_value=live_for(s,'100.100.10.20'),
+      config_text='{"default_target":"192.168.1.100","profiles":{"MC":{"preset":"minecraft-java"}}}')
+  self.assertIn('unverified candidates',captured['stderr'])
+ def test_profile_all_rejected_and_unreserve_both_partial(self):
+  s=self.state()
+  with self.assertRaisesRegex(ValueError,'numeric IDs'):
+   self.run_main(['profile','NEW','all'],s,inspect_value=live_for(s,'100.100.10.20'))
+  s2={'next_id':1,'rules':[],'reserved':[['tcp',22]]}
+  result,captured,_,_=self.run_main(['unreserve','both','22','--yes'],s2,
+      inspect_value=live_for(s2,'100.100.10.20'))
+  self.assertEqual(captured['s']['reserved'],[])
+ def test_explicit_missing_config_stop_allowed_on_blocked(self):
+  s=self.state()
+  result,captured,_,_=self.run_main(['--config','/nonexistent-xyz/c.json','off','1'],s,
+      inspect_value=live_for(s,'100.100.10.20'))
+  self.assertFalse(captured['s']['rules'][0]['enabled'])
+  with self.assertRaisesRegex(ValueError,'not found'):
+   self.run_main(['--config','/nonexistent-xyz/c.json','on','1'],s,
+       inspect_value=live_for(s,'100.100.10.20'))
+ def test_inspect_failure_suspend_records_off(self):
+  s=self.state()
+  with self.assertRaisesRegex(RuntimeError,'desired stopping state was recorded'):
+   self.run_main(['suspend'],s,extra_patches=[
+       patch.object(g,'inspect',side_effect=RuntimeError('nft broken'))])
+ def test_preview_foreign_refused(self):
+  s=self.state()
+  foreign=[{'table':{'family':'ip','name':g.TABLE}},
+           {'chain':{'family':'ip','table':g.TABLE,'name':'mine'}}]
+  with self.assertRaisesRegex(RuntimeError,'no batch to preview'):
+   self.run_main(['preview'],s,inspect_value=foreign)
+ def test_cancel_returns_1_and_snapshot_toctou(self):
+  s=self.state()
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d); db=d/'rules.json'; db.write_text(json.dumps(s))
+   with patch.object(g,'DIR',d/'state'), patch.object(g,'DB',db), \
+        patch.object(sys,'argv',['game-share','del','all']), \
+        patch.object(sys.stdin,'isatty',return_value=True), \
+        patch('builtins.input',return_value='n'):
+    with redirect_stdout(io.StringIO()): self.assertEqual(g.main(),1)
+   def sneaky(prompt):
+    changed=copy.deepcopy(s); changed['next_id']=3
+    changed['rules'].append({'id':2,'name':'t','proto':'udp','port':8211,'target':'192.168.1.100',
+                             'target_port':8211,'enabled':False,'profile':''})
+    changed['reserved'].append(['udp',8211]); db.write_text(json.dumps(changed))
+    return 'y'
+   db.write_text(json.dumps(s))
+   with patch.object(g,'DIR',d/'state'), patch.object(g,'DB',db), \
+        patch.object(sys,'argv',['game-share','del','all']), \
+        patch.object(sys.stdin,'isatty',return_value=True), \
+        patch('builtins.input',side_effect=sneaky):
+    with self.assertRaisesRegex(RuntimeError,'State changed while confirming'): g.main()
+
+ def test_preflight_errors_are_value_errors(self):
+  s=self.state()
+  with self.assertRaisesRegex(ValueError,'Use IDs or --profile'):
+   self.run_main(['del','1','--profile','MC'],s,inspect_value=live_for(s,'100.100.10.20'))
+  with self.assertRaisesRegex(ValueError,'still uses that port'):
+   self.run_main(['unreserve','tcp','25565','--yes'],s,inspect_value=live_for(s,'100.100.10.20'))
+
+ def test_add_after_doctor_created_empty_db(self):
+  # doctor/expire persist last_ts on a fresh install, creating the DB
+  # before any table exists; the first add must not call that a mismatch.
+  s={'next_id':1,'rules':[],'reserved':[],'last_ts':'100.100.10.20'}
+  result,captured,_,_=self.run_main(['add','tcp','25565','192.168.1.100'],s,inspect_value=None)
+  self.assertTrue(captured['s']['rules'][0]['enabled'])
+ def test_expire_lock_busy_returns_1(self):
+  import fcntl as _fcntl
+  s=self.state(expires=1)
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d); db=d/'rules.json'; db.write_text(json.dumps(s))
+   lock=open(d/'lock','a'); _fcntl.flock(lock,_fcntl.LOCK_EX)
+   try:
+    with patch.object(g,'DIR',d), patch.object(g,'DB',db), \
+         patch.object(sys,'argv',['game-share','expire']):
+     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+      self.assertEqual(g.main(),1)
+   finally: lock.close()
+
+
+class V651Tests(unittest.TestCase):
+ run_main=MainTests.run_main; state=MainTests.state
+ def test_expire_after_reboot_permanent_on_installs_guard(self):
+  # Reboot with a permanent ON rule and no TTL: the README promises the
+  # guard (reserved ports blocked) without reopening the forward.
+  s=self.state()
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
+  self.assertIn('s',captured)
+  self.assertTrue(captured['kw'].get('guard_only'))
+  self.assertTrue(captured['s']['rules'][0]['enabled'])
+ def test_expire_nothing_registered_no_table(self):
+  s={'next_id':1,'rules':[],'reserved':[]}
+  result,captured,_,_=self.run_main(['expire'],s,inspect_value=None)
+  self.assertNotIn('s',captured); self.assertIsNone(result)
+ def test_expire_guard_then_stable(self):
+  # Next timer tick sees the guard-only table and leaves it alone (exit 0).
+  s=self.state()
+  live=[x for x in live_for(s,'100.100.10.20') if not ('rule' in x and x['rule']['chain'] in ('prerouting','postrouting')
+        or ('rule' in x and x['rule']['chain']=='gate' and 'return' in x['rule']['expr'][1]))]
+  self.assertTrue(g.guard_only_matches(live,s,'100.100.10.20'))
+  result,captured,_,_=self.run_main(['expire'],s,inspect_value=live)
+  self.assertNotIn('s',captured); self.assertIsNone(result)
+ def test_normal_expiry_has_no_mismatch_warning(self):
+  # Kernel in sync and a TTL due is the normal case: no mismatch warning.
+  s=self.state(expires=1)
+  result,captured,saved,_=self.run_main(['expire'],s,inspect_value=live_for(s,'100.100.10.20'))
+  self.assertFalse(captured['s']['rules'][0]['enabled'])
+  self.assertNotIn('mismatch',captured['stderr'])
+ def test_real_mismatch_expiry_still_warns(self):
+  s=self.state(expires=1); old=self.state(enabled=False)
+  result,captured,_,_=self.run_main(['expire'],s,inspect_value=live_for(old,'100.100.10.21'))
+  self.assertIn('mismatch',captured['stderr'])
+
+
+if __name__=='__main__': unittest.main(verbosity=2)

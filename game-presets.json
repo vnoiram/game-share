@@ -1,0 +1,867 @@
+{
+  "schema": 1,
+  "games": {
+    "minecraft-java": {
+      "title": "Minecraft Java",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 25565,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "minecraft-bedrock": {
+      "title": "Minecraft Bedrock",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 19132,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "palworld": {
+      "title": "Palworld",
+      "status": "candidate",
+      "source": "https://linuxgsm.com/servers/pwserver/",
+      "note": "Candidate defaults; check actual server configuration against linked game-specific guide. No intentional admin ports.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 8211,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "valheim": {
+      "title": "Valheim",
+      "status": "reference",
+      "source": "https://www.valheim.com/support/a-guide-to-dedicated-servers/",
+      "note": "Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 2456,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 2457,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "factorio": {
+      "title": "Factorio",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 34197,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "project-zomboid": {
+      "title": "Project Zomboid",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 16261,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 16262,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "terraria": {
+      "title": "Terraria",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 7777,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "ark-survival-evolved": {
+      "title": "ARK Survival Evolved",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 7778,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "ark-survival-ascended": {
+      "title": "ARK Survival Ascended",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "rust": {
+      "title": "Rust",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 28015,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 28017,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "7-days-to-die": {
+      "title": "7 Days to Die",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 26900,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 26900,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 26901,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 26902,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "satisfactory": {
+      "title": "Satisfactory 1.0",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "both",
+          "port": 7777,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "enshrouded": {
+      "title": "Enshrouded",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 15637,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "vrising": {
+      "title": "V Rising",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 9876,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 9877,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "conan-exiles": {
+      "title": "Conan Exiles",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 7778,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "dayz": {
+      "title": "DayZ",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 2302,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27016,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "arma3": {
+      "title": "Arma 3",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 2302,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 2303,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 2304,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 2305,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 2306,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "arma-reforger": {
+      "title": "Arma Reforger",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 2001,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "space-engineers": {
+      "title": "Space Engineers",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27016,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "astroneer": {
+      "title": "Astroneer",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 8777,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "starbound": {
+      "title": "Starbound",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 21025,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "dont-starve-together": {
+      "title": "Don't Starve Together",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 10999,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 11000,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "unturned": {
+      "title": "Unturned",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27016,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "stationeers": {
+      "title": "Stationeers",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27500,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "avorion": {
+      "title": "Avorion",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27000,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27003,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27020,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27021,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "barotrauma": {
+      "title": "Barotrauma",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27016,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "necesse": {
+      "title": "Necesse",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 14159,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "mindustry": {
+      "title": "Mindustry",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "both",
+          "port": 6567,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "openra": {
+      "title": "OpenRA",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "tcp",
+          "port": 1234,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "openttd": {
+      "title": "OpenTTD",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "both",
+          "port": 3979,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "openjk": {
+      "title": "Jedi Academy",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 29070,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "cs2": {
+      "title": "Counter-Strike 2",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "cs16": {
+      "title": "Counter-Strike 1.6",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "css": {
+      "title": "Counter-Strike Source",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "tf2": {
+      "title": "Team Fortress 2",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "garrys-mod": {
+      "title": "Garry's Mod",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "left4dead2": {
+      "title": "Left 4 Dead 2",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "left4dead": {
+      "title": "Left 4 Dead",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "insurgency": {
+      "title": "Insurgency (2014)",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "insurgency-sandstorm": {
+      "title": "Insurgency Sandstorm",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27102,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27131,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "squad": {
+      "title": "Squad",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7787,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27165,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "killing-floor": {
+      "title": "Killing Floor",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7707,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 7708,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 7717,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "killing-floor2": {
+      "title": "Killing Floor 2",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "quake3": {
+      "title": "Quake III Arena",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27960,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "quake-live": {
+      "title": "Quake Live",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 27960,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "ut2004": {
+      "title": "Unreal Tournament 2004",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 7778,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "fivem": {
+      "title": "FiveM",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "both",
+          "port": 30120,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "mta": {
+      "title": "Multi Theft Auto",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 22003,
+          "name": "Game / query"
+        },
+        {
+          "proto": "tcp",
+          "port": 22005,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "samp": {
+      "title": "San Andreas Multiplayer",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 7777,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "wreckfest": {
+      "title": "Wreckfest",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 33540,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27015,
+          "name": "Game / query"
+        },
+        {
+          "proto": "udp",
+          "port": 27016,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "dcs": {
+      "title": "DCS World",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "both",
+          "port": 10308,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "teeworlds": {
+      "title": "Teeworlds",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 8303,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "ddrace": {
+      "title": "DDNet",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 8303,
+          "name": "Game / query"
+        }
+      ]
+    },
+    "soldat": {
+      "title": "Soldat",
+      "status": "candidate",
+      "source": "https://docs.linuxgsm.com/networking/ports",
+      "note": "Unverified candidate defaults. Check actual server settings and direct-IP support; query/extra ports may vary. No intentional RCON/admin ports. Reference is general guidance, not verification.",
+      "ports": [
+        {
+          "proto": "udp",
+          "port": 23073,
+          "name": "Game / query"
+        }
+      ]
+    }
+  }
+}

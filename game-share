@@ -1,0 +1,1278 @@
+#!/usr/bin/python3
+"""IPv4 TCP/UDP forwarding for a Tailscale Linux subnet router."""
+import argparse
+import copy
+import datetime
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DIR = Path('/var/lib/game-share')
+DB = DIR / 'rules.json'
+TABLE = 'game_share_managed'
+TS_IF = 'tailscale0'
+CONFIG = Path('/etc/game-share/config.json')
+PRESET_FILE = Path('/etc/game-share/game-presets.json')
+
+VERSION = '6.5.1'
+MANAGEMENT_PORTS = {22,53,80,443,3389,5900,8080,8443}
+MAX_JSON_BYTES = 10_000_000
+
+def read_json(path):
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj: raise ValueError(f'{path}: duplicate JSON key {key!r}')
+            obj[key] = value
+        return obj
+    try:
+        with open(path,'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError('not a regular file')
+            raw = f.read(MAX_JSON_BYTES+1)
+        if len(raw) > MAX_JSON_BYTES: raise ValueError(f'file too large (>{MAX_JSON_BYTES} bytes)')
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    except (ValueError, OSError, RecursionError) as e:
+        raise ValueError(f'{path}: {e}') from e
+
+def clean_text(value, limit=200):
+    return isinstance(value, str) and bool(value.strip()) and len(value)<=limit and all(c.isprintable() for c in value)
+
+
+def preset_metadata(config):
+    if 'preset_file' in config:
+        path = Path(config['preset_file'])
+    elif PRESET_FILE.exists():
+        path = PRESET_FILE
+    else:
+        path = Path(__file__).resolve().with_name('game-presets.json')
+    data = read_json(path)
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data.get('schema') != 1 or not isinstance(data.get('games'), dict):
+        raise ValueError('Invalid preset catalog schema: '+str(path))
+    games = data['games']
+    for key, item in games.items():
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]*',key) or not isinstance(item,dict) or not clean_text(item.get('title')) or item.get('status') not in ('reference','candidate'):
+            raise ValueError(f'Invalid catalog entry: {key!r}')
+        for field in ('source','note'):
+            if field in item and not clean_text(item[field], 2000): raise ValueError(f'Invalid {field}: {key}')
+        validate_entries(key,item.get('ports'))
+    return games
+
+def validate_entries(name, entries):
+    if not isinstance(entries,list) or not entries: raise ValueError('Invalid preset: '+name)
+    seen=set(); result=[]
+    for e in entries:
+        if not isinstance(e,dict) or e.get('proto') not in ('tcp','udp','both') or type(e.get('port')) is not int or not clean_text(e.get('name','Game')) or set(e)-{'proto','port','name'}:
+            raise ValueError('Invalid port entry: '+name)
+        proto=e['proto']
+        try: n=port(e['port'])
+        except argparse.ArgumentTypeError as exc: raise ValueError(f'Invalid port in preset {name}: {e["port"]!r}') from exc
+        port_keys={(p,n) for p in (('tcp','udp') if proto=='both' else (proto,))}
+        if port_keys & seen: raise ValueError('Duplicate port: '+name)
+        seen.update(port_keys); result.append((proto,n,e.get('name','Game')))
+    return result
+
+
+def read_config(path=CONFIG, required=False, allow_unreadable=False):
+    path = Path(path)
+    if not path.exists():
+        if required: raise ValueError(f'Config file not found: {path}')
+        return {}
+    if not os.access(path, os.R_OK):
+        if allow_unreadable:
+            print(f'WARNING: cannot read {path}; custom presets/profiles are not shown and the default catalog is used instead of any configured preset_file (run with sudo to include them)', file=sys.stderr)
+            return {}
+        raise ValueError(f'Cannot read config file: {path} (run with sudo?)')
+    c = read_json(path)
+    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file'}:
+        raise ValueError('Invalid config keys')
+    for k in ('hosts','presets','profiles'):
+        if not isinstance(c.get(k,{}),dict): raise ValueError(f'{k} must be an object')
+    for key, value in c.get('hosts',{}).items():
+        if not clean_text(key) or not clean_text(value): raise ValueError('Invalid host alias')
+        # An alias named like an IP literal is dead (the literal wins in
+        # resolve_target); validate-config warns about it instead of
+        # rejecting a config 6.1 accepted.
+    for key in ('default_target','preset_file'):
+        if key in c and not clean_text(c[key], 4096): raise ValueError(f'Invalid {key}')
+    if 'preset_file' in c and not Path(c['preset_file']).is_absolute():
+        # Resolve relative to the config file, never the caller's cwd.
+        c['preset_file'] = str(path.resolve().parent / c['preset_file'])
+    for name, item in c.get('profiles',{}).items():
+        if not clean_text(name,80) or not isinstance(item,dict) or set(item)-{'preset','target'} or not clean_text(item.get('preset')) or ('target' in item and not clean_text(item['target'])):
+            raise ValueError(f'Invalid profile definition: {name!r}')
+    for name, entries in c.get('presets',{}).items():
+        if not clean_text(name,80): raise ValueError(f'Invalid custom preset name: {name!r}')
+        validate_entries(name,entries)
+    return c
+
+
+def resolve_target(value, config):
+    value = value or config.get('default_target')
+    if not isinstance(value,str) or not value: raise ValueError('Specify --target or configure default_target')
+    hosts = config.get('hosts',{})
+    seen = set()
+    while True:
+        try:
+            ipaddress.ip_address(value)
+            break  # an IP literal always wins over a same-named alias
+        except ValueError:
+            pass
+        if value not in hosts: break
+        if value in seen: raise ValueError(f'Host alias cycle: {value}')
+        seen.add(value)
+        value = hosts[value]
+        if not isinstance(value,str) or not value: raise ValueError('Host must be a non-empty string')
+    try: ipaddress.ip_address(value)
+    except ValueError:
+        try:
+            addresses = {x[4][0] for x in socket.getaddrinfo(value,None,socket.AF_INET,socket.SOCK_STREAM)}
+        except OSError as e:
+            raise ValueError(f'{value}: DNS lookup failed: {e}') from e
+        if len(addresses)!=1: raise ValueError(f'{value}: expected exactly one IPv4 address, got {sorted(addresses)}')
+        value=addresses.pop()
+    return target_ip(value)
+
+
+def catalog(config, metadata=None):
+    result={name:validate_entries(name,item['ports']) for name,item in (preset_metadata(config) if metadata is None else metadata).items()}
+    for name, entries in config.get('presets',{}).items():
+        result[name]=validate_entries(name,entries)
+    return result
+
+
+def register_profile(s, name, preset, target, config, enabled=False):
+    if not name or any(r.get('profile')==name for r in s['rules']): raise ValueError(f'Profile already exists or empty: {name}')
+    metadata=preset_metadata(config)
+    if enabled and preset not in config.get('presets',{}) and metadata.get(preset,{}).get('status')=='candidate':
+        raise ValueError('Candidate preset: inspect server ports, create OFF, then enable explicitly')
+    entries=catalog(config,metadata).get(preset)
+    if not entries: raise ValueError(f'Unknown preset: {preset!r}; use presets')
+    ip=resolve_target(target,config)
+    new=copy.deepcopy(s)
+    for proto,n,label in entries:
+        mutate(new,argparse.Namespace(cmd='add',proto=proto,port=n,target=ip,target_port=n,name=label,profile=name,off=not enabled))
+    for r in new['rules']:
+        if r.get('profile') == name:
+            r['target_spec'] = target or config.get('default_target')
+            r['preset'] = preset
+    return validate(new)
+
+
+def import_profiles(s, config):
+    new=copy.deepcopy(s)
+    for name, item in config.get('profiles',{}).items():
+        if any(r.get('profile')==name for r in new['rules']): raise ValueError(f'Profile already exists: {name}; import does not overwrite')
+        new=register_profile(new,name,item['preset'],item.get('target'),config,False)
+    return new
+
+
+def retarget(s, profile, target, config):
+    new=copy.deepcopy(s)
+    rows=[r for r in new['rules'] if r.get('profile')==profile]
+    if not rows: raise ValueError(f'Unknown profile: {profile}')
+    if any(r['enabled'] for r in rows): raise ValueError('Stop profile before retargeting')
+    ip=resolve_target(target,config)
+    for r in rows: r['target']=ip; r['target_spec']=target or config.get('default_target')
+    return validate(new)
+
+PRIVATE = tuple(ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+TS_NET = ipaddress.ip_network('100.64.0.0/10')
+
+
+def cmd_path(name):
+    # Resolve known tools from fixed system dirs, not the caller's PATH:
+    # this runs as root, sometimes with a preserved environment.
+    if '/' in name: return name
+    for d in ('/usr/sbin','/usr/bin','/sbin','/bin'):
+        candidate = Path(d)/name
+        if candidate.is_file() and os.access(candidate, os.X_OK): return str(candidate)
+    return name
+
+
+def run(args, data=None):
+    args = [cmd_path(args[0])] + list(args[1:])
+    p = subprocess.run(args, input=data, text=True, capture_output=True, timeout=30, check=False)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip() or 'Command failed: ' + ' '.join(args))
+    return p.stdout
+
+
+def timer_active():
+    # systemctl is-active exits non-zero and prints "inactive" on stdout when
+    # the timer is off, so it cannot go through run().
+    return systemctl_value(['is-active','game-share-expire.timer']) == 'active'
+
+
+def systemctl_value(args):
+    try:
+        p = subprocess.run([cmd_path('systemctl')]+args,
+                           text=True, capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return p.stdout.strip()
+
+
+def port(s):
+    try:
+        n = int(s)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError('port must be 1..65535') from None
+    if not 1 <= n <= 65535:
+        raise argparse.ArgumentTypeError('port must be 1..65535')
+    return n
+
+
+def target_ip(s):
+    a = ipaddress.IPv4Address(s)
+    if not any(a in net for net in PRIVATE):
+        raise ValueError('target must be an RFC1918 IPv4 address')
+    return str(a)
+
+
+def keys(r):
+    return [(p, r['port']) for p in (('tcp', 'udp') if r['proto'] == 'both' else (r['proto'],))]
+
+
+def conflicts(s):
+    rows = s['rules']
+    for i, a in enumerate(rows):
+        for b in rows[i+1:]:
+            overlap = set(keys(a)) & set(keys(b))
+            if overlap:
+                yield a, b, overlap
+
+
+def conflict_text(a, b, overlap):
+    return f"#{a['id']} ({a.get('profile') or a['name'] or '-'}) / #{b['id']} ({b.get('profile') or b['name'] or '-'}): " + ', '.join(f'{p}/{n}' for p,n in sorted(overlap))
+
+
+def validate(s):
+    if not isinstance(s, dict) or type(s.get('next_id')) is not int or s['next_id'] < 1:
+        raise ValueError('invalid database')
+    if not isinstance(s.get('rules'), list) or not isinstance(s.get('reserved'), list):
+        raise ValueError('invalid database lists')
+    if 'last_ts' in s:
+        try: last = ipaddress.IPv4Address(s['last_ts'])
+        except (ValueError, TypeError): raise ValueError('invalid last_ts') from None
+        if last not in TS_NET or str(last) != s['last_ts']: raise ValueError('invalid last_ts')
+    ids, active, reserved = set(), set(), set()
+    for item in s['reserved']:
+        if not isinstance(item, list) or len(item) != 2 or item[0] not in ('tcp','udp') or type(item[1]) is not int:
+            raise ValueError('invalid reserved port')
+        try: port(item[1])
+        except argparse.ArgumentTypeError: raise ValueError('invalid reserved port') from None
+        reserved.add(tuple(item))  # duplicates tolerated for 6.1 DB compat; render dedups
+    for r in s['rules']:
+        if not isinstance(r, dict) or not {'id','name','proto','port','target','target_port','enabled'} <= set(r):
+            raise ValueError('invalid rule record')
+        if type(r['id']) is not int or not 0 < r['id'] < s['next_id'] or r['id'] in ids:
+            raise ValueError('invalid or duplicate ID')
+        ids.add(r['id'])
+        if r['proto'] not in ('tcp','udp','both') or type(r['enabled']) is not bool:
+            raise ValueError('invalid protocol or state')
+        if not isinstance(r['name'], str) or any(not c.isprintable() for c in r['name']):
+            raise ValueError('invalid name')
+        for field in ('port','target_port'):
+            if type(r[field]) is not int: raise ValueError('invalid port type')
+            try: port(r[field])
+            except argparse.ArgumentTypeError: raise ValueError('invalid port value') from None
+        if not isinstance(r['target'], str) or target_ip(r['target']) != r['target']: raise ValueError('invalid target')
+        ks = set(keys(r))
+        if not ks <= reserved: raise ValueError('missing reserved ports')
+        if 'expires' in r and (type(r['expires']) is not int or r['expires'] < 0): raise ValueError('Invalid expiry')
+        if 'target_spec' in r and r['target_spec'] is not None and not clean_text(r['target_spec'], 4096):
+            raise ValueError('invalid target_spec')
+        if 'preset' in r and not clean_text(r['preset'], 80): raise ValueError('invalid preset name in rule')
+        profile = r.get('profile', '')
+        if not isinstance(profile, str) or len(profile)>80 or any(not c.isprintable() for c in profile):
+            raise ValueError('Invalid profile name')
+        if r['enabled']:
+            if ks & active: raise ValueError(f'Active port conflict: {sorted(ks & active)}')
+            active |= ks
+    return s
+
+
+def load():
+    return validate(read_json(DB) if DB.exists() else {'next_id':1,'rules':[],'reserved':[]})
+
+
+def save(s):
+    fd, name = tempfile.mkstemp(dir=DIR)
+    try:
+        with os.fdopen(fd,'w') as f:
+            json.dump(s,f,indent=2,ensure_ascii=False); f.write('\n'); f.flush(); os.fsync(f.fileno())
+        os.replace(name,DB)
+        dfd = os.open(DIR,os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+
+def ts_ip():
+    a = ipaddress.IPv4Address(run(['tailscale','ip','-4']).splitlines()[0])
+    if a not in TS_NET: raise ValueError('unexpected Tailscale IPv4 address')
+    return str(a)
+
+
+def inspect():
+    data = json.loads(run(['nft','-j','list','tables']))['nftables']
+    if not isinstance(data, list): raise RuntimeError('unexpected nft output')
+    live = []
+    for family in ('ip','ip6'):
+        if any(isinstance(x,dict) and isinstance(x.get('table'),dict)
+               and x['table'].get('family')==family and x['table'].get('name')==TABLE for x in data):
+            part = json.loads(run(['nft','-j','list','table',family,TABLE]))['nftables']
+            if not isinstance(part, list): raise RuntimeError('unexpected nft output')
+            live += part
+    return live or None
+
+
+EXPECTED_CHAINS = {
+    'ip': {'prerouting','postrouting','gate','forward','input'},
+    'ip6': {'input'},
+}
+BASE_CHAINS = {
+    ('ip','prerouting'): ('nat','prerouting',-101,'accept'),
+    ('ip','postrouting'): ('nat','postrouting',99,'accept'),
+    ('ip','forward'): ('filter','forward',-5,'accept'),
+    ('ip','input'): ('filter','input',-5,'accept'),
+    ('ip6','input'): ('filter','input',-5,'accept'),
+}
+
+
+def live_chains(live):
+    """{(family,name): chain} or None if the structure is not recognisable."""
+    chains = {}
+    for x in live or []:
+        if not isinstance(x,dict): return None
+        if 'chain' in x:
+            c = x['chain']
+            if not isinstance(c,dict) or c.get('table')!=TABLE: return None
+            key = (c.get('family'), c.get('name'))
+            if key in chains or key[0] not in EXPECTED_CHAINS: return None
+            chains[key] = c
+        elif 'rule' in x:
+            r = x['rule']
+            if not isinstance(r,dict) or r.get('table')!=TABLE or r.get('family') not in EXPECTED_CHAINS: return None
+        elif 'table' in x:
+            t = x['table']
+            if not isinstance(t,dict) or t.get('name')!=TABLE or t.get('family') not in EXPECTED_CHAINS: return None
+        elif 'metainfo' in x:
+            continue  # real nft -j output starts with a metainfo element
+        else:
+            return None
+    return chains
+
+
+def is_ours(live):
+    # Only tables carrying exactly our chain layout (including a revision
+    # chain) may be replaced. Anything else with our table name is foreign
+    # (or a damaged/legacy layout) and must not be deleted silently.
+    if live is None: return False
+    chains = live_chains(live)
+    if not chains: return False
+    for family, expected in EXPECTED_CHAINS.items():
+        names = {name for fam,name in chains if fam==family}
+        if not names: continue
+        revs = {n for n in names if isinstance(n,str) and re.fullmatch(r'rev_[0-9a-f]{24}',n)}
+        if len(revs)!=1 or names-revs != expected: return False
+    return True
+
+
+def fingerprint(s, ts):
+    # Kernel-relevant state only: metadata edits (name/profile/preset/
+    # target_spec/TTL) must not look like kernel mismatch.
+    enabled = sorted((r['proto'],r['port'],r['target'],r['target_port'])
+                       for r in s['rules'] if r['enabled'])
+    reserved = sorted({tuple(x) for x in s['reserved']})
+    return 'rev_' + hashlib.sha256(json.dumps([4,ts,enabled,reserved],sort_keys=True).encode()).hexdigest()[:24]
+
+
+def matches(live, s, ts):
+    # The revision chain alone is not proof: a flushed, extended or
+    # same-count-edited table would still carry it. Require exactly our
+    # chains, base-chain hooks/priorities/policies, rule counts and the
+    # expected terminal verdict in every rule.
+    if not is_ours(live): return False
+    chains = live_chains(live)
+    if {fam for fam,_ in chains} != {'ip','ip6'}: return False
+    rev = fingerprint(s,ts)
+    if ('ip',rev) not in chains or ('ip6',rev) not in chains: return False
+    for key, chain in chains.items():
+        if key in BASE_CHAINS:
+            want = BASE_CHAINS[key]
+            if (chain.get('type'),chain.get('hook'),chain.get('prio'),chain.get('policy')) != want:
+                return False
+        elif any(chain.get(f) is not None for f in ('type','hook','prio','policy')):
+            return False
+    enabled = sum(len(keys(r)) for r in s['rules'] if r['enabled'])
+    reserved = len({tuple(x) for x in s['reserved']})
+    want_counts = {('ip','prerouting'):enabled, ('ip','postrouting'):enabled,
+                   ('ip','gate'):enabled+reserved, ('ip','forward'):2,
+                   ('ip','input'):reserved, ('ip6','input'):reserved}
+    counts, verdicts = {}, {}
+    for x in live:
+        if 'rule' not in x: continue
+        r = x['rule']; key = (r.get('family'), r.get('chain'))
+        if key not in want_counts: return False
+        counts[key] = counts.get(key,0)+1
+        expr = r.get('expr')
+        if not isinstance(expr,list) or not all(isinstance(e,dict) for e in expr): return False
+        found = [k for e in expr for k in e
+                 if k in ('dnat','masquerade','return','drop','jump','accept','reject','snat','redirect')]
+        verdicts.setdefault(key,[]).append(found)
+    if any(counts.get(k,0)!=n for k,n in want_counts.items()): return False
+    def only(key, verdict):
+        return all(v==[verdict] for v in verdicts.get(key,[]))
+    gate = verdicts.get(('ip','gate'),[])
+    return (only(('ip','prerouting'),'dnat') and only(('ip','postrouting'),'masquerade')
+            and only(('ip','forward'),'jump') and only(('ip','input'),'drop')
+            and only(('ip6','input'),'drop')
+            and sum(v==['return'] for v in gate)==enabled
+            and sum(v==['drop'] for v in gate)==reserved
+            and all(v in (['return'],['drop']) for v in gate))
+
+def guard_only_matches(live, s, ts):
+    # A guard table installed by expire after reboot/manual deletion while
+    # permanent rules remain saved ON: rev matches desired state, but no
+    # DNAT/masquerade/gate-return rules are present.
+    if not is_ours(live): return False
+    chains=live_chains(live)
+    if {fam for fam,_ in chains}!={'ip','ip6'}: return False
+    rev=fingerprint(s,ts)
+    if ('ip',rev) not in chains or ('ip6',rev) not in chains: return False
+    reserved=len({tuple(x) for x in s['reserved']})
+    want={('ip','prerouting'):0,('ip','postrouting'):0,('ip','gate'):reserved,
+          ('ip','forward'):2,('ip','input'):reserved,('ip6','input'):reserved}
+    counts={}
+    for x in live:
+        if 'rule' in x:
+            key=(x['rule'].get('family'),x['rule'].get('chain'))
+            counts[key]=counts.get(key,0)+1
+    return all(counts.get(k,0)==n for k,n in want.items())
+
+
+def render(s, ts, guard_only=False):
+    validate(s)
+    try: ts_addr = ipaddress.IPv4Address(ts)
+    except (ValueError, TypeError): raise ValueError(f'invalid Tailscale IPv4 address: {ts!r}') from None
+    if ts_addr not in TS_NET or str(ts_addr)!=ts: raise ValueError(f'invalid Tailscale IPv4 address: {ts!r}')
+    pre, post, guard, local, local6 = [], [], [], [], []
+    for r in s['rules']:
+        if guard_only or not r['enabled']: continue
+        for p,n in keys(r):
+            dst, dp = r['target'], r['target_port']
+            m = f'ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n}'
+            pre.append(f'  iifname "{TS_IF}" ip daddr {ts} {p} dport {n} counter dnat to {dst}:{dp}')
+            post.append(f'  iifname "{TS_IF}" oifname != "{TS_IF}" ct status dnat {m} ip daddr {dst} {p} dport {dp} counter masquerade')
+            guard.append(f'  ct status dnat {m} ct reply ip saddr {dst} ct reply proto-src {dp} return')
+    for p,n in sorted(set(map(tuple,s['reserved']))):
+        # Block stale NAT in both directions, and prevent fallback to Pi-local listeners.
+        guard.append(f'  ct status dnat ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n} counter drop')
+        local.append(f'  iifname "{TS_IF}" ip daddr {ts} {p} dport {n} counter drop')
+        # No IPv6 forwarding is created, but a dual-stack Pi-local listener
+        # on a reserved port must not be reachable via the Tailscale IPv6
+        # address either. Input chain = packets destined to this Pi.
+        local6.append(f'  iifname "{TS_IF}" {p} dport {n} counter drop')
+    rev = fingerprint(s,ts)
+    return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',
+        ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',
+        ' chain postrouting {','  type nat hook postrouting priority 99; policy accept;',*post,' }',
+        ' chain gate {',*guard,' }',
+        ' chain forward {','  type filter hook forward priority -5; policy accept;',
+        f'  iifname "{TS_IF}" jump gate',f'  oifname "{TS_IF}" jump gate',' }',
+        ' chain input {','  type filter hook input priority -5; policy accept;',*local,' }','}',
+        f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',
+        ' chain input {','  type filter hook input priority -5; policy accept;',*local6,' }','}'])+'\n'
+
+
+def batch(s, ts, live, guard_only=False):
+    deletes = ''
+    if live is not None:
+        families = {x['table']['family'] for x in live
+                    if isinstance(x,dict) and isinstance(x.get('table'),dict)}
+        # inspect() lists tables, but a table element may be absent in
+        # hand-built structures; fall back to chain families.
+        families |= {fam for fam,_ in (live_chains(live) or {})}
+        for family in ('ip','ip6'):
+            if family in families: deletes += f'delete table {family} {TABLE}\n'
+    return deletes + render(s,ts,guard_only)
+
+
+def check_routes(s):
+    if not any(r['enabled'] for r in s['rules']): return
+    if Path('/proc/sys/net/ipv4/ip_forward').read_text(encoding='ascii').strip()!='1':
+        raise RuntimeError('IPv4 forwarding is disabled')
+    for target in sorted({r['target'] for r in s['rules'] if r['enabled']}):
+        routes=json.loads(run(['ip','-j','-4','route','get',target]))
+        if not isinstance(routes,list) or not routes or not isinstance(routes[0],dict):
+            raise RuntimeError(f'{target}: unexpected route lookup result')
+        route = routes[0]
+        if route.get('type')=='local':
+            raise RuntimeError(f'{target}: target is this Pi itself')
+        hops = route.get('nexthops') if isinstance(route.get('nexthops'),list) else [route]
+        if (route.get('type','unicast')!='unicast' or route.get('gateway')
+                or not hops or not all(isinstance(h,dict) and h.get('dev') not in (None,'lo',TS_IF)
+                                       and not h.get('gateway') for h in hops)):
+            raise RuntimeError(f'{target}: target must be directly reachable on a non-Tailscale LAN interface')
+        if not route.get('prefsrc') and not any(h.get('prefsrc') for h in hops if isinstance(h,dict)):
+            raise RuntimeError(f'{target}: no source address on the direct route (masquerade would fail)')
+
+
+def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_foreign=False):
+    if live is not None and not is_ours(live):
+        # Never delete a table we cannot prove is ours. A stopping change
+        # still records the desired state so the database tells the truth.
+        if persist and (persist_foreign or not any(r['enabled'] for r in s['rules'])):
+            s['last_ts']=ts; save(s)
+        raise RuntimeError(f'Table {TABLE} exists but does not have the game-share chain layout; '
+                           'refusing to replace it. Inspect it with '
+                           f'"nft list table ip {TABLE}" / "nft list table ip6 {TABLE}" '
+                           'and delete it manually only if it is yours.')
+    s['last_ts']=ts
+    if check and not guard_only: check_routes(s)
+    data=batch(s,ts,live,guard_only)
+    run(['nft','-c','-f','-'],data)
+    # Desired state is durable before kernel update; a failed update is explicitly visible.
+    if persist: save(s)
+    try: run(['nft','-f','-'],data)
+    except (RuntimeError,OSError,subprocess.SubprocessError) as exc:
+        raise RuntimeError(f'Apply failed; OLD kernel rules may still be active. Saved desired state may differ. Run list/apply; revoke sharing if stopping urgently. {exc}') from exc
+
+def parse_ids(values):
+    if values == ['all']: return None  # sentinel: every rule
+    try: return {int(v) for v in values}
+    except (ValueError, TypeError): raise ValueError('IDs must be numbers, or the single word "all"') from None
+
+
+def mutate(s, args):
+    if args.cmd=='add':
+        r={'id':s['next_id'],'name':args.name,'proto':args.proto,'port':args.port,'target':target_ip(args.target),'target_port':args.target_port or args.port,'enabled':not args.off,'profile':getattr(args,'profile','')}
+        s['rules'].append(r); s['next_id']+=1
+        s['reserved']=[list(k) for k in sorted(set(map(tuple,s['reserved'])) | set(keys(r)))]
+    else:
+        selector = getattr(args,'profile',None)
+        if selector is not None:
+            ids = {r['id'] for r in s['rules'] if r.get('profile','') == selector}
+            if not ids: raise ValueError(f'Unknown profile: {selector}')
+        else:
+            if not args.ids: raise ValueError('Specify IDs, all, or --profile NAME')
+            parsed = parse_ids(args.ids)
+            ids={r['id'] for r in s['rules']} if parsed is None else parsed
+        unknown=ids-{r['id'] for r in s['rules']}
+        if unknown: raise ValueError(f'Unknown IDs: {sorted(unknown)}')
+        if args.cmd=='del': s['rules']=[r for r in s['rules'] if r['id'] not in ids]
+        else:
+            for r in s['rules']:
+                if r['id'] in ids:
+                    r['enabled']=args.cmd=='on'
+                    if not r['enabled']: r.pop('expires',None)
+    for a,b,overlap in conflicts(s):
+        if a['enabled'] and b['enabled']:
+            raise ValueError('Active port conflict: '+conflict_text(a,b,overlap)+'. Stop the other rule first (off ID), or use switch PROFILE.')
+    return validate(s)
+
+
+def switch(s, profile):
+    selected = [r for r in s['rules'] if r.get('profile','') == profile]
+    if not selected: raise ValueError(f'Unknown profile: {profile}')
+    for r in s['rules']:
+        r['enabled'] = r in selected
+        if not r['enabled']: r.pop('expires',None)
+        # A selected rule keeps its TTL: switching must not silently
+        # turn a timed forward into a permanent one.
+    for a,b,overlap in conflicts(s):
+        if a['enabled'] and b['enabled']:
+            raise ValueError('Profile has internal port conflict: '+conflict_text(a,b,overlap))
+    return validate(s)
+
+
+def display(s, synced, profile=None):
+    rows=[r for r in s['rules'] if profile is None or r.get('profile','')==profile]
+    print('ID   SAVED  PROTO  PUBLIC -> TARGET                 PROFILE / NAME')
+    for r in sorted(rows,key=lambda r:(r.get('profile',''),r['id'])):
+        print(f"{r['id']:<4} {'ON' if r['enabled'] else 'OFF':<6} {r['proto']:<6} {r['port']:>5} -> {r['target']}:{r['target_port']}  {r.get('profile') or '-'} / {r['name'] or '-'}")
+    if not rows: print('(no rules)')
+    for a,b,overlap in conflicts(s):
+        if profile is None or a in rows or b in rows:
+            print('WARNING: shared port (cannot enable together): '+conflict_text(a,b,overlap))
+    now = int(time.time())
+    for r in rows:
+        if r['enabled'] and 'expires' in r:
+            when = datetime.datetime.fromtimestamp(r['expires']).astimezone().isoformat(timespec='seconds')
+            print(f"  #{r['id']} expires: {when}" + (' (EXPIRED; not yet stopped)' if r['expires']<=now else ''))
+    covered = {k for r in s['rules'] for k in keys(r)}
+    orphan = sorted({tuple(x) for x in s['reserved']} - covered)
+    if orphan and profile is None:
+        print('Guard-only reserved ports (no rule; Pi-local listeners blocked via Tailscale): '
+              + ', '.join(f'{p}/{n}' for p,n in orphan) + ' — release with unreserve')
+    print('Kernel:', 'matching revision (not a connectivity test)' if synced else 'NOT APPLIED / MISMATCH; use apply or suspend')
+
+
+
+def duration(value):
+    m=re.fullmatch(r'([1-9][0-9]{0,5})([smhd])',value)
+    if not m: raise argparse.ArgumentTypeError('Use e.g. 30m, 3h, 1d')
+    seconds=int(m[1])*{'s':1,'m':60,'h':3600,'d':86400}[m[2]]
+    if not 60<=seconds<=30*86400: raise argparse.ArgumentTypeError('TTL must be 1 minute to 30 days')
+    return seconds
+
+
+def selection(s,args):
+    if args.profile is not None: return {r['id'] for r in s['rules'] if r.get('profile','')==args.profile}
+    parsed = parse_ids(args.ids)
+    return {r['id'] for r in s['rules']} if parsed is None else parsed
+
+
+def expire_rules(s, now=None):
+    now=int(time.time()) if now is None else now
+    for r in s['rules']:
+        if r.get('expires',2**63)<=now:
+            r['enabled']=False; r.pop('expires',None)
+    return s
+
+
+def sync_profiles(s, config):
+    # Update declared profiles only; never delete undeclared profiles or enable new ports.
+    new=copy.deepcopy(s)
+    for name,item in config.get('profiles',{}).items():
+        old=[r for r in new['rules'] if r.get('profile')==name]
+        desired=register_profile({'next_id':1,'rules':[],'reserved':[]},name,item['preset'],item.get('target'),config)
+        signature=lambda r: (r['proto'],r['port'],r['target_port'])
+        if any(r['enabled'] for r in old):
+            if sorted((signature(r),r['target']) for r in old)!=sorted((signature(r),r['target']) for r in desired['rules']):
+                raise ValueError(f'Stop {name} before changing its config')
+            fresh = {signature(r):r for r in desired['rules']}
+            for r in old:
+                # Same ports/target: refresh metadata (alias, label, preset)
+                # without touching enabled state or TTL.
+                d = fresh[signature(r)]
+                r['target_spec']=d.get('target_spec'); r['name']=d['name']; r['preset']=d['preset']
+            continue
+        by_key={}
+        for r in old: by_key.setdefault(signature(r),[]).append(r)
+        new['rules']=[r for r in new['rules'] if r not in old]
+        for r in desired['rules']:
+            previous=by_key.get(signature(r),[])
+            if previous:
+                old_rule=previous.pop(0); r['id']=old_rule['id']
+                if 'expires' in old_rule: r['expires']=old_rule['expires']
+            else: r['id']=new['next_id']; new['next_id']+=1
+            new['rules'].append(r)
+        new['reserved']=[list(k) for k in sorted(set(map(tuple,new['reserved']))|set(map(tuple,desired['reserved'])))]
+    return validate(new)
+
+
+def refresh_targets(s, config):
+    new=copy.deepcopy(s)
+    for r in new['rules']:
+        if not r.get('target_spec'): continue
+        address=resolve_target(r['target_spec'],config)
+        if address!=r['target']:
+            if r['enabled']: raise ValueError(f"Stop #{r['id']} before refreshing its changed address")
+            r['target']=address
+    return validate(new)
+
+
+def external_warnings(s,ts):
+    active={k for r in s['rules'] if r['enabled'] for k in keys(r)}
+    if not active: return []
+    warnings=[]
+    try:
+        for proto,flag in [('tcp','-lntH'),('udp','-lnuH')]:
+            for line in run(['ss',flag]).splitlines():
+                cols=line.split()
+                if len(cols)<5: continue
+                addr,sep,p=cols[3].rpartition(':')
+                if not (sep and p.isdigit() and (proto,int(p)) in active): continue
+                host,_,device = addr.strip('[]').partition('%')
+                if (host in ('0.0.0.0','*','::',ts) or device==TS_IF
+                        or host.startswith('fd7a:115c:a1e0:')):  # Tailscale IPv6 ULA
+                    warnings.append(f'Local listener overlaps {proto}/{p}: {cols[3]}')
+    except (RuntimeError,OSError,subprocess.SubprocessError) as e: warnings.append(f'Cannot inspect listeners: {e}')
+    try:
+        rules=json.loads(run(['nft','-j','list','ruleset']))['nftables']
+        if not isinstance(rules,list): raise ValueError('unexpected nft output')
+        for x in rules:
+            if not isinstance(x,dict) or not isinstance(x.get('rule'),dict): continue
+            r=x['rule']
+            if r.get('family') not in ('ip','ip6','inet','netdev'): continue
+            if r.get('table')==TABLE and r.get('family') in ('ip','ip6'): continue
+            expr=r.get('expr',[])
+            if not isinstance(expr,list): continue
+            kinds={k for e in expr if isinstance(e,dict) for k in e}
+            if kinds & {'dnat','redirect','snat'}:
+                warnings.append(f"External NAT rule (manual overlap check): {r.get('family')} {r.get('table')!r}/{r.get('chain')!r} handle {r.get('handle','?')}")
+    except (RuntimeError,OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
+        warnings.append(f'Cannot inspect external NAT: {e}')
+    if len(warnings) > 20:
+        warnings = warnings[:20] + [f'...and {len(warnings)-20} more external warning(s)']
+    return warnings
+
+
+def clean_output(text):
+    return ''.join(c if c in '\n\t' or c.isprintable() else '?' for c in text)
+
+def doctor(s, config_path=CONFIG, explicit_config=False):
+    problems = []
+    timed = any(r['enabled'] and 'expires' in r for r in s['rules'])
+    enabled = any(r['enabled'] for r in s['rules'])
+    if any(r['enabled'] and r.get('expires',2**63)<=int(time.time()) for r in s['rules']):
+        problems.append('expired rules are still ON (expire timer not running?)')
+    for name,cmd in [('Tailscale IPv4',['tailscale','ip','-4']),('Tailscale status',['tailscale','status']),('nft version',['nft','--version']),('IPv4 forwarding',['sysctl','net.ipv4.ip_forward'])]:
+        try:
+            out = clean_output(run(cmd).strip())
+            print(name+': '+out)
+            if name=='IPv4 forwarding' and enabled and not out.endswith('= 1'):
+                problems.append('IPv4 forwarding is disabled while rules are ON')
+        except (RuntimeError,OSError,subprocess.SubprocessError) as e:
+            print(name+': WARNING '+clean_output(str(e))); problems.append(name)
+    active = timer_active()
+    timer_enabled = systemctl_value(['is-enabled','game-share-expire.timer'])
+    print('Expiry timer: '+('active' if active else 'inactive')
+          +(f' (is-enabled: {timer_enabled})' if timer_enabled else ' (not installed?)'))
+    if timed and not active:
+        problems.append('timed rules are ON but game-share-expire.timer is inactive')
+    if timed and timer_enabled not in ('enabled','enabled-runtime','static'):
+        problems.append('timed rules are ON but game-share-expire.timer is not enabled for boot')
+    svc_result = systemctl_value(['show','game-share-expire.service','-p','Result','--value'])
+    if svc_result and svc_result != 'success':
+        print(f'Expiry service last result: {svc_result}')
+        problems.append('game-share-expire.service last run failed')
+    for label,path in [('state dir',DIR),('state DB',DB),('config',Path(config_path))]:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            print(f'WARNING: {label} {path} is not root-owned or is group/other-writable '
+                  f'(uid={st.st_uid}, mode={oct(st.st_mode & 0o777)})')
+            problems.append(f'{label} permissions')
+        if path.is_symlink():
+            print(f'NOTE: {label} {path} is a symlink to {path.resolve()}')
+    if not explicit_config and not Path(config_path).exists():
+        print(f'Config: none at {config_path} (catalog fallback only; no configured profiles)')
+    try:
+        config = read_config(config_path, required=explicit_config)
+        entries = catalog(config)
+        for pname,item in config.get('profiles',{}).items():
+            if item['preset'] not in entries: raise ValueError(f'{pname}: unknown preset {item["preset"]!r}')
+        print(f'Config/catalog: OK ({len(entries)} presets, {len(config.get("profiles",{}))} configured profiles)')
+    except ValueError as e:
+        print('Config/catalog: WARNING '+clean_output(str(e))); problems.append('config/catalog')
+    try:
+        ts=ts_ip(); live=inspect(); synced=matches(live,s,ts)
+        initial = live is None and not s['rules'] and not s['reserved']
+        display(s,synced or initial)
+        if initial:
+            print('Kernel: no table yet (initial state; first mutating command installs it)')
+            if s.get('last_ts') != ts:
+                s['last_ts']=ts; save(s)
+        elif live is not None and not is_ours(live):
+            print(f'WARNING: table {TABLE} exists without the game-share chain layout (foreign or legacy)')
+            problems.append('foreign nft table')
+        elif not synced:
+            problems.append('saved/kernel state mismatch')
+        elif s.get('last_ts') != ts:
+            s['last_ts']=ts; save(s)  # keep the Tailscale-down fallback current
+        for w in external_warnings(s,ts):
+            print('WARNING: '+w)
+            if w.startswith(('Local listener','Cannot inspect')):
+                problems.append('external warning')
+        check_routes(s)
+    except (RuntimeError,OSError,ValueError,IndexError,subprocess.SubprocessError) as e:
+        print('WARNING: '+clean_output(str(e))); problems.append(clean_output(str(e)))
+    if problems:
+        print('Doctor: PROBLEMS: '+'; '.join(dict.fromkeys(problems)))
+        return 1
+    print('Doctor: OK')
+    return 0
+
+def tui(config, explicit_config=False):
+    import curses
+    if not sys.stdin.isatty() or not sys.stdout.isatty(): raise RuntimeError('TUI needs an interactive terminal')
+    def screen(win):
+        cursor=0; message=''; pending=None
+        win.keypad(True)
+        while True:
+            s=load(); rows=sorted(s['rules'],key=lambda r:(r.get('profile',''),r['id']))
+            cursor=max(0,min(cursor,len(rows)-1)); h,w=win.getmaxyx(); win.erase()
+            def put(y,text,style=0,h=h,w=w):
+                if 0<=y<h-1 and w>1:
+                    try: win.addnstr(y,0,text,w-1,style)
+                    except curses.error: pass
+            put(0,f'Game Share {VERSION} | saved state',curses.A_BOLD)
+            try:
+                ts=ts_ip(); synced=matches(inspect(),s,ts); put(1,f'{ts} | '+('revision matches' if synced else 'NOT APPLIED / MISMATCH'))
+            except (ValueError,RuntimeError,OSError,KeyError,TypeError,IndexError,RecursionError,subprocess.SubprocessError) as e: put(1,'Kernel unavailable: '+str(e))
+            put(2,'Up/Down: select  Space: rule  p: profile  x: switch  d: delete')
+            put(3,'a: all OFF  r: refresh screen  q: quit  y: confirm')
+            visible=max(1,h-8); start=max(0,cursor-visible+1)
+            for j,r in enumerate(rows[start:start+visible],start):
+                conflict=any(r['id'] in (a['id'],b['id']) for a,b,_ in conflicts(s))
+                until=''
+                if r['enabled'] and 'expires' in r:
+                    until=' until '+datetime.datetime.fromtimestamp(r['expires']).astimezone().strftime('%m-%d %H:%M')
+                    if r['expires']<=int(time.time()): until+=' EXPIRED'
+                text=f"#{r['id']} {'ON ' if r['enabled'] else 'OFF'} {r.get('profile') or '-'} / {r['name']} {r['proto']}/{r['port']} -> {r['target']}:{r['target_port']}"+until+(' ! shared port' if conflict else '')
+                put(4+j-start,text,curses.A_REVERSE if j==cursor else 0)
+            if not rows: put(4,'No rules. Use create or import-config in CLI.')
+            put(h-3,message); put(h-2, 'Confirm: '+pending[1]+'? y/N' if pending else 'Changes use the same CLI validation and lock.')
+            win.refresh(); k=win.getch()
+            if pending:
+                # Any non-y key (including q/Esc) only cancels the confirmation.
+                action=pending[0] if k==ord('y') else None; pending=None
+            elif k in (ord('q'),27): return
+            else:
+                action=None
+                if k==curses.KEY_UP: cursor-=1
+                elif k==curses.KEY_DOWN: cursor+=1
+                elif k==ord('a'): pending=(['suspend'],'stop ALL rules')
+                elif rows:
+                    r=rows[cursor]; profile=r.get('profile','')
+                    if k==ord(' '): action=['off' if r['enabled'] else 'on',str(r['id'])]
+                    elif k==ord('p') and profile: action=['off' if all(x['enabled'] for x in rows if x.get('profile')==profile) else 'on','--profile',profile]
+                    elif k==ord('x') and profile: pending=(['switch',profile,'--yes'],f'enable only profile {profile!r} and stop all other rules')
+                    elif k==ord('d'): pending=(['del',str(r['id']),'--yes'],f"delete rule #{r['id']} (its port stays guard-reserved)")
+            if action:
+                argv=[sys.executable,str(Path(__file__).resolve())]
+                if explicit_config: argv += ['--config',str(config)]
+                argv += action
+                try:
+                    done=subprocess.run(argv,text=True,capture_output=True,timeout=30,check=False)
+                    lines=[ln for ln in (done.stderr+'\n'+done.stdout).splitlines() if ln.strip()]
+                    # Warnings go to stderr; surface them first, not buried
+                    # behind the OK/display lines.
+                    important=[ln for ln in lines if ln.startswith(('WARNING','Error','NOTE'))]
+                    rest=[ln for ln in lines if ln not in important]
+                    message=' | '.join(important+rest)[:500] if lines else 'OK'
+                except (OSError,subprocess.SubprocessError) as e: message=str(e).replace('\n',' ')[:500]
+    curses.wrapper(screen)
+
+
+def confirm(prompt):
+    if not sys.stdin.isatty(): return False
+    try: return input(prompt).strip().lower()=='y'
+    except EOFError: return False
+
+
+def static_target(value, config, what):
+    # validate-config checks that do not need DNS: alias cycles, public IPs,
+    # and hostname syntax. Actual resolution is still not checked.
+    hosts=config.get('hosts',{}); seen=set()
+    while isinstance(value,str) and value in hosts:
+        try: ipaddress.ip_address(value); break
+        except ValueError: pass
+        if value in seen: raise ValueError(f'{what}: host alias cycle at {value!r}')
+        seen.add(value); value=hosts[value]
+    if not isinstance(value,str) or not value: raise ValueError(f'{what}: missing target')
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        name=value.removesuffix('.')
+        if len(name)>253 or not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*',name):
+            raise ValueError(f'{what}: invalid hostname {value!r}') from None
+    else:
+        target_ip(value)  # raises unless RFC1918
+    return value
+
+
+def config_static_checks(config, entries):
+    warnings=[]
+    for key in config.get('hosts',{}):
+        try: ipaddress.ip_address(key)
+        except ValueError: pass
+        else: warnings.append(f'host alias {key!r} is shadowed by the IP literal and never used')
+        static_target(key,config,f'host {key!r}')
+    if 'default_target' in config:
+        static_target(config['default_target'],config,'default_target')
+    for name,item in config.get('profiles',{}).items():
+        static_target(item.get('target') or config.get('default_target'),config,f'profile {name!r}')
+    for name in config.get('presets',{}):
+        if name in entries and name in preset_metadata(config):
+            warnings.append(f'custom preset {name!r} shadows the catalog preset of the same name')
+    return warnings
+
+
+def warning_config(config_path, explicit_config):
+    # Candidate warnings are advisory: a config that no longer validates
+    # must not block turning a rule on or off.
+    if not explicit_config and not Path(config_path).exists(): return {}
+    try:
+        return read_config(config_path, required=explicit_config,
+                           allow_unreadable=not explicit_config)
+    except ValueError as e:
+        print(f'WARNING: cannot check candidate presets: {e}',file=sys.stderr)
+        return None
+
+
+def confirm_snapshot(args, s):
+    if args.cmd=='del':
+        chosen=selection(s,args)
+        return ('del',sorted(chosen),
+                [copy.deepcopy(r) for r in sorted(s['rules'],key=lambda r:r['id']) if r['id'] in chosen])
+    if args.cmd=='switch':
+        return ('switch',[(r['id'],r.get('profile',''),r['enabled'],r.get('expires'))
+                           for r in sorted(s['rules'],key=lambda r:r['id'])])
+    if args.cmd=='unreserve':
+        return ('unreserve',sorted(map(tuple,s['reserved'])),
+                sorted((r['id'],tuple(keys(r))) for r in s['rules']))
+    return None
+
+
+def candidate_warning(config, preset):
+    if config is None: return
+    try:
+        if preset not in config.get('presets',{}) and preset_metadata(config).get(preset,{}).get('status')=='candidate':
+            print(f'WARNING: {preset} ports are unverified candidates; compare with actual server configuration before enabling.',file=sys.stderr)
+    except ValueError:
+        pass
+
+
+def main():
+    a=argparse.ArgumentParser(description=__doc__, epilog='Examples: add both 7777 192.168.1.10 --profile ARK --off; on --profile ARK; switch ARK; list')
+    a.add_argument('--version',action='version',version='game-share '+VERSION)
+    a.add_argument('--config',type=Path,default=None,help='JSON configuration file (default /etc/game-share/config.json)')
+    sub=a.add_subparsers(dest='cmd',required=True)
+    p=sub.add_parser('add',help='Register a forward'); p.add_argument('proto',choices=['tcp','udp','both']); p.add_argument('port',type=port); p.add_argument('target',nargs='?'); p.add_argument('target_port',type=port,nargs='?'); p.add_argument('--name',default=''); p.add_argument('--profile',default=''); p.add_argument('--off',action='store_true')
+    for cmd in ('on','off','del'):
+        p=sub.add_parser(cmd,help=f'{cmd} rules by ID or profile'); p.add_argument('ids',nargs='*'); p.add_argument('--profile')
+        p.add_argument('--yes','-y',action='store_true',help='confirm deletion' if cmd=='del' else argparse.SUPPRESS)
+        if cmd=='on':
+            ttl=p.add_mutually_exclusive_group()
+            ttl.add_argument('--ttl',type=duration,help='stop automatically after e.g. 3h (needs the expire timer)')
+            ttl.add_argument('--no-ttl',action='store_true',help='clear any existing TTL; without this, re-running "on" keeps the TTL')
+    p=sub.add_parser('list',help='Show saved rules and conflicts'); p.add_argument('--profile')
+    p=sub.add_parser('switch',help='Enable one profile and disable ALL other rules'); p.add_argument('profile'); p.add_argument('--yes','-y',action='store_true')
+    p=sub.add_parser('profile',help='Assign a profile to existing IDs'); p.add_argument('name'); p.add_argument('ids',nargs='+')
+    p=sub.add_parser('unreserve',help='Release a guard-only reserved port (no rule may use it)')
+    p.add_argument('proto',choices=['tcp','udp','both']); p.add_argument('port',type=port); p.add_argument('--yes','-y',action='store_true')
+    for cmd in ('apply','preview','suspend','profiles','import-config','export','doctor','tui','expire','sync-config','refresh'): sub.add_parser(cmd)
+    p=sub.add_parser('presets',help='Search external game catalog'); p.add_argument('query',nargs='?',default=''); p.add_argument('--json',action='store_true')
+    p=sub.add_parser('preset',help='Show preset details'); p.add_argument('name')
+    sub.add_parser('validate-config',help='Validate configuration and game catalog without applying rules')
+    p=sub.add_parser('create',help='Register preset profile (OFF by default)'); p.add_argument('preset'); p.add_argument('--name'); p.add_argument('--target'); p.add_argument('--on',action='store_true')
+    p=sub.add_parser('retarget',help='Resolve and change target of stopped profile'); p.add_argument('profile'); p.add_argument('target',nargs='?')
+    args=a.parse_args()
+    explicit_config = args.config is not None
+    config_path = args.config if explicit_config else CONFIG
+    if args.cmd=='tui':
+        if explicit_config and not config_path.exists():
+            raise ValueError(f'Config file not found: {config_path}')
+        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        return tui(config_path, explicit_config)
+    if args.cmd=='validate-config':
+        config=read_config(config_path, required=True); entries=catalog(config)
+        for name,item in config.get('profiles',{}).items():
+            if item['preset'] not in entries: raise ValueError(f'{name}: unknown preset {item["preset"]!r}')
+        for warning in config_static_checks(config,entries):
+            print('WARNING: '+warning,file=sys.stderr)
+        print(f'OK: {len(entries)} presets; {len(config.get("profiles",{}))} configured profiles (DNS and kernel not checked)'); return
+    if args.cmd in ('presets','preset'):
+        config=read_config(config_path, required=explicit_config, allow_unreadable=not explicit_config)
+        meta=preset_metadata(config); entries=catalog(config,meta)
+        for name in config.get('presets',{}): meta[name]={'title':name,'status':'custom','note':'User-defined preset'}
+        if args.cmd=='preset':
+            if args.name not in entries: raise ValueError(f'Unknown preset: {args.name!r}')
+            names=[args.name]
+        else:
+            names=[k for k in sorted(entries) if args.query.casefold() in (k+' '+meta[k]['title']).casefold()]
+        result=[dict(id=k, **{x:meta[k][x] for x in ('title','status','note','source') if x in meta[k]}, ports=entries[k]) for k in names]
+        if getattr(args,'json',False): print(json.dumps(result,indent=2,ensure_ascii=False)); return
+        for item in result:
+            print(f"{item['id']}: {item['title']} [{item['status']}] — "+', '.join(f'{p}/{n}' for p,n,_ in item['ports']))
+            if args.cmd=='preset':
+                if item.get('note'): print(item['note'])
+                print('Reference:',item.get('source','local config'))
+        if args.cmd=='presets': print(f'{len(result)} preset(s)')
+        return
+    if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+    stopping = args.cmd in ('off','del','suspend','expire','unreserve')
+    if explicit_config and not config_path.exists() and not (stopping or args.cmd in ('list','preview','doctor')):
+        raise ValueError(f'Config file not found: {config_path}')
+    # Resolve DNS before taking the lock where the target is already known,
+    # so a slow resolver does not block the expire timer.
+    if args.cmd in ('add','create','retarget','import-config','sync-config','refresh'):
+        pre_config=read_config(config_path, required=explicit_config)
+        if args.cmd in ('add','create','retarget'):
+            resolve_target(getattr(args,'target',None),pre_config)
+        elif args.cmd in ('import-config','sync-config'):
+            for item in pre_config.get('profiles',{}).values():
+                resolve_target(item.get('target'),pre_config)
+        elif DB.exists():
+            for spec in {r['target_spec'] for r in load()['rules'] if r.get('target_spec')}:
+                resolve_target(spec,pre_config)
+    # Confirmations happen before taking the lock: an idle prompt must not
+    # block the expire timer (or pile up expire processes behind flock).
+    # The confirmed set is snapshotted and re-checked under the lock, so a
+    # concurrent change during the prompt aborts instead of being swept in.
+    needs_confirm = (args.cmd=='del' and not args.yes) or (args.cmd=='switch' and not args.yes) or (args.cmd=='unreserve' and not args.yes)
+    snapshot = None
+    if needs_confirm:
+        pre=load() if DB.exists() else {'next_id':1,'rules':[],'reserved':[]}
+        if args.cmd=='switch':
+            if not any(r.get('profile','')==args.profile for r in pre['rules']):
+                raise ValueError(f'Unknown profile: {args.profile!r}')
+            prompt=f'Enable only {args.profile!r} and stop all other rules? [y/N] '
+        elif args.cmd=='del':
+            if getattr(args,'profile',None) is not None and args.ids: raise ValueError('Use IDs or --profile, not both')
+            chosen=selection(pre,args)
+            if not chosen and getattr(args,'profile',None) is not None: raise ValueError(f'Unknown profile: {args.profile!r}')
+            if not chosen: raise ValueError('Specify IDs, all, or --profile NAME')
+            unknown=chosen-{r['id'] for r in pre['rules']}
+            if unknown: raise ValueError(f'Unknown IDs: {sorted(unknown)}')
+            prompt=(f"Permanently delete rule(s) {sorted(chosen)}"
+                    +(f" of profile {args.profile!r}" if args.profile else '')
+                    +'? Their ports stay guard-reserved. [y/N] ')
+        else:
+            wanted={(pp,args.port) for pp in (('tcp','udp') if args.proto=='both' else (args.proto,))}
+            if any(set(keys(r)) & wanted for r in pre['rules']):
+                raise ValueError('A rule still uses that port; delete the rule first, then unreserve')
+            releasing=sorted(wanted & {tuple(x) for x in pre['reserved']})
+            if not releasing: raise ValueError(f'Not reserved: {args.proto}/{args.port}')
+            prompt=('Release guard reservation for '+', '.join(f'{pp}/{n}' for pp,n in releasing)
+                    +'? A stale conntrack entry or a Pi-local listener on that port may become reachable via Tailscale. [y/N] ')
+        snapshot=confirm_snapshot(args,pre)
+        if not confirm(prompt):
+            print('Cancelled (use --yes for automation).'); return 1
+    os.umask(0o077); DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if not DIR.is_symlink(): os.chmod(DIR,0o700)
+    with (DIR/'lock').open('a') as lock:
+        os.fchmod(lock.fileno(),0o600)
+        if args.cmd=='expire':
+            try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('WARNING: another game-share command is running; expiry will retry on the next timer tick',file=sys.stderr)
+                return 1
+        elif args.cmd in ('list','export','profiles'):
+            fcntl.flock(lock,fcntl.LOCK_SH)
+        else:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+        s=load()
+        if snapshot is not None and confirm_snapshot(args,s)!=snapshot:
+            raise RuntimeError('State changed while confirming; nothing was done. Re-run the command.')
+        if args.cmd=='list' and args.profile is not None and not any(r.get('profile','')==args.profile for r in s['rules']):
+            raise ValueError(f'Unknown profile: {args.profile!r}')
+        if args.cmd=='doctor': return doctor(s, config_path, explicit_config)
+        if args.cmd=='export': print(json.dumps(s,indent=2,ensure_ascii=False)); return
+        if args.cmd=='profiles':
+            for name in sorted({r.get('profile','') for r in s['rules']}):
+                rows=[r for r in s['rules'] if r.get('profile','')==name]
+                print(f"{name or '(ungrouped)'}: {sum(r['enabled'] for r in rows)}/{len(rows)} saved ON")
+            return
+        expire_guard_only=False; pending_ttl=None
+        try: ts=ts_ip()
+        except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
+            # Stopping must stay possible while Tailscale is down: fall back
+            # to the address the guard table was last rendered for.
+            if (stopping or args.cmd in ('list','preview')) and s.get('last_ts'):
+                ts=s['last_ts']
+                print(f'WARNING: Tailscale address unavailable ({e}); using last known {ts}',file=sys.stderr)
+            elif args.cmd=='expire' and not s['rules'] and not s['reserved']:
+                return  # fresh install, nothing to expire
+            elif args.cmd=='suspend' and not s['rules'] and not s['reserved']:
+                print('OK: suspend (nothing registered)'); return
+            elif args.cmd=='list':
+                display(s,False,args.profile); print(f'Kernel inspection unavailable: {e}'); return
+            else: raise
+        try: live=inspect()
+        except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
+            if args.cmd=='list':
+                display(s,False,args.profile); print(f'Kernel inspection unavailable: {e}'); return
+            if stopping:
+                # Record the desired stopping state even though the kernel
+                # cannot be inspected or updated right now.
+                now=int(time.time())
+                if args.cmd=='expire' and not any(r.get('expires',2**63)<=now for r in s['rules']):
+                    print(f'WARNING: kernel inspection unavailable ({e}); expiry will retry',file=sys.stderr)
+                    return 1
+                expire_rules(s,now)
+                if args.cmd=='suspend':
+                    for r in s['rules']: r['enabled']=False; r.pop('expires',None)
+                elif args.cmd in ('off','del'):
+                    if getattr(args,'profile',None) is not None and args.ids: raise ValueError('Use IDs or --profile, not both') from e
+                    mutate(s,args)
+                elif args.cmd=='unreserve':
+                    wanted={(pp,args.port) for pp in (('tcp','udp') if args.proto=='both' else (args.proto,))}
+                    if any(set(keys(r)) & wanted for r in s['rules']):
+                        raise ValueError('A rule still uses that port; delete the rule first, then unreserve') from e
+                    s['reserved']=[x for x in s['reserved'] if tuple(x) not in wanted]
+                    validate(s)
+                s['last_ts']=ts; save(s)
+                raise RuntimeError(f'Kernel inspection failed ({e}); desired stopping state was recorded, '
+                                   'but kernel rules may still forward. Revoke Node Sharing if stopping urgently.') from e
+            raise
+        synced=matches(live,s,ts)
+        if args.cmd=='list':
+            initial = live is None and not s['rules'] and not s['reserved']
+            display(s,synced or initial,args.profile); return
+        if args.cmd=='preview':
+            if live is not None and not is_ours(live):
+                raise RuntimeError(f'Table {TABLE} exists but does not have the game-share chain layout; '
+                                   'apply would refuse to replace it, so there is no batch to preview.')
+            shown=copy.deepcopy(s); expire_rules(shown); shown['last_ts']=ts
+            if shown!=s: print('NOTE: preview applies pending TTL expiry, as apply would',file=sys.stderr)
+            print(batch(shown,ts,live),end=''); return
+        reserved_before={tuple(x) for x in s['reserved']}
+        if args.cmd=='suspend':
+            for r in s['rules']:
+                r['enabled']=False; r.pop('expires',None)
+        elif args.cmd=='expire':
+            now=int(time.time())
+            due=any(r.get('expires',2**63)<=now for r in s['rules'])
+            if live is None:
+                if not due and not s['reserved']:
+                    return  # nothing registered: no table needed
+                # Table missing (reboot/manual deletion) with reserved ports:
+                # install the guard table so stale DNAT conntrack / Pi-local
+                # listeners stay blocked, whether or not a TTL is due and
+                # whether or not permanent rules are saved ON. Permanent
+                # rules are never reopened here (guard_only); apply does that.
+                expire_rules(s,now)
+                expire_guard_only=any(r['enabled'] for r in s['rules'])
+            elif synced and not due:
+                if s.get('last_ts')!=ts:
+                    s['last_ts']=ts; save(s)
+                return
+            elif not is_ours(live):
+                expire_rules(s,now)  # commit() records state, then refuses the foreign table
+            elif not due:
+                if guard_only_matches(live,s,ts):
+                    return  # guard installed, ON rules deliberately not reopened
+                # Mismatch with no TTL due: do not kill permanent forwards
+                # from the timer; list/doctor show the mismatch for apply/suspend.
+                print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
+                return 1
+            else:
+                if not synced:
+                    print('WARNING: saved/kernel state mismatch; expiring due rules and re-rendering desired state',file=sys.stderr)
+                was_guard_only=guard_only_matches(live,s,ts)
+                expire_rules(s,now)
+                expire_guard_only=was_guard_only and any(r['enabled'] for r in s['rules'])
+        elif args.cmd!='apply':
+            initial = live is None and not s['rules'] and not s['reserved']
+            if not synced and not initial and (DB.exists() or live is not None) and args.cmd not in ('off','del','unreserve'):
+                raise RuntimeError('Saved/kernel state mismatch. Use suspend (all OFF) or apply (restore saved state) first.')
+            expired_ids={r['id'] for r in s['rules'] if r.get('expires',2**63)<=int(time.time())}
+            expire_rules(s)  # a rule whose TTL already elapsed counts as OFF below
+            if args.cmd=='create':
+                config=read_config(config_path, required=explicit_config)
+                s=register_profile(s,args.name or args.preset,args.preset,args.target,config,args.on)
+                candidate_warning(config,args.preset)
+            elif args.cmd=='import-config':
+                config=read_config(config_path, required=explicit_config)
+                if not config.get('profiles'): print('WARNING: no profiles in config; nothing to import',file=sys.stderr)
+                s=import_profiles(s,config)
+                for item in config.get('profiles',{}).values(): candidate_warning(config,item['preset'])
+            elif args.cmd=='sync-config':
+                config=read_config(config_path, required=explicit_config)
+                if not config.get('profiles'): print('WARNING: no profiles in config; declared profiles are left unchanged',file=sys.stderr)
+                before={r.get('profile',''):r.get('preset') for r in s['rules']}
+                s=sync_profiles(s,config)
+                for pname,item in config.get('profiles',{}).items():
+                    if before.get(pname)!=item['preset']: candidate_warning(config,item['preset'])
+            elif args.cmd=='refresh':
+                s=refresh_targets(s,read_config(config_path, required=explicit_config))
+            elif args.cmd=='retarget':
+                s=retarget(s,args.profile,args.target,read_config(config_path, required=explicit_config))
+            elif args.cmd=='switch':
+                selected={r['id'] for r in s['rules'] if r.get('profile','')==args.profile}
+                if selected & expired_ids:
+                    raise RuntimeError('Selected profile has a rule whose TTL already elapsed; '
+                                       're-enable it explicitly with on --ttl/--no-ttl instead of switch')
+                switch(s,args.profile)
+                config=warning_config(config_path,explicit_config)
+                for preset in {r.get('preset') or r.get('profile','') for r in s['rules'] if r['enabled']}:
+                    if preset: candidate_warning(config,preset)
+            elif args.cmd=='profile':
+                parsed=parse_ids(args.ids)
+                if parsed is None: raise ValueError('profile takes numeric IDs, not "all"')
+                ids=parsed
+                unknown=ids-{r['id'] for r in s['rules']}
+                if unknown: raise ValueError(f'Unknown IDs: {sorted(unknown)}')
+                for r in s['rules']:
+                    if r['id'] in ids: r['profile']=args.name
+                validate(s)
+            elif args.cmd=='unreserve':
+                wanted={(p,args.port) for p in (('tcp','udp') if args.proto=='both' else (args.proto,))}
+                if any(set(keys(r)) & wanted for r in s['rules']):
+                    raise ValueError('A rule still uses that port; delete the rule first, then unreserve')
+                if not wanted & {tuple(x) for x in s['reserved']}:
+                    raise ValueError(f'Not reserved: {args.proto}/{args.port}')
+                s['reserved']=[x for x in s['reserved'] if tuple(x) not in wanted]
+                validate(s)
+                print('WARNING: stale conntrack or a Pi-local listener on that port may now be reachable via Tailscale',file=sys.stderr)
+            else:
+                if getattr(args,'profile',None) is not None and getattr(args,'ids',[]): raise ValueError('Use IDs or --profile, not both')
+                if args.cmd=='add':
+                    config=read_config(config_path, required=explicit_config); spec=args.target or config.get('default_target'); args.target=resolve_target(spec,config)
+                mutate(s,args)
+                if args.cmd=='on':
+                    chosen=selection(s,args)
+                    if chosen & expired_ids and not args.ttl and not args.no_ttl:
+                        raise RuntimeError('A selected rule\'s TTL already elapsed; '
+                                           'specify --ttl to re-time it or --no-ttl to make it permanent')
+                    if args.ttl: pending_ttl=(chosen,args.ttl)  # clock starts at commit, below
+                    elif args.no_ttl:
+                        for r in s['rules']:
+                            if r['id'] in chosen: r.pop('expires',None)
+                    # neither flag: keep any existing (unelapsed) TTL
+                    config=warning_config(config_path,explicit_config)
+                    for preset in {r.get('preset') or r.get('profile','') for r in s['rules'] if r['id'] in chosen}:
+                        if preset: candidate_warning(config,preset)
+                if args.cmd=='add': s['rules'][-1]['target_spec']=spec
+            if not synced and (DB.exists() or live is not None) and args.cmd in ('off','del','unreserve') and any(r['enabled'] for r in s['rules']):
+                raise RuntimeError('Saved/kernel state mismatch: targeted stop is only allowed when it turns everything OFF. '
+                                   'Use suspend (all OFF) or apply (restore saved state) first.')
+            for a,b,overlap in conflicts(s):
+                print('WARNING: shared port (cannot enable together): '+conflict_text(a,b,overlap),file=sys.stderr)
+            new_management=sorted({tuple(x) for x in s['reserved']}-reserved_before)
+            new_management=[k for k in new_management if k[1] in MANAGEMENT_PORTS]
+            if new_management:
+                print('WARNING: guard-reserving management port(s) '+', '.join(f'{p}/{n}' for p,n in new_management)
+                      +'; Pi-local services there become unreachable via Tailscale even while OFF, until unreserve',file=sys.stderr)
+        expire_rules(s)
+        if (pending_ttl or any(r['enabled'] and 'expires' in r for r in s['rules'])) and not timer_active():
+            if args.cmd in ('on','switch','apply'):
+                raise RuntimeError('Enable game-share-expire.timer before applying timed rules (or use on --no-ttl)')
+            if args.cmd not in ('off','del','suspend','expire','unreserve'):
+                print('WARNING: timed rules are ON but game-share-expire.timer is inactive; TTL will not be enforced',file=sys.stderr)
+        if args.cmd in ('add','create','on','switch','apply','sync-config','refresh'):
+            for warning in external_warnings(s,ts): print('WARNING: '+warning,file=sys.stderr)
+        if pending_ttl:
+            chosen,ttl=pending_ttl
+            for r in s['rules']:
+                if r['id'] in chosen: r['expires']=int(time.time())+ttl
+        if args.cmd=='expire':
+            try:
+                commit(s,ts,live,persist=False,check=False,
+                       guard_only=expire_guard_only,persist_foreign=True)
+            except (RuntimeError,OSError):
+                s['last_ts']=ts; save(s)  # record the stopped state even if the table could not be replaced
+                raise
+            try: save(s)
+            except OSError as e:
+                raise RuntimeError(f'Kernel updated but saving state failed ({e}); expiry will retry on the next timer tick') from e
+        else:
+            commit(s,ts,live,check=args.cmd not in ('off','del','suspend','expire','unreserve'),
+                   persist_foreign=stopping)
+        print('OK:',args.cmd)
+        display(s,not expire_guard_only)
+
+
+if __name__=='__main__':
+    try: sys.exit(main())
+    except (ValueError,RuntimeError,OSError,IndexError,KeyError,TypeError,RecursionError,subprocess.SubprocessError,argparse.ArgumentTypeError) as e:
+        sys.exit(f'Error: {e}')
