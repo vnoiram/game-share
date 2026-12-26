@@ -136,7 +136,7 @@ class CatalogTests(unittest.TestCase):
  def test_external_file(self):
   with tempfile.TemporaryDirectory() as d:
    path=Path(d)/'catalog.json'; path.write_text('{"schema":1,"games":{}}')
-   self.assertEqual(g.catalog({'preset_file':str(path)}),{})
+   with self.assertRaisesRegex(ValueError,'Empty preset catalog'): g.catalog({'preset_file':str(path)})
 
 class ReviewTests(unittest.TestCase):
  def test_duplicate_json(self):
@@ -167,12 +167,42 @@ class FixTests(unittest.TestCase):
  def setUp(self): self.s={'next_id':1,'rules':[],'reserved':[]}; self.ts='100.100.10.20'
  def add(self,off=False,port=25565):
   g.mutate(self.s,argparse.Namespace(cmd='add',proto='tcp',port=port,target='192.168.1.100',target_port=None,name='t',off=off))
- def test_timer_active_inactive(self):
-  # systemctl is-active exits non-zero with "inactive" on stdout
-  done=subprocess.CompletedProcess([],4,stdout='inactive\n',stderr='')
-  with patch.object(g.subprocess,'run',return_value=done): self.assertFalse(g.timer_active())
-  done=subprocess.CompletedProcess([],0,stdout='active\n',stderr='')
-  with patch.object(g.subprocess,'run',return_value=done): self.assertTrue(g.timer_active())
+ def test_oneshot_schedule_systemd(self):
+  self.add(); self.s['rules'][0]['expires']=int(time.time())+3600
+  calls=[]
+  def fake_capture(args): calls.append(args); return 0,''
+  with patch.object(g,'init_system',return_value='systemd'), patch.object(g,'capture',side_effect=fake_capture):
+   self.assertTrue(g.schedule_expiry(self.s))
+  self.assertTrue(any(c[0]=='systemd-run' and any(x.startswith('--on-calendar=@') for x in c) for c in calls))
+  # no timed rules: cancels and installs nothing
+  calls.clear(); self.s['rules'][0].pop('expires')
+  with patch.object(g,'init_system',return_value='systemd'), patch.object(g,'capture',side_effect=fake_capture):
+   self.assertTrue(g.schedule_expiry(self.s))
+  self.assertFalse(any(c[0]=='systemd-run' for c in calls))
+ def test_oneshot_schedule_openrc_sleep(self):
+  self.add(); self.s['rules'][0]['expires']=int(time.time())+3600
+  with tempfile.TemporaryDirectory() as d, \
+       patch.object(g,'DIR',Path(d)), patch.object(g,'init_system',return_value='openrc'), \
+       patch.object(g.subprocess,'Popen') as popen:
+   popen.return_value.pid=4242
+   self.assertTrue(g.schedule_expiry(self.s))
+   self.assertEqual((Path(d)/'expire-oneshot.pid').read_text().strip(),'4242')
+   cmd=popen.call_args[0][0][2]
+   self.assertIn('game-share-expire-oneshot',cmd); self.assertIn('expire',cmd)
+ def test_boot_hook_enabled_openrc(self):
+  with patch.object(g,'init_system',return_value='openrc'), \
+       patch.object(g,'capture',return_value=(0,'game-share-expire | default')):
+   self.assertTrue(g.boot_hook_enabled())
+  with patch.object(g,'init_system',return_value='openrc'), \
+       patch.object(g,'capture',return_value=(0,'game-share-expire | shutdown')):
+   self.assertFalse(g.boot_hook_enabled())
+ def test_apply_expiry_boot_deletes_unfired(self):
+  self.add(); self.s['rules'][0]['expires']=1
+  g.apply_expiry(self.s,100,boot=True)
+  self.assertEqual(self.s['rules'],[]); self.assertEqual(self.s['last_expire'],100)
+  self.add(); self.s['rules'][0]['expires']=1
+  g.apply_expiry(self.s,100,boot=False)
+  self.assertEqual(len(self.s['rules']),1); self.assertFalse(self.s['rules'][0]['enabled'])
  def test_alias_chain_cycle_and_ip_precedence(self):
   c={'hosts':{'a':'b','b':'192.168.1.50'}}
   self.assertEqual(g.resolve_target('a',c),'192.168.1.50')
@@ -267,7 +297,7 @@ class FixTests(unittest.TestCase):
   b=g.sync_profiles(a,c2)
   self.assertEqual(b['rules'][0]['target_spec'],'other'); self.assertTrue(b['rules'][0]['enabled'])
   a['rules'][0]['enabled']=False; a['rules'][0]['expires']=7777777777
-  self.assertEqual(g.sync_profiles(a,c2)['rules'][0]['expires'],7777777777)
+  self.assertNotIn('expires',g.sync_profiles(a,c2)['rules'][0])  # OFF rules carry no TTL
  def test_parse_ids(self):
   self.assertIsNone(g.parse_ids(['all']))
   self.assertEqual(g.parse_ids(['1','2','2']),{1,2})
@@ -283,14 +313,14 @@ class FixTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d, \
        patch.object(g,'DIR',Path(d)), patch.object(g,'DB',Path(d)/'rules.json'), \
        patch.object(g,'run',side_effect=[self.ts,'status','nftables v1','net.ipv4.ip_forward = 1']), \
-       patch.object(g,'timer_active',return_value=False), \
+       patch.object(g,'oneshot_present',return_value=False), patch.object(g,'boot_hook_enabled',return_value=True), patch.object(g,'schedule_expiry',return_value=False), \
        patch.object(g,'ts_ip',return_value=self.ts), \
        patch.object(g,'inspect',return_value=live_for(self.s,self.ts)), \
        patch.object(g,'external_warnings',return_value=[]), \
        patch.object(g,'check_routes',return_value=None):
    out=io.StringIO()
    with redirect_stdout(out): rc=g.doctor(self.s,Path(d)/'config.json',False)
-  self.assertEqual(rc,1); self.assertIn('Expiry timer: inactive',out.getvalue())
+  self.assertEqual(rc,1); self.assertIn('one-shot MISSING',out.getvalue())
 
 class IsolationTests(unittest.TestCase):
  def test_suite_never_uses_installed_paths(self):
@@ -310,6 +340,7 @@ class MainTests(unittest.TestCase):
             patch.object(g,'inspect',return_value=inspect_value),
             patch.object(g,'commit',side_effect=fake_commit),
             patch.object(g,'external_warnings',return_value=[]),
+            patch.object(g,'schedule_expiry',return_value=True),
             patch.object(sys,'argv',['game-share']+argv)]
    for p in patches+list(extra_patches): p.start()
    err=io.StringIO()
@@ -342,16 +373,16 @@ class MainTests(unittest.TestCase):
  def test_on_preserves_ttl_and_no_ttl_clears(self):
   exp=int(time.time())+3600; s=self.state(expires=exp)
   result,captured,_,_=self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'),
-      extra_patches=[patch.object(g,'timer_active',return_value=True)])
+      extra_patches=[])
   self.assertEqual(captured['s']['rules'][0]['expires'],exp)
   result,captured,_,_=self.run_main(['on','1','--no-ttl'],s,inspect_value=live_for(s,'100.100.10.20'),
-      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+      extra_patches=[])
   self.assertNotIn('expires',captured['s']['rules'][0])
- def test_on_ttl_timer_inactive_clear_error(self):
+ def test_on_ttl_schedule_failure_warns(self):
   s=self.state(enabled=False)
-  with self.assertRaisesRegex(RuntimeError,'expire.timer'):
-   self.run_main(['on','1','--ttl','1h'],s,inspect_value=live_for(s,'100.100.10.20'),
-      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+  result,captured,_,_=self.run_main(['on','1','--ttl','1h'],s,inspect_value=live_for(s,'100.100.10.20'),
+      extra_patches=[patch.object(g,'schedule_expiry',return_value=False)])
+  self.assertEqual(result,1); self.assertIn('one-shot',captured['stderr'])
  def test_unreserve(self):
   s={'next_id':1,'rules':[],'reserved':[['tcp',22]]}
   result,captured,_,_=self.run_main(['unreserve','tcp','22','--yes'],s,
@@ -440,8 +471,7 @@ class SelfReviewTests(unittest.TestCase):
  def doctor_run(self,state,live,warnings):
   with tempfile.TemporaryDirectory() as d, \
        patch.object(g,'run',side_effect=[self.ts,'status','nftables v1','net.ipv4.ip_forward = 1']), \
-       patch.object(g,'timer_active',return_value=False), \
-       patch.object(g,'systemctl_value',side_effect=lambda a: 'disabled' if a[0]=='is-enabled' else 'success'), \
+       patch.object(g,'oneshot_present',return_value=False), patch.object(g,'boot_hook_enabled',return_value=False), \
        patch.object(g,'ts_ip',return_value=self.ts), \
        patch.object(g,'inspect',return_value=live), \
        patch.object(g,'external_warnings',return_value=warnings), \
@@ -469,9 +499,9 @@ class SelfReviewMainTests(MainTests):
   s=self.state(expires=1)
   with self.assertRaisesRegex(RuntimeError,'already elapsed'):
    self.run_main(['on','1'],s,inspect_value=live_for(s,'100.100.10.20'),
-       extra_patches=[patch.object(g,'timer_active',return_value=False)])
+       extra_patches=[])
   result,captured,_,_=self.run_main(['on','1','--no-ttl'],s,inspect_value=live_for(s,'100.100.10.20'),
-      extra_patches=[patch.object(g,'timer_active',return_value=False)])
+      extra_patches=[])
   self.assertNotIn('expires',captured['s']['rules'][0])
  def test_switch_expired_rejected(self):
   s=self.state(expires=1)
@@ -597,7 +627,7 @@ class SelfReviewMainTests(MainTests):
    lock=open(d/'lock','a'); _fcntl.flock(lock,_fcntl.LOCK_EX)
    try:
     with patch.object(g,'DIR',d), patch.object(g,'DB',db), \
-         patch.object(sys,'argv',['game-share','expire']):
+         patch.object(sys,'argv',['game-share','expire']), patch.object(g.time,'sleep',lambda *_: None):
      with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
       self.assertEqual(g.main(),1)
    finally: lock.close()
@@ -616,7 +646,7 @@ class V651Tests(unittest.TestCase):
  def test_expire_nothing_registered_no_table(self):
   s={'next_id':1,'rules':[],'reserved':[]}
   result,captured,_,_=self.run_main(['expire'],s,inspect_value=None)
-  self.assertNotIn('s',captured); self.assertIsNone(result)
+  self.assertNotIn("s",captured); self.assertEqual(result,0)
  def test_expire_guard_then_stable(self):
   # Next timer tick sees the guard-only table and leaves it alone (exit 0).
   s=self.state()
@@ -624,7 +654,7 @@ class V651Tests(unittest.TestCase):
         or ('rule' in x and x['rule']['chain']=='gate' and 'return' in x['rule']['expr'][1]))]
   self.assertTrue(g.guard_only_matches(live,s,'100.100.10.20'))
   result,captured,_,_=self.run_main(['expire'],s,inspect_value=live)
-  self.assertNotIn('s',captured); self.assertIsNone(result)
+  self.assertNotIn("s",captured); self.assertEqual(result,0)
  def test_normal_expiry_has_no_mismatch_warning(self):
   # Kernel in sync and a TTL due is the normal case: no mismatch warning.
   s=self.state(expires=1)

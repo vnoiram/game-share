@@ -9,6 +9,8 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import signal
 import socket
 import stat
 import subprocess
@@ -24,7 +26,7 @@ TS_IF = 'tailscale0'
 CONFIG = Path('/etc/game-share/config.json')
 PRESET_FILE = Path('/etc/game-share/game-presets.json')
 
-VERSION = '6.5.1'
+VERSION = '6.7.3'
 MANAGEMENT_PORTS = {22,53,80,443,3389,5900,8080,8443}
 MAX_JSON_BYTES = 10_000_000
 
@@ -60,6 +62,7 @@ def preset_metadata(config):
     if not isinstance(data, dict) or type(data.get('schema')) is not int or data.get('schema') != 1 or not isinstance(data.get('games'), dict):
         raise ValueError('Invalid preset catalog schema: '+str(path))
     games = data['games']
+    if not games: raise ValueError('Empty preset catalog: '+str(path))
     for key, item in games.items():
         if not re.fullmatch(r'[a-z0-9][a-z0-9-]*',key) or not isinstance(item,dict) or not clean_text(item.get('title')) or item.get('status') not in ('reference','candidate'):
             raise ValueError(f'Invalid catalog entry: {key!r}')
@@ -208,22 +211,153 @@ def run(args, data=None):
     return p.stdout
 
 
-def timer_active():
-    # systemctl is-active exits non-zero and prints "inactive" on stdout when
-    # the timer is off, so it cannot go through run().
-    return systemctl_value(['is-active','game-share-expire.timer']) == 'active'
+def cmd_exists(name):
+    return any((Path(d)/name).is_file() and os.access(Path(d)/name, os.X_OK)
+               for d in ('/usr/sbin','/usr/bin','/sbin','/bin'))
+
+
+def init_system():
+    # systemd (Raspberry Pi OS etc.) or OpenRC (Alpine). Prefer what is
+    # actually running; fall back to whichever tool is installed.
+    if Path('/run/systemd/system').is_dir(): return 'systemd'
+    if Path('/run/openrc').exists(): return 'openrc'
+    try:
+        if 'ID=alpine' in Path('/etc/os-release').read_text(encoding='utf-8',errors='ignore'):
+            return 'openrc'
+    except OSError:
+        pass
+    if cmd_exists('rc-service') and not cmd_exists('systemctl'): return 'openrc'
+    if cmd_exists('systemctl'): return 'systemd'
+    if cmd_exists('rc-service'): return 'openrc'
+    return 'none'
+
+
+def capture(args):
+    try:
+        p = subprocess.run([cmd_path(args[0])]+list(args[1:]),
+                           text=True, capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ''
+    return p.returncode, p.stdout.strip()
+
+
+ONESHOT_UNIT = 'game-share-expire-oneshot'
+ONESHOT_MARKER = 'game-share-expire-oneshot'
+
+
+def nearest_expiry(s, now=None):
+    now=int(time.time()) if now is None else now
+    future=[r['expires'] for r in s['rules'] if r['enabled'] and r.get('expires',0)>now]
+    return min(future) if future else None
+
+
+def executable_path():
+    argv0=Path(sys.argv[0])
+    try:
+        resolved=argv0.resolve()
+        if resolved.is_file(): return str(resolved)
+    except OSError:
+        pass
+    return '/usr/local/sbin/game-share'
+
+
+def oneshot_pidfile():
+    return DIR/'expire-oneshot.pid'
+
+
+def oneshot_present():
+    if init_system() == 'systemd':
+        return systemctl_value(['is-active',ONESHOT_UNIT+'-*.timer']) == 'active'
+    try:
+        pid=int(oneshot_pidfile().read_text(encoding='ascii').strip())
+        cmdline=Path(f'/proc/{pid}/cmdline').read_bytes()
+    except (OSError,ValueError):
+        return False
+    return ONESHOT_MARKER.encode() in cmdline
+
+
+def cancel_oneshot():
+    if init_system() == 'systemd':
+        # Stop only timers, never the service: when expire itself runs
+        # inside the one-shot service, stopping it would kill this
+        # process before the next timer is armed.
+        capture(['systemctl','stop',ONESHOT_UNIT+'-*.timer'])
+        try: (DIR/'expire-oneshot.when').unlink()
+        except OSError: pass
+        return
+    try:
+        pid=int(oneshot_pidfile().read_text(encoding='ascii').strip())
+        if ONESHOT_MARKER.encode() in Path(f'/proc/{pid}/cmdline').read_bytes():
+            os.kill(pid,signal.SIGTERM)
+    except (OSError,ValueError):
+        pass
+    try: oneshot_pidfile().unlink()
+    except OSError: pass
+
+
+def schedule_expiry(s):
+    """Install one one-shot timer at the nearest TTL expiry (no polling).
+
+    Returns True when a timer is installed or none is needed, False when
+    installation failed. The boot hook re-runs expire, so a timer lost to
+    reboot/power loss is caught there: an elapsed expiry still ON in the
+    DB is the evidence it never fired.
+    """
+    cancel_oneshot()
+    when=nearest_expiry(s)
+    if when is None: return True
+    delay=max(1,when-int(time.time()))
+    exe=executable_path()
+    # Retry briefly if another command holds the lock at fire time.
+    fire=f'{shlex.quote(exe)} expire'  # retry lives in expire itself
+    if init_system() == 'systemd':
+        # Unique unit per arming: re-arming from inside the running
+        # one-shot service must not collide with its own unit name.
+        rc,_=capture(['systemd-run',f'--on-calendar=@{when}',
+                      f'--unit={ONESHOT_UNIT}-{when}',
+                      '--collect','/bin/sh','-c',fire])
+        if rc == 0:
+            try: (DIR/'expire-oneshot.when').write_text(str(when)+'\n',encoding='ascii')
+            except OSError: pass
+        return rc == 0
+    try:
+        proc=subprocess.Popen(['/bin/sh','-c',
+                               f'{ONESHOT_MARKER}=1; sleep {delay}; {fire}'],
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,start_new_session=True)
+        oneshot_pidfile().write_text(str(proc.pid)+'\n',encoding='ascii')
+        (DIR/'expire-oneshot.when').write_text(str(when)+'\n',encoding='ascii')
+        return True
+    except OSError:
+        return False
+
+
+def timer_active(s=None):
+    # Kept name: "will TTL expiry be enforced?" With no timed rules, yes.
+    if s is not None and nearest_expiry(s) is None:
+        return not any(r['enabled'] and 'expires' in r for r in s['rules'])
+    return oneshot_present()
+
+
+def boot_hook_enabled():
+    if init_system() == 'openrc':
+        rc, out = capture(['rc-update','show'])
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split('|')]
+            if parts[0:1] == ['game-share-expire'] and len(parts) > 1 \
+                    and parts[1] in ('default','boot','sysinit'):
+                return True
+        return False
+    return systemctl_value(['is-enabled','game-share-expire.service']) in ('enabled','enabled-runtime','static')
 
 
 def systemctl_value(args):
-    try:
-        p = subprocess.run([cmd_path('systemctl')]+args,
-                           text=True, capture_output=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return ''
-    return p.stdout.strip()
+    return capture(['systemctl']+args)[1]
 
 
 def port(s):
+    if isinstance(s,str) and not re.fullmatch(r'[0-9]+',s):
+        raise argparse.ArgumentTypeError('port must be 1..65535')
     try:
         n = int(s)
     except (ValueError, TypeError):
@@ -262,6 +396,8 @@ def validate(s):
         raise ValueError('invalid database')
     if not isinstance(s.get('rules'), list) or not isinstance(s.get('reserved'), list):
         raise ValueError('invalid database lists')
+    if 'last_expire' in s and (type(s['last_expire']) is not int or s['last_expire'] < 0):
+        raise ValueError('invalid last_expire')
     if 'last_ts' in s:
         try: last = ipaddress.IPv4Address(s['last_ts'])
         except (ValueError, TypeError): raise ValueError('invalid last_ts') from None
@@ -291,6 +427,7 @@ def validate(s):
         ks = set(keys(r))
         if not ks <= reserved: raise ValueError('missing reserved ports')
         if 'expires' in r and (type(r['expires']) is not int or r['expires'] < 0): raise ValueError('Invalid expiry')
+        if not r['enabled']: r.pop('expires',None)  # TTL only exists while ON
         if 'target_spec' in r and r['target_spec'] is not None and not clean_text(r['target_spec'], 4096):
             raise ValueError('invalid target_spec')
         if 'preset' in r and not clean_text(r['preset'], 80): raise ValueError('invalid preset name in rule')
@@ -564,6 +701,8 @@ def mutate(s, args):
         s['reserved']=[list(k) for k in sorted(set(map(tuple,s['reserved'])) | set(keys(r)))]
     else:
         selector = getattr(args,'profile',None)
+        if selector is not None and getattr(args,'ids',None):
+            raise ValueError('Use IDs or --profile, not both')
         if selector is not None:
             ids = {r['id'] for r in s['rules'] if r.get('profile','') == selector}
             if not ids: raise ValueError(f'Unknown profile: {selector}')
@@ -644,6 +783,20 @@ def expire_rules(s, now=None):
     return s
 
 
+def apply_expiry(s, now, boot=False):
+    # Evidence the one-shot/boot check ran. At boot, a due rule still ON
+    # means its one-shot never fired (power loss, kill, timer lost):
+    # delete it outright instead of merely turning it OFF.
+    s['last_expire']=now
+    if boot:
+        s['rules']=[r for r in s['rules']
+                    if not (r['enabled'] and r.get('expires',2**63)<=now)]
+        expire_rules(s,now)
+    else:
+        expire_rules(s,now)
+    return s
+
+
 def sync_profiles(s, config):
     # Update declared profiles only; never delete undeclared profiles or enable new ports.
     new=copy.deepcopy(s)
@@ -668,7 +821,7 @@ def sync_profiles(s, config):
             previous=by_key.get(signature(r),[])
             if previous:
                 old_rule=previous.pop(0); r['id']=old_rule['id']
-                if 'expires' in old_rule: r['expires']=old_rule['expires']
+                if r['enabled'] and 'expires' in old_rule: r['expires']=old_rule['expires']
             else: r['id']=new['next_id']; new['next_id']+=1
             new['rules'].append(r)
         new['reserved']=[list(k) for k in sorted(set(map(tuple,new['reserved']))|set(map(tuple,desired['reserved'])))]
@@ -730,7 +883,7 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
     timed = any(r['enabled'] and 'expires' in r for r in s['rules'])
     enabled = any(r['enabled'] for r in s['rules'])
     if any(r['enabled'] and r.get('expires',2**63)<=int(time.time()) for r in s['rules']):
-        problems.append('expired rules are still ON (expire timer not running?)')
+        problems.append('expired rules are still ON (one-shot did not fire? run expire)')
     for name,cmd in [('Tailscale IPv4',['tailscale','ip','-4']),('Tailscale status',['tailscale','status']),('nft version',['nft','--version']),('IPv4 forwarding',['sysctl','net.ipv4.ip_forward'])]:
         try:
             out = clean_output(run(cmd).strip())
@@ -739,18 +892,26 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
                 problems.append('IPv4 forwarding is disabled while rules are ON')
         except (RuntimeError,OSError,subprocess.SubprocessError) as e:
             print(name+': WARNING '+clean_output(str(e))); problems.append(name)
-    active = timer_active()
-    timer_enabled = systemctl_value(['is-enabled','game-share-expire.timer'])
-    print('Expiry timer: '+('active' if active else 'inactive')
-          +(f' (is-enabled: {timer_enabled})' if timer_enabled else ' (not installed?)'))
-    if timed and not active:
-        problems.append('timed rules are ON but game-share-expire.timer is inactive')
-    if timed and timer_enabled not in ('enabled','enabled-runtime','static'):
-        problems.append('timed rules are ON but game-share-expire.timer is not enabled for boot')
-    svc_result = systemctl_value(['show','game-share-expire.service','-p','Result','--value'])
-    if svc_result and svc_result != 'success':
-        print(f'Expiry service last result: {svc_result}')
-        problems.append('game-share-expire.service last run failed')
+    when = nearest_expiry(s)
+    present = oneshot_present() if when is not None else False
+    if present:
+        try: armed=int((DIR/'expire-oneshot.when').read_text(encoding='ascii').strip())
+        except (OSError,ValueError): armed=None
+        if armed != when: present=False  # armed for a stale epoch; re-arm below
+    boot_enabled = boot_hook_enabled()
+    print('Expiry: '+('no timed rules' if when is None else
+          f"next {datetime.datetime.fromtimestamp(when).astimezone().isoformat(timespec='seconds')}, "
+          f"one-shot {'installed' if present else 'MISSING'}")
+          +f"; boot hook {'enabled' if boot_enabled else 'not enabled'}"
+          +(f"; last expire {datetime.datetime.fromtimestamp(s['last_expire']).astimezone().isoformat(timespec='seconds')}"
+            if s.get('last_expire') else ''))
+    if when is not None and not present:
+        if schedule_expiry(s):
+            print('Expiry: one-shot timer was missing; reinstalled')
+        else:
+            problems.append('timed rules are ON but no one-shot expiry timer could be installed')
+    if timed and not boot_enabled:
+        problems.append('timed rules are ON but the game-share-expire boot hook is not enabled')
     for label,path in [('state dir',DIR),('state DB',DB),('config',Path(config_path))]:
         try:
             st = path.stat()
@@ -765,7 +926,7 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
     if not explicit_config and not Path(config_path).exists():
         print(f'Config: none at {config_path} (catalog fallback only; no configured profiles)')
     try:
-        config = read_config(config_path, required=explicit_config)
+        config = read_config(config_path, required=False)
         entries = catalog(config)
         for pname,item in config.get('profiles',{}).items():
             if item['preset'] not in entries: raise ValueError(f'{pname}: unknown preset {item["preset"]!r}')
@@ -842,8 +1003,15 @@ def tui(config, explicit_config=False):
                 elif k==ord('a'): pending=(['suspend'],'stop ALL rules')
                 elif rows:
                     r=rows[cursor]; profile=r.get('profile','')
-                    if k==ord(' '): action=['off' if r['enabled'] else 'on',str(r['id'])]
-                    elif k==ord('p') and profile: action=['off' if all(x['enabled'] for x in rows if x.get('profile')==profile) else 'on','--profile',profile]
+                    if k==ord(' '):
+                        if r['enabled'] and 'expires' in r:
+                            pending=(['off',str(r['id'])],f"stop rule #{r['id']} and discard its TTL")
+                        else: action=['off' if r['enabled'] else 'on',str(r['id'])]
+                    elif k==ord('p') and profile:
+                        prof=[x for x in rows if x.get('profile')==profile]
+                        if all(x['enabled'] for x in prof) and any('expires' in x for x in prof):
+                            pending=(['off','--profile',profile],f'stop profile {profile!r} and discard its TTL')
+                        else: action=['off' if all(x['enabled'] for x in prof) else 'on','--profile',profile]
                     elif k==ord('x') and profile: pending=(['switch',profile,'--yes'],f'enable only profile {profile!r} and stop all other rules')
                     elif k==ord('d'): pending=(['del',str(r['id']),'--yes'],f"delete rule #{r['id']} (its port stays guard-reserved)")
             if action:
@@ -941,7 +1109,30 @@ def candidate_warning(config, preset):
         pass
 
 
+class TransientExpire(Exception):
+    pass
+
+
 def main():
+    # expire is fired one-shot (timer/boot hook), so transient faults
+    # (lock busy, Tailscale/kernel not ready yet) retry here in Python
+    # instead of in shell wrappers around every caller.
+    argv=sys.argv[1:]
+    while argv and (argv[0]=='--config' or argv[0].startswith('--config=')):
+        argv=argv[2:] if argv[0]=='--config' else argv[1:]
+    if argv[:1] == ['expire']:
+        for attempt in range(12):
+            try:
+                return main_once()
+            except TransientExpire as e:
+                if attempt == 11:
+                    print(f'WARNING: expiry failed after retries ({e})',file=sys.stderr)
+                    return 1
+                time.sleep(5)
+    return main_once()
+
+
+def main_once():
     a=argparse.ArgumentParser(description=__doc__, epilog='Examples: add both 7777 192.168.1.10 --profile ARK --off; on --profile ARK; switch ARK; list')
     a.add_argument('--version',action='version',version='game-share '+VERSION)
     a.add_argument('--config',type=Path,default=None,help='JSON configuration file (default /etc/game-share/config.json)')
@@ -952,14 +1143,16 @@ def main():
         p.add_argument('--yes','-y',action='store_true',help='confirm deletion' if cmd=='del' else argparse.SUPPRESS)
         if cmd=='on':
             ttl=p.add_mutually_exclusive_group()
-            ttl.add_argument('--ttl',type=duration,help='stop automatically after e.g. 3h (needs the expire timer)')
+            ttl.add_argument('--ttl',type=duration,help='stop automatically after e.g. 3h (one-shot timer + boot hook)')
             ttl.add_argument('--no-ttl',action='store_true',help='clear any existing TTL; without this, re-running "on" keeps the TTL')
     p=sub.add_parser('list',help='Show saved rules and conflicts'); p.add_argument('--profile')
     p=sub.add_parser('switch',help='Enable one profile and disable ALL other rules'); p.add_argument('profile'); p.add_argument('--yes','-y',action='store_true')
     p=sub.add_parser('profile',help='Assign a profile to existing IDs'); p.add_argument('name'); p.add_argument('ids',nargs='+')
     p=sub.add_parser('unreserve',help='Release a guard-only reserved port (no rule may use it)')
     p.add_argument('proto',choices=['tcp','udp','both']); p.add_argument('port',type=port); p.add_argument('--yes','-y',action='store_true')
-    for cmd in ('apply','preview','suspend','profiles','import-config','export','doctor','tui','expire','sync-config','refresh'): sub.add_parser(cmd)
+    for cmd in ('apply','preview','suspend','profiles','import-config','export','doctor','tui','sync-config','refresh'): sub.add_parser(cmd)
+    p=sub.add_parser('expire',help='Stop due TTL rules (one-shot timer / boot hook)')
+    p.add_argument('--boot',action='store_true',help='boot check: delete due rules that never fired, install guard only')
     p=sub.add_parser('presets',help='Search external game catalog'); p.add_argument('query',nargs='?',default=''); p.add_argument('--json',action='store_true')
     p=sub.add_parser('preset',help='Show preset details'); p.add_argument('name')
     sub.add_parser('validate-config',help='Validate configuration and game catalog without applying rules')
@@ -1003,7 +1196,7 @@ def main():
     if explicit_config and not config_path.exists() and not (stopping or args.cmd in ('list','preview','doctor')):
         raise ValueError(f'Config file not found: {config_path}')
     # Resolve DNS before taking the lock where the target is already known,
-    # so a slow resolver does not block the expire timer.
+    # so a slow resolver does not block expiry.
     if args.cmd in ('add','create','retarget','import-config','sync-config','refresh'):
         pre_config=read_config(config_path, required=explicit_config)
         if args.cmd in ('add','create','retarget'):
@@ -1015,7 +1208,7 @@ def main():
             for spec in {r['target_spec'] for r in load()['rules'] if r.get('target_spec')}:
                 resolve_target(spec,pre_config)
     # Confirmations happen before taking the lock: an idle prompt must not
-    # block the expire timer (or pile up expire processes behind flock).
+    # block expiry.
     # The confirmed set is snapshotted and re-checked under the lock, so a
     # concurrent change during the prompt aborts instead of being swept in.
     needs_confirm = (args.cmd=='del' and not args.yes) or (args.cmd=='switch' and not args.yes) or (args.cmd=='unreserve' and not args.yes)
@@ -1054,8 +1247,7 @@ def main():
         if args.cmd=='expire':
             try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             except BlockingIOError:
-                print('WARNING: another game-share command is running; expiry will retry on the next timer tick',file=sys.stderr)
-                return 1
+                raise TransientExpire('another game-share command is running') from None
         elif args.cmd in ('list','export','profiles'):
             fcntl.flock(lock,fcntl.LOCK_SH)
         else:
@@ -1086,6 +1278,8 @@ def main():
                 print('OK: suspend (nothing registered)'); return
             elif args.cmd=='list':
                 display(s,False,args.profile); print(f'Kernel inspection unavailable: {e}'); return
+            elif args.cmd=='expire':
+                raise TransientExpire(f'Tailscale address unavailable ({e})') from e
             else: raise
         try: live=inspect()
         except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
@@ -1096,9 +1290,8 @@ def main():
                 # cannot be inspected or updated right now.
                 now=int(time.time())
                 if args.cmd=='expire' and not any(r.get('expires',2**63)<=now for r in s['rules']):
-                    print(f'WARNING: kernel inspection unavailable ({e}); expiry will retry',file=sys.stderr)
-                    return 1
-                expire_rules(s,now)
+                    raise TransientExpire(f'kernel inspection unavailable ({e})') from e
+                apply_expiry(s,now,boot=getattr(args,'boot',False))
                 if args.cmd=='suspend':
                     for r in s['rules']: r['enabled']=False; r.pop('expires',None)
                 elif args.cmd in ('off','del'):
@@ -1111,6 +1304,9 @@ def main():
                     s['reserved']=[x for x in s['reserved'] if tuple(x) not in wanted]
                     validate(s)
                 s['last_ts']=ts; save(s)
+                if args.cmd=='expire':
+                    schedule_expiry(s)
+                    raise TransientExpire(f'kernel inspection unavailable ({e}); stopping state recorded') from e
                 raise RuntimeError(f'Kernel inspection failed ({e}); desired stopping state was recorded, '
                                    'but kernel rules may still forward. Revoke Node Sharing if stopping urgently.') from e
             raise
@@ -1134,32 +1330,36 @@ def main():
             due=any(r.get('expires',2**63)<=now for r in s['rules'])
             if live is None:
                 if not due and not s['reserved']:
-                    return  # nothing registered: no table needed
+                    return 0 if schedule_expiry(s) else 1  # boot check: (re)install one-shot
                 # Table missing (reboot/manual deletion) with reserved ports:
                 # install the guard table so stale DNAT conntrack / Pi-local
                 # listeners stay blocked, whether or not a TTL is due and
                 # whether or not permanent rules are saved ON. Permanent
                 # rules are never reopened here (guard_only); apply does that.
-                expire_rules(s,now)
+                apply_expiry(s,now,boot=args.boot)
                 expire_guard_only=any(r['enabled'] for r in s['rules'])
             elif synced and not due:
-                if s.get('last_ts')!=ts:
-                    s['last_ts']=ts; save(s)
-                return
+                s['last_expire']=now
+                if s.get('last_ts')!=ts: s['last_ts']=ts
+                save(s); return 0 if schedule_expiry(s) else 1
             elif not is_ours(live):
-                expire_rules(s,now)  # commit() records state, then refuses the foreign table
+                apply_expiry(s,now,boot=args.boot)  # commit() records state, then refuses the foreign table
+            elif not due and not any(r['enabled'] for r in s['rules']):
+                # Saved state is all OFF but kernel still forwards (a stop
+                # saved then failed/killed): reconcile to guard-only.
+                apply_expiry(s,now,boot=args.boot); expire_guard_only=True
             elif not due:
                 if guard_only_matches(live,s,ts):
-                    return  # guard installed, ON rules deliberately not reopened
+                    s['last_expire']=now; save(s); return 0 if schedule_expiry(s) else 1  # guard installed, ON rules deliberately not reopened
                 # Mismatch with no TTL due: do not kill permanent forwards
                 # from the timer; list/doctor show the mismatch for apply/suspend.
                 print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
-                return 1
+                schedule_expiry(s); return 1
             else:
                 if not synced:
                     print('WARNING: saved/kernel state mismatch; expiring due rules and re-rendering desired state',file=sys.stderr)
                 was_guard_only=guard_only_matches(live,s,ts)
-                expire_rules(s,now)
+                apply_expiry(s,now,boot=args.boot)
                 expire_guard_only=was_guard_only and any(r['enabled'] for r in s['rules'])
         elif args.cmd!='apply':
             initial = live is None and not s['rules'] and not s['reserved']
@@ -1244,11 +1444,6 @@ def main():
                 print('WARNING: guard-reserving management port(s) '+', '.join(f'{p}/{n}' for p,n in new_management)
                       +'; Pi-local services there become unreachable via Tailscale even while OFF, until unreserve',file=sys.stderr)
         expire_rules(s)
-        if (pending_ttl or any(r['enabled'] and 'expires' in r for r in s['rules'])) and not timer_active():
-            if args.cmd in ('on','switch','apply'):
-                raise RuntimeError('Enable game-share-expire.timer before applying timed rules (or use on --no-ttl)')
-            if args.cmd not in ('off','del','suspend','expire','unreserve'):
-                print('WARNING: timed rules are ON but game-share-expire.timer is inactive; TTL will not be enforced',file=sys.stderr)
         if args.cmd in ('add','create','on','switch','apply','sync-config','refresh'):
             for warning in external_warnings(s,ts): print('WARNING: '+warning,file=sys.stderr)
         if pending_ttl:
@@ -1261,15 +1456,24 @@ def main():
                        guard_only=expire_guard_only,persist_foreign=True)
             except (RuntimeError,OSError):
                 s['last_ts']=ts; save(s)  # record the stopped state even if the table could not be replaced
+                schedule_expiry(s)
                 raise
             try: save(s)
             except OSError as e:
-                raise RuntimeError(f'Kernel updated but saving state failed ({e}); expiry will retry on the next timer tick') from e
+                raise RuntimeError(f'Kernel updated but saving state failed ({e}); run expire again') from e
         else:
-            commit(s,ts,live,check=args.cmd not in ('off','del','suspend','expire','unreserve'),
-                   persist_foreign=stopping)
+            try:
+                commit(s,ts,live,check=args.cmd not in ('off','del','suspend','expire','unreserve'),
+                       persist_foreign=stopping)
+            except (RuntimeError,OSError):
+                schedule_expiry(s)  # DB may hold a nearer expiry than armed
+                raise
         print('OK:',args.cmd)
         display(s,not expire_guard_only)
+        if not schedule_expiry(s):
+            print('WARNING: could not install the one-shot expiry timer; '
+                  'TTL will only be enforced at boot or by a manual expire run',file=sys.stderr)
+            return 1
 
 
 if __name__=='__main__':

@@ -1,11 +1,11 @@
 [Unit]
-Description=Stop expired game-share forwards
-After=tailscaled.service
+Description=game-share boot check (expire unfired TTL rules, install guard)
+After=tailscaled.service network.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/game-share expire
-TimeoutStartSec=120
+ExecStart=/usr/local/sbin/game-share expire --boot
+TimeoutStartSec=900
 StateDirectory=game-share
 StateDirectoryMode=0700
 UMask=0077
@@ -15,3 +15,6 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/game-share
 CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

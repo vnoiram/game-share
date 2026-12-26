@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# game-share boot hook for OpenRC (Alpine). Install as
+# /etc/init.d/game-share-expire, then:
+#   rc-update add game-share-expire default
+# Runs expire --boot once at boot: deletes TTL rules whose one-shot
+# never fired and installs the guard table without reopening forwards.
+# The one-shot itself is a sleep process installed by game-share.
+description="game-share boot check (expire unfired TTL rules, install guard)"
+
+start() {
+	ebegin "Running game-share boot check"
+	/usr/local/sbin/game-share expire --boot
+	eend $?
+}
+
+depend() {
+	after net tailscale
+}
+
+start_pre() {
+	umask 0077
+	checkpath --directory --mode 0700 /var/lib/game-share
+}

@@ -7,7 +7,7 @@
 # userspace (no veth module needed); the Pi's TUN towards the friend is
 # named tailscale0, like the real Tailscale interface. Real nftables and real
 # TCP/UDP traffic are used; Tailscale itself is not (a stub prints the
-# Tailscale IP, and a systemctl stub reports the expire timer state).
+# Tailscale IP, and systemctl/systemd-run stubs stand in for the one-shot).
 # game-share's state/config paths are redirected to a temp dir, so the
 # host's /var/lib/game-share, /etc/game-share and host network are not
 # touched. Needs root, iproute2 (ip, ss), nftables, python3.
@@ -57,7 +57,12 @@ case "\$1" in
   show) echo success ;;
 esac
 EOF
-chmod 755 "$WORK/bin/tailscale" "$WORK/bin/systemctl"
+cat > "$WORK/bin/systemd-run" <<EOF
+#!/bin/sh
+[ "\$(cat $WORK/timer_state)" = active ] || exit 1
+echo active > $WORK/timer_state
+EOF
+chmod 755 "$WORK/bin/tailscale" "$WORK/bin/systemctl" "$WORK/bin/systemd-run"
 echo '{}' > "$WORK/etc/config.json"; chmod 600 "$WORK/etc/config.json"
 
 # Runs the real game-share main() with state/config paths and the two stubs
@@ -74,7 +79,8 @@ g.DIR = work / 'state'; g.DB = g.DIR / 'rules.json'
 g.CONFIG = work / 'etc' / 'config.json'
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
 real = g.cmd_path
-g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl') else real(n)
+g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') else real(n)
+g.init_system = lambda: 'systemd'  # the systemctl stub above stands in for the timer
 try:
     sys.exit(g.main())
 except (ValueError, RuntimeError, OSError, IndexError, KeyError, TypeError, RecursionError,
@@ -241,7 +247,7 @@ expect "doctor OK with only UDP ON" "$(gs doctor 2>&1 | tail -1)" "Doctor: OK"
 
 echo "== TTL"
 echo inactive > "$WORK/timer_state"
-run_fail "on --ttl refused while timer inactive" "expire.timer" gs on --profile mc --ttl 1h
+run_fail "on --ttl warns when one-shot cannot be installed" "one-shot" gs on --profile mc --ttl 1h
 echo active > "$WORK/timer_state"
 run_ok "on --ttl 1h" gs on --profile mc --ttl 1h
 expect "TTL rule forwards" "$(probe tcp $TS4 25565)" "lan:*"
