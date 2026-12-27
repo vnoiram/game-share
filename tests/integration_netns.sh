@@ -549,7 +549,7 @@ expect "returns to the full rules" "$(inp nft list table ip game_share_managed)"
 
 echo "== install.sh"
 SRC=$(dirname "$GS"); R="$WORK/root"
-setup() { DESTDIR="$R" inp sh "$SRC/install.sh" "$@"; }
+setup() { inp env PATH="$WORK/bin:$PATH" DESTDIR="$R" sh "$SRC/install.sh" "$@"; }
 run_ok "dry run" setup --init systemd --bot --dry-run
 expect "changes nothing" "$(ls "$R" 2>&1 || true)" "*No such file*"
 run_ok "systemd with bot" setup --init systemd --bot
@@ -559,10 +559,19 @@ echo '{"mode":"public"}' > "$R/etc/game-share/config.json"; echo keep > "$R/etc/
 mkdir -p "$R/opt/game-share-bot/bin"; cp "$WORK/bin/systemctl" "$R/opt/game-share-bot/bin/python"
 run_ok "update" setup --init systemd --bot
 expect "update keeps config and secrets" "$(cat "$R/etc/game-share/config.json" "$R/etc/game-share/bot.env" | tr '\n' ' ')" '{"mode":"public"} keep '
-expect "previous version kept" "$(ls "$R/etc/game-share")" "*game-share.previous*"
+expect "same version is not kept as previous" "$(ls "$R/etc/game-share" | grep -c previous || true)" "0"
+echo '# OLD' >> "$R/usr/local/sbin/game-share"
+run_ok "update from an older version" setup --init systemd --bot
+run_ok "run again" setup --init systemd --bot
+expect "previous version survives a second run" "$(tail -1 "$R/etc/game-share/game-share.previous")" "# OLD"
 expect "venv python used" "$(grep ^ExecStart "$R/etc/systemd/system/game-share-bot.service")" "ExecStart=/opt/game-share-bot/bin/python /usr/local/sbin/game-share bot"
 mkdir -p "$R/var/lib/game-share"; echo '{"next_id":1,"rules":[],"reserved":[["tcp",22]]}' > "$R/var/lib/game-share/rules.json"
 run_fail "refuses while SSH is registered" "SSH port is registered" setup --init systemd
+printf '#!/bin/sh\necho "port 22"\necho "port 2222"\n' > "$WORK/bin/sshd"; chmod 755 "$WORK/bin/sshd"
+echo '{"next_id":1,"rules":[],"reserved":[["tcp",2222]]}' > "$R/var/lib/game-share/rules.json"
+run_fail "refuses for a custom SSH port, seen through sshd" "SSH port is registered" setup --init systemd
+echo '{"next_id":1,"rules":[],"reserved":[["tcp",2223]]}' > "$R/var/lib/game-share/rules.json"
+run_ok "other ports do not stop it" setup --init systemd
 rm -r "$R"
 run_ok "OpenRC" setup --init openrc
 expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*"

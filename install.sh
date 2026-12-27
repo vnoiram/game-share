@@ -49,12 +49,16 @@ echo "init system: $INIT"
 # Prints "nftables: full" or "nftables: compat", or fails if neither works.
 python3 -I "$HERE/game-share" nft-check || die "this host cannot load the game-share rules; nothing was changed"
 
-# Registered ports are closed on every interface: do not cut off SSH.
+# Registered ports are closed on every interface: do not cut off SSH. Ask
+# sshd itself, because sudo drops SSH_CONNECTION.
 if [ -e "$DEST/var/lib/game-share/rules.json" ]; then
-  python3 -I - "$DEST/var/lib/game-share/rules.json" <<'P' || die "an SSH port is registered in game-share. This version closes registered ports on every network.
+  sshd=$(command -v sshd || echo /usr/sbin/sshd)
+  ssh_ports=$("$sshd" -T 2>/dev/null | awk '$1 == "port" { print $2 }') || ssh_ports=
+  # shellcheck disable=SC2086  # one argument per port
+  python3 -I - "$DEST/var/lib/game-share/rules.json" $ssh_ports <<'P' || die "an SSH port is registered in game-share. This version closes registered ports on every network.
   Release it with the installed version first: game-share del ID; game-share unreserve tcp PORT"
 import json, os, sys
-ports = {22}
+ports = {22, *map(int, sys.argv[2:])}
 conn = os.environ.get('SSH_CONNECTION', '').split()
 if len(conn) == 4: ports.add(int(conn[3]))
 sys.exit(any(p == 'tcp' and n in ports for p, n in json.load(open(sys.argv[1]))['reserved']))
@@ -63,7 +67,8 @@ fi
 
 # --- files
 do_ install -d -m 755 "$DEST/usr/local/sbin" "$DEST/etc/game-share"
-if [ -e "$DEST/usr/local/sbin/game-share" ]; then
+# Running this twice must not replace the kept version with the new one.
+if [ -e "$DEST/usr/local/sbin/game-share" ] && ! cmp -s "$HERE/game-share" "$DEST/usr/local/sbin/game-share"; then
   do_ cp -p "$DEST/usr/local/sbin/game-share" "$DEST/etc/game-share/game-share.previous"
   echo "previous version kept as /etc/game-share/game-share.previous"
 fi
@@ -129,5 +134,8 @@ if [ $BOT = 1 ]; then
   [ -x "$DEST$venv" ] || echo "bot: discord.py is needed, e.g.: python3 -m venv /opt/game-share-bot && /opt/game-share-bot/bin/pip install discord.py, then run this script again"
 fi
 
+if [ -e "$DEST/etc/systemd/system/game-share-bot.service" ] || [ -e "$DEST/etc/init.d/game-share-bot" ]; then
+  echo "If the bot is already running, restart it to use this version (game-share-bot service)"
+fi
 [ $DRY = 0 ] || { echo "dry run: nothing was changed"; exit 0; }
 echo "OK. Next: edit /etc/game-share/config.json, then run: game-share validate-config; game-share apply; game-share doctor"

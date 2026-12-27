@@ -1288,6 +1288,8 @@ def forget_ban_element(ip):
                         if (e.get('ip') if isinstance(e, dict) else e) != ip]
         _persist_set_elements(saved)
 
+STILL_BANNED = 'STILL-BANNED'
+
 def pardon_ip(ip):
     """A redeemed link proves the address is a player's: lift its temporary
     ban and forget automatic bans (a game client retrying after its allow
@@ -2071,8 +2073,9 @@ def ban_ip(ip):
     state['manual'][ip] = {'count': int((state['manual'].get(ip) or {}).get('count', 0)) + 1,
                            'until': int(time.time()) + 3600}
     save_ban_state(state)
-    if count >= BAN_PERMANENT_AFTER: ban_permanently(ip)
-    else: nft_script(f'add element ip {TABLE} ban {{ {ip} timeout 1h }}\n')
+    err = (ban_permanently(ip) if count >= BAN_PERMANENT_AFTER
+           else nft_script(f'add element ip {TABLE} ban {{ {ip} timeout 1h }}\n'))
+    if err: print(f'WARNING: could not ban {ip}: {err[:200]}', file=sys.stderr)
     # Allow removal is done by the caller (cli unallow) and by
     # sync-bans, which re-renders. Saving the DB here without the CLI
     # lock/commit would leave saved/kernel state mismatched.
@@ -2200,7 +2203,11 @@ def old_granted_ip(granted, user, profile, new_ip):
     """IP to unallow when a re-allow overwrites granted[user,profile]."""
     old = granted.get((str(user), profile))
     ip = old.get('ip') if isinstance(old, dict) else old
-    return ip if ip and ip != new_ip else None
+    if not ip or ip == new_ip: return None
+    # Players behind one router share an address, and thus the allow.
+    shared = any(p == profile and u != str(user) and (g.get('ip') if isinstance(g, dict) else g) == ip
+                 for (u, p), g in list(granted.items()))
+    return None if shared else ip
 
 def parse_enabled_profiles(text):
     """Enabled profile names from `game-share profiles` output
@@ -2327,7 +2334,8 @@ def bot_helper(config_path, raw):
         rc = cli(*argv)
         if rc == 0 and op == 'allow':
             with (DIR/'lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX); pardon_ip(ip)
+                fcntl.flock(lock, fcntl.LOCK_EX); pardoned = pardon_ip(ip)
+            if not pardoned: print(STILL_BANNED)  # the bot tells the visitor
         return rc
     if op == 'unallow':
         return cli('unallow', profile_arg(), ip_arg(), '--no-ban')  # address replaced by a newer one
@@ -2406,7 +2414,7 @@ def run_bot(config_path):
         except (OSError, subprocess.SubprocessError) as e:
             print(f'WARNING: bot-helper {op}: {e}', file=sys.stderr); return False
         if r.returncode: print(f'WARNING: bot-helper {op}: {r.stderr.strip()[-300:]}', file=sys.stderr)
-        return r.returncode == 0
+        return r if r.returncode == 0 else False
     intents = discord.Intents.default(); intents.presences = True; intents.members = True
     client = discord.Client(intents=intents)
     tree = app_commands.CommandTree(client)
@@ -2458,19 +2466,22 @@ def run_bot(config_path):
                 self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
                 self.wfile.write('IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'.encode()); return
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
+            banned = ok and STILL_BANNED in ok.stdout.splitlines()
             if ok:
                 old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
                 granted[(t['user'], t['profile'])] = {'ip': client_ip, 'issued': int(time.time()), 'expires': int(time.time()) + duration(cfg.get('allow_ttl','1h'))}
                 save_tokens()
                 if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
                     notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
-                notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました")
+                notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました"
+                       + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
             else:
                 tokens[h] = t  # a failed redeem does not consume the link
                 ensure_server()
             self.send_response(200 if ok else 403)
             self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
-            self.wfile.write(('許可しました。ゲームに接続できます。\n' if ok else
+            self.wfile.write(('許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
+                              '許可しました。ゲームに接続できます。\n' if ok else
                               'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n').encode())
         def do_POST(self):
             if http_rate_limited(self.client_ip()):
@@ -2939,6 +2950,12 @@ def main_once():
         return
     if os.geteuid()!=0: raise RuntimeError('Run with sudo')
     stopping = args.cmd in ('off','del','suspend','expire','unreserve','unallow','sync-bans')
+    if args.cmd=='unallow':
+        if args.ip is None and args.profile and _valid_ipv4(args.profile) and args.profile not in stored_profile_names():
+            raise ValueError(f'Specify the profile too: unallow PROFILE {args.profile}')
+        if args.ip is not None:
+            try: args.ip=str(ipaddress.IPv4Address(args.ip))
+            except ValueError: raise ValueError(f'invalid IPv4 address: {args.ip!r}') from None
     if explicit_config and not config_path.exists() and not (stopping or args.cmd in ('list','preview','doctor')):
         raise ValueError(f'Config file not found: {config_path}')
     # Resolve DNS before taking the lock where the target is already known,
@@ -3159,10 +3176,17 @@ def main_once():
                        for e in ((x.get('set') or {}).get('elem') or []) if x['set'].get('name')=='ban'):
                     print(f'WARNING: {addr} is banned; the allow has no effect until the ban ends or "game-share unban {addr}"',file=sys.stderr)
             else:
-                held=any(a['ip']==args.ip and args.profile in (None,a['profile']) for a in live_allows(s))
-                if args.ip and held and not args.no_ban:
-                    unallow_ban=args.ip
-                    remove_allows(s,None,args.ip)  # a ban ends every allow of the address
+                held=any(args.ip in (None,a['ip']) and args.profile in (None,a['profile']) for a in live_allows(s))
+                if not held:
+                    print('WARNING: no such allow; nobody was banned (see "game-share allows")',file=sys.stderr)
+                elif args.ip and not args.no_ban:  # same as unallow/revoke on Discord
+                    IGNORE_IPS.update(s.get('ignore_ips') or [],
+                                      (alias_config(config_path,explicit_config).get('discord') or {}).get('ignore_ips') or [])
+                    if args.ip in IGNORE_IPS:
+                        print(f'NOTE: {args.ip} is in ignore_ips; its allow ends without a ban',file=sys.stderr)
+                    else:
+                        unallow_ban=args.ip
+                        remove_allows(s,None,args.ip)  # a ban ends every allow of the address
                 remove_allows(s,args.profile,args.ip)
             validate(s)
         elif args.cmd!='apply':
@@ -3276,9 +3300,6 @@ def main_once():
                 schedule_expiry(s)  # DB may hold a nearer expiry than armed
                 raise
         if unallow_ban:
-            # Same as unallow/revoke on Discord.
-            IGNORE_IPS.update(s.get('ignore_ips') or [],
-                              (alias_config(config_path,explicit_config).get('discord') or {}).get('ignore_ips') or [])
             ban_ip(unallow_ban); dump_set_elements()  # the latter also saves the ban
         if stopping or args.cmd=='expire':
             removed=[a for a in allows_before if a not in s.get('allows',[])]

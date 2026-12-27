@@ -994,6 +994,8 @@ class SelfReview6311Tests(unittest.TestCase):
   self.assertEqual(g.old_granted_ip(granted,'u1','MC','8.8.4.4'),'8.8.8.8')
   self.assertIsNone(g.old_granted_ip(granted,'u1','MC','8.8.8.8'))
   self.assertIsNone(g.old_granted_ip(granted,'u2','MC','8.8.4.4'))
+  granted[('u2','Other')]={'ip':'8.8.8.8'}; self.assertEqual(g.old_granted_ip(granted,'u1','MC','8.8.4.4'),'8.8.8.8')
+  granted[('u2','MC')]={'ip':'8.8.8.8'}; self.assertIsNone(g.old_granted_ip(granted,'u1','MC','8.8.4.4'))  # same household
  def test_profile_off_ticker_no_renew(self):
   enabled=g.parse_enabled_profiles('MC: 1/1 saved ON\nValheim: 0/2 saved ON\nMy Game: 1/2 saved ON\n')
   self.assertEqual(enabled,{'MC','My Game'})
@@ -1356,7 +1358,8 @@ class PardonTests(unittest.TestCase):
  def test_permanent_ban_stays(self):
   self.auto(3); self.assertFalse(g.pardon_ip(self.IP)); self.assertTrue(self.saved())
  def test_revoke_ban_stays_and_keeps_counting(self):
-  g.ban_ip(self.IP); self.assertFalse(g.pardon_ip(self.IP))
+  with patch.object(g,'nft_script',return_value=''): g.ban_ip(self.IP)
+  self.assertFalse(g.pardon_ip(self.IP))
   state=g.load_ban_state(); state['manual'][self.IP]['until']=1; state['history'][self.IP]=2; g.save_ban_state(state)
   self.assertTrue(g.pardon_ip(self.IP)); self.assertEqual(g.load_ban_state()['history'],{self.IP:1})
   g.unban_ip(self.IP); self.assertEqual(g.load_ban_state(),{'history':{},'seen':{},'manual':{}})
@@ -1420,7 +1423,14 @@ class UnallowTests(unittest.TestCase):
   return [c.args[0] for c in ban.call_args_list],[a['profile'] for a in captured['s']['allows']]
  def test_ip_is_banned_like_on_discord(self):
   self.assertEqual(self.run_it('MC','8.8.8.8'),(['8.8.8.8'],[]))
-  self.run_it('MC','8.8.8.8',ignore_ips=['8.8.8.8']); self.assertIn('8.8.8.8',g.IGNORE_IPS)
+  self.assertEqual(self.run_it('MC','8.8.8.8',ignore_ips=['8.8.8.8']),([],['Other']))
+ def test_mistyped_arguments_are_reported(self):
+  for argv in (['8.8.8.8'],['MC','8.8.8.08'],['MC','x']):
+   with self.subTest(argv), self.assertRaises(ValueError): self.run_it(*argv)
+  s=DosbanRateTests('test_default_200_burst_400').state()
+  for argv in (['Typo','8.8.8.8'],['MC','8.8.4.4'],['Typo']):
+   out=MainTests('test_unreserve').run_main(['unallow',*argv],copy.deepcopy(s),inspect_value=live_for(s,'100.100.10.20'))[1]
+   self.assertIn('no such allow',out['stderr'])
  def test_no_ban_cases(self):
   self.assertEqual(self.run_it('MC','8.8.8.8','--no-ban'),([],['Other']))
   self.assertEqual(self.run_it('MC'),([],['Other']))
@@ -1455,7 +1465,7 @@ class SetPersistenceTests(unittest.TestCase):
 
 class BotHttpTests(unittest.TestCase):
  """run_bot with a stand-in discord module and the real HTTP endpoint."""
- def run_bot(self,body,allow_rc=0,**disc):
+ def run_bot(self,body,allow_rc=0,allow_out='',**disc):
   import asyncio,socket,types
   from unittest.mock import MagicMock
   with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
@@ -1472,7 +1482,7 @@ class BotHttpTests(unittest.TestCase):
    # The bot may start nothing but its helper.
    self.assertEqual(argv,['HELPER']); req=json.loads(kw['input']); calls.append(req)
    time.sleep(0.2 if req['op']=='allow' else 0)
-   return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout='',stderr='')
+   return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout=allow_out if req['op']=='allow' else '',stderr='')
   def invoke(name,**kw):
    sent=[]
    async def send(text,**_): sent.append(text)
@@ -1512,6 +1522,13 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual([self.get(url),self.get(url)],[403,403])
    self.assertEqual(sum(c['op']=='allow' for c in calls),2)
   self.run_bot(body,allow_rc=1)
+ def test_visitor_learns_about_a_remaining_ban(self):
+  import urllib.request
+  for out,text in (('OK: allow\n','ゲームに接続できます'),('OK: allow\n'+g.STILL_BANNED+'\n','BAN中')):
+   def body(invoke,calls,cfg):
+    url=invoke('allow',profile='MC').split(': ',1)[1]
+    with urllib.request.urlopen(url,timeout=5) as r: self.assertIn(text,r.read().decode())
+   self.run_bot(body,allow_out=out)
  def test_ipv6_visitor_keeps_link(self):
   def body(invoke,calls,cfg):
    url=invoke('allow',profile='MC').split(': ',1)[1]
@@ -1568,6 +1585,11 @@ class BotHelperTests(unittest.TestCase):
   _,calls,_=self.call({'op':'allow','profile':'MC','ip':'8.8.8.8','ttl':'30d','daddr':'1.1.1.1'})
   self.assertEqual(calls[0],['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9'])
   self.assertEqual([c[:2] for c in calls[1:]],[['nft','delete']])  # lifts a temporary ban
+ def test_allow_reports_a_ban_that_stays(self):
+  for pardoned in (True,False):
+   with patch.object(g,'pardon_ip',return_value=pardoned), redirect_stdout(io.StringIO()) as out:
+    self.assertEqual(self.call({'op':'allow','profile':'MC','ip':'8.8.8.8'})[0],0)
+   self.assertEqual(g.STILL_BANNED in out.getvalue(),not pardoned)
  def test_rejects_everything_else(self):
   for req in ('','[]','{','null','['*4000,{'op':'suspend'},{'op':['on']},{'op':'del','profile':'MC'},{'op':'allow','profile':'Other','ip':'8.8.8.8'},
               {'op':'allow','profile':'MC','ip':'--renew'},{'op':'allow','profile':'MC'},{'op':'on','profile':'--help'},{'op':'off','profile':['MC']},
