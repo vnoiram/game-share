@@ -1261,6 +1261,15 @@ class PublicHostTests(unittest.TestCase):
 
 class ProfileRemovalTests(unittest.TestCase):
  state=DosbanRateTests.state
+ def test_registered_port_is_closed_without_any_allow(self):
+  rule='iifname != { "tailscale0", "lo" } tcp dport 25565 ct direction original counter drop'
+  for mode in ('both','public','tailscale'):
+   for enabled in (True,False):
+    s=self.state(); s['allows']=[]; s['mode']=mode; s['rules'][0]['enabled']=enabled
+    for guard in (True,False):
+     r=g.render(s,'100.100.10.20',guard_only=guard)
+     self.assertEqual(r.count(rule),2)  # ip and ip6
+     self.assertNotIn('iifname != "tailscale0" ip saddr 8.8.8.8',r)
  def test_del_and_boot_cleanup_end_allows(self):
   s=self.state(); g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(s['allows'],[])
   self.assertIn('ct original proto-dst 25565 counter drop',g.render(s,'100.100.10.20'))

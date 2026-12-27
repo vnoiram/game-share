@@ -340,6 +340,21 @@ fi
 
 if want public; then
 echo "== public allow (global source IP)"
+expect "before registration: host-local service is public" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "pi:*"
+run_ok "register tcp/25565 OFF" gs add tcp 25565 "$LANIP" --profile shut --off
+expect "OFF: closed to the internet" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+expect "loopback still works" "$(inp python3 -I "$WORK/net.py" probe tcp 127.0.0.1 25565)" "pi:*"
+run_ok "on without allow" gs on --profile shut
+expect "ON without allow: still closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+expect "no allow: dropped, not banned" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+run_ok "allow opens it" gs allow shut 9.9.9.12 --ttl 1h
+expect "allowed source reaches the game server" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "lan:*"
+run_ok "unallow closes it" gs unallow shut 9.9.9.12
+expect "closed again" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+run_ok "del shut" gs del --profile shut --yes
+expect "deleted but reserved: closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+run_ok "unreserve tcp 25565" gs unreserve tcp 25565 --yes
+expect "unreserved: host-local service is public again" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "pi:*"
 run_ok "add udp/30000 -> 2999" gs add udp 30000 "$LANIP" 2999 --profile pub
 expect "not allowed yet" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
 run_fail "renew never creates an allow" "No live allow" gs allow pub 9.9.9.10 --renew
