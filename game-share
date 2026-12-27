@@ -1290,14 +1290,16 @@ def forget_ban_element(ip):
 
 STILL_BANNED = 'STILL-BANNED'
 
-def pardon_ip(ip):
-    """A redeemed link proves the address is a player's: lift its temporary
-    ban and forget automatic bans (a game client retrying after its allow
-    lapsed). Bans from revoke/unallow and permanent bans stay."""
+def pardon_ip(ip, by_admin=False):
+    """Allowing an address again lifts its temporary ban and forgets the
+    count. A permanent ban stays, and so does one from an admin's revoke
+    unless an admin allows the address (not a player with a new link)."""
     state = load_ban_state()
     manual = state['manual'].get(ip) or {}
-    if int(state['history'].get(ip, 0)) >= BAN_PERMANENT_AFTER or manual.get('until', 0) > time.time():
-        return False
+    if int(state['history'].get(ip, 0)) >= BAN_PERMANENT_AFTER: return False
+    if manual.get('until', 0) > time.time():
+        if not by_admin: return False
+        manual['until'] = 0
     if manual.get('count'): state['history'][ip] = manual['count']
     else: state['history'].pop(ip, None)
     state['seen'].pop(ip, None)
@@ -2060,7 +2062,7 @@ def parse_allow_pairs(text):
 BAN_HISTORY = {}
 IGNORE_IPS = set()
 BAN_PERMANENT_AFTER = 3
-def ban_ip(ip):
+def ban_ip(ip, revoked=False):
     # BAN an IP; history is kept and the Nth ban becomes permanent.
     if ip in IGNORE_IPS:
         return 0
@@ -2069,9 +2071,9 @@ def ban_ip(ip):
     BAN_HISTORY[ip] = count
     state['history'][ip] = count
     state['seen'][ip] = None if count >= BAN_PERMANENT_AFTER else int(time.time()) + 3600
-    # Deliberate (revoke/unallow), unlike the bans nft adds: see pardon_ip.
-    state['manual'][ip] = {'count': int((state['manual'].get(ip) or {}).get('count', 0)) + 1,
-                           'until': int(time.time()) + 3600}
+    if revoked:  # by an admin: a new link does not lift it, see pardon_ip
+        state['manual'][ip] = {'count': int((state['manual'].get(ip) or {}).get('count', 0)) + 1,
+                               'until': int(time.time()) + 3600}
     save_ban_state(state)
     err = (ban_permanently(ip) if count >= BAN_PERMANENT_AFTER
            else nft_script(f'add element ip {TABLE} ban {{ {ip} timeout 1h }}\n'))
@@ -2331,12 +2333,8 @@ def bot_helper(config_path, raw):
             if int(time.time()) - current.get('issued', 0) >= duration(disc.get('max_allow_lifetime') or '24h'):
                 raise ValueError('Maximum allow lifetime reached')
             argv.append('--renew')
-        rc = cli(*argv)
-        if rc == 0 and op == 'allow':
-            with (DIR/'lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX); pardoned = pardon_ip(ip)
-            if not pardoned: print(STILL_BANNED)  # the bot tells the visitor
-        return rc
+        else: argv.append('--link')
+        return cli(*argv)
     if op == 'unallow':
         return cli('unallow', profile_arg(), ip_arg(), '--no-ban')  # address replaced by a newer one
     if op == 'revoke':
@@ -2344,7 +2342,7 @@ def bot_helper(config_path, raw):
         # bot cannot be used to ban arbitrary hosts.
         name, ip = profile_arg(), ip_arg()
         if live_allow(name, ip) is None: return 0
-        return cli('unallow', name, ip)
+        return cli('unallow', name, ip, *([] if req.get('own') is True else ['--revoke']))
     if op == 'config-set':
         key, value = req.get('key'), req.get('value')
         if not isinstance(key, str) or discord_locked(disc, key): raise ValueError('bot-helper: this setting is locked')
@@ -2715,12 +2713,12 @@ def run_bot(config_path):
             await interaction.response.send_message('60〜3600秒', ephemeral=True); return
         await set_cfg(interaction, 'token_ttl', seconds, f'token_ttl = {seconds}s')
     tree.add_command(config_group)
-    async def revoke_user(uid):
+    async def revoke_user(uid, **req):
         done = failed = 0
         for (user, profile), g in list(granted.items()):
             if user != uid: continue
             ip = g['ip'] if isinstance(g, dict) else g
-            if await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip): granted.pop((user, profile), None); done += 1
+            if await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip, **req): granted.pop((user, profile), None); done += 1
             else: failed += 1
         save_tokens()
         return f'{done}件取り消しました' + (f'（{failed}件は失敗。サーバー側で確認してください）' if failed else '')
@@ -2782,7 +2780,7 @@ def run_bot(config_path):
     @tree.command(name='unallow', description='自分の許可を取り消す')
     async def unallow_cmd(interaction):
         await interaction.response.defer(ephemeral=True)
-        await interaction.followup.send(await revoke_user(str(interaction.user.id)), ephemeral=True)
+        await interaction.followup.send(await revoke_user(str(interaction.user.id), own=True), ephemeral=True)
     async def setup_hook():
         if cfg.get('guild_id'):
             guild = discord.Object(id=cfg['guild_id'])
@@ -2884,8 +2882,10 @@ def main_once():
     p=sub.add_parser('allow',help='Allow a global source IP to a profile (public host)')
     p.add_argument('profile'); p.add_argument('ip'); p.add_argument('--ttl',type=duration,default=3600); p.add_argument('--daddr',help='restrict to this public destination IP')
     p.add_argument('--renew',action='store_true',help='extend an existing allow only; never create one')
+    p.add_argument('--link',action='store_true',help='allow on behalf of a one-time link (used by the bot): does not lift a ban made with --revoke')
     p=sub.add_parser('unallow',help='Remove source-IP allows')
     p.add_argument('profile',nargs='?'); p.add_argument('ip',nargs='?')
+    p.add_argument('--revoke',action='store_true',help='the player cannot lift this ban with a new one-time link; allow by an admin still does')
     p.add_argument('--no-ban',action='store_true',help='only end the allow; without this, a given IP is also banned for 1 hour')
     sub.add_parser('allows',help='List source-IP allows')
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
@@ -3031,7 +3031,7 @@ def main_once():
                 rows=[r for r in s['rules'] if r.get('profile','')==name]
                 print(f"{name or '(ungrouped)'}: {sum(r['enabled'] for r in rows)}/{len(rows)} saved ON")
             return
-        expire_guard_only=False; pending_ttl=None; unallow_ban=None
+        expire_guard_only=False; pending_ttl=None; unallow_ban=None; new_allow=None
         try: ts=ts_ip()
         except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
             # Stopping must stay possible while Tailscale is down: fall back
@@ -3172,9 +3172,7 @@ def main_once():
                     if not is_local_address(str(d)): raise ValueError(f'--daddr/public_ip {d} {NOT_LOCAL_HINT}')
                     entry['daddr']=str(d)
                 s['allows'].append(entry)
-                if any((e['elem']['val'] if isinstance(e,dict) else e)==str(addr) for x in live or []
-                       for e in ((x.get('set') or {}).get('elem') or []) if x['set'].get('name')=='ban'):
-                    print(f'WARNING: {addr} is banned; the allow has no effect until the ban ends or "game-share unban {addr}"',file=sys.stderr)
+                if not args.renew: new_allow=entry
             else:
                 held=any(args.ip in (None,a['ip']) and args.profile in (None,a['profile']) for a in live_allows(s))
                 if not held:
@@ -3275,6 +3273,8 @@ def main_once():
         expire_rules(s)
         if live is not None and args.cmd!='sync-bans':
             sync_ban_history(state_dict=s)  # never re-render an allow that a ban ended
+            # Except the one being made: it lifts a ban, even one that began just now.
+            if new_allow and new_allow not in s['allows']: s['allows'].append(new_allow)
         if args.cmd in ('add','create','on','switch','apply','sync-config','refresh','update-blocklist'):
             for warning in external_warnings(s,ts,alias_config(config_path,explicit_config)): print('WARNING: '+warning,file=sys.stderr)
         if pending_ttl:
@@ -3299,8 +3299,12 @@ def main_once():
             except (RuntimeError,OSError):
                 schedule_expiry(s)  # DB may hold a nearer expiry than armed
                 raise
+        if new_allow and not pardon_ip(new_allow['ip'],by_admin=not args.link):
+            if args.link: print(STILL_BANNED)  # the bot tells the visitor
+            print(f'WARNING: {new_allow["ip"]} is still banned; the allow has no effect until "game-share unban {new_allow["ip"]}"'
+                  +(' or the ban ends' if args.link else ''),file=sys.stderr)
         if unallow_ban:
-            ban_ip(unallow_ban); dump_set_elements()  # the latter also saves the ban
+            ban_ip(unallow_ban,args.revoke); dump_set_elements()  # the latter also saves the ban
         if stopping or args.cmd=='expire':
             removed=[a for a in allows_before if a not in s.get('allows',[])]
             flush_conntrack(s, removed_allows=removed)

@@ -622,12 +622,16 @@ revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL
 
 過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になります。
 
-友人がワンタイム URL を開いて許可されると、その IP の一時 BAN は解除され、自動 BAN の回数も消えます。許可が切れた後にゲームが自動再接続して BAN された友人も、URL を開き直せばすぐ遊べます。次の BAN（下記）は解除されません。その場合、URL を開いた画面に「BAN 中」と表示されます。
+BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊べます。それまでの BAN の回数も消えます。
 
-- `unallow` と `revoke` による BAN（1 時間待つか、サーバー側で `unban`）
-- 永久 BAN（サーバー側で `unban`）
+| BAN の理由 | 友人が `/allow` の URL を開く | 管理者が CLI で `allow` |
+|---|---|---|
+| 自動 BAN（許可が切れた後の再接続など） | 解除 | 解除 |
+| Discord の `/unallow`、CLI の `unallow` | 解除 | 解除 |
+| 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
+| 永久 BAN | 解除されない（`unban` が必要） | 解除されない（`unban` が必要） |
 
-CLI の `allow` は BAN を解除しません。必要なら `unban` も実行してください。
+解除されなかった場合は、URL を開いた画面に「BAN 中」と表示されます。
 
 `discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
 
@@ -779,7 +783,7 @@ stateDiagram-v2
     NORMAL --> NORMAL: ignore_ips は BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
     BANNED --> NORMAL: 1時間経過 / unban
-    BANNED --> NORMAL: URL償還（unallow・revoke による BAN を除く。自動BANの回数も消去）
+    BANNED --> NORMAL: 再度 allow（URL は revoke による BAN を除く。BAN の回数も消去）
     BANNED --> PERMANENT: 通算3回目
     PERMANENT --> PERMANENT: 再描画・再起動
     PERMANENT --> NORMAL: unban（履歴も削除）
@@ -789,7 +793,7 @@ stateDiagram-v2
 ```
 
 - BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
-- BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります（互換モードでは次の `sync-bans` か `expire` の時点）。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
+- BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります（互換モードでは次の `sync-bans` か `expire` の時点）。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は BAN も解除します（revoke による BAN と永久 BAN は上の表のとおり）。blocklist は allow を削除しません。
 - 保存ファイル側の allow の削除と回数の集計は、`sync-bans` やルールの再描画時に行います。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で行います。cron は不要です。
 - BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
 

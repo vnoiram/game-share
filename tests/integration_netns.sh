@@ -384,9 +384,8 @@ expect "no live allow: public traffic to the port is not banned" "$(wprobe udp 9
 run_ok "allow for the unallow test" gs allow pub 9.9.9.10 --ttl 1h
 run_ok "unallow" gs unallow pub 9.9.9.10
 expect "unallow bans the address like Discord does" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.10*"
-expect "allow says so" "$(gs allow pub 9.9.9.10 --ttl 1h 2>&1)" "*9.9.9.10 is banned*"
-run_ok "unban" gs unban 9.9.9.10
-run_ok "allow again" gs allow pub 9.9.9.10 --ttl 1h
+run_ok "allow again, right away and without unban" gs allow pub 9.9.9.10 --ttl 1h
+expect "allow lifts the ban" "$(inp nft list set ip game_share_managed ban | grep -c 9.9.9.10 || true)" "0"
 expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 run_ok "add tcp/30002 for someone else" gs add tcp 30002 "$LANIP" 25565 --profile other
 run_ok "allow only 9.9.9.12 there" gs allow other 9.9.9.12 --ttl 1h
@@ -473,6 +472,12 @@ expect "redeeming lifts the automatic ban" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 
 run_ok "A: revoke that visitor" helper '{"op":"revoke","profile":"relay","ip":"9.9.9.12"}'
 run_ok "A: redeem again" helper '{"op":"allow","profile":"relay","ip":"9.9.9.12"}'
 expect "a revoke ban is not lifted" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+run_ok "A: an admin allows it" gs allow relay 9.9.9.12 --ttl 1h
+expect "which lifts the revoke ban" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "game*"
+run_ok "A: own unallow" helper '{"op":"revoke","profile":"relay","ip":"9.9.9.12","own":true}'
+expect "is a ban too" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+run_ok "A: redeem a new link" helper '{"op":"allow","profile":"relay","ip":"9.9.9.12"}'
+expect "which lets the player back in" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "game*"
 run_ok "B: off" gsb off --profile relay
 expect "B off cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
 run_ok "B: on" gsb on --profile relay

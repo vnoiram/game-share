@@ -1357,8 +1357,16 @@ class PardonTests(unittest.TestCase):
   self.assertEqual((g.load_ban_state()['history'],self.saved()),({},[]))
  def test_permanent_ban_stays(self):
   self.auto(3); self.assertFalse(g.pardon_ip(self.IP)); self.assertTrue(self.saved())
+ def test_own_unallow_is_undone_by_a_new_link(self):
+  with patch.object(g,'nft_script',return_value=''):
+   for _ in range(4): g.BAN_HISTORY.clear(); g.ban_ip(self.IP); self.assertTrue(g.pardon_ip(self.IP))  # never adds up
+  self.assertEqual(g.load_ban_state(),{'history':{},'seen':{},'manual':{}})
+ def test_admin_allow_lifts_a_revoke_but_not_a_permanent_ban(self):
+  with patch.object(g,'nft_script',return_value=''): g.ban_ip(self.IP,True)
+  self.assertFalse(g.pardon_ip(self.IP)); self.assertTrue(g.pardon_ip(self.IP,by_admin=True)); self.assertTrue(g.pardon_ip(self.IP))
+  self.auto(3); self.assertFalse(g.pardon_ip(self.IP,by_admin=True))
  def test_revoke_ban_stays_and_keeps_counting(self):
-  with patch.object(g,'nft_script',return_value=''): g.ban_ip(self.IP)
+  with patch.object(g,'nft_script',return_value=''): g.ban_ip(self.IP,True)
   self.assertFalse(g.pardon_ip(self.IP))
   state=g.load_ban_state(); state['manual'][self.IP]['until']=1; state['history'][self.IP]=2; g.save_ban_state(state)
   self.assertTrue(g.pardon_ip(self.IP)); self.assertEqual(g.load_ban_state()['history'],{self.IP:1})
@@ -1436,10 +1444,21 @@ class UnallowTests(unittest.TestCase):
   self.assertEqual(self.run_it('MC'),([],['Other']))
   self.assertEqual(self.run_it(),([],[]))
   self.assertEqual(self.run_it('MC','8.8.4.4')[0],[])  # had no allow
- def test_allow_warns_about_an_active_ban(self):
+ def test_allow_lifts_the_ban(self):
   s=DosbanRateTests('test_default_200_burst_400').state()
-  live=live_for(s,'100.100.10.20')+[{'set':{'family':'ip','table':g.TABLE,'name':'ban','elem':['8.8.8.8']}}]
-  self.assertIn('is banned',MainTests('test_unreserve').run_main(['allow','MC','8.8.8.8'],s,inspect_value=live)[1]['stderr'])
+  def run(pardoned,*extra):
+   with patch.object(g,'pardon_ip',return_value=pardoned) as p:
+    out=MainTests('test_unreserve').run_main(['allow','MC','8.8.8.8',*extra],copy.deepcopy(s),inspect_value=live_for(s,'100.100.10.20'))[1]
+   return p.call_args,out
+  call,out=run(True); self.assertTrue(call.kwargs['by_admin']); self.assertNotIn('still banned',out['stderr'])
+  call,out=run(False,'--link'); self.assertFalse(call.kwargs['by_admin']); self.assertIn('still banned',out['stderr'])
+  self.assertIsNone(run(True,'--renew')[0])
+ def test_allow_survives_a_ban_from_this_very_second(self):
+  s=DosbanRateTests('test_default_200_burst_400').state()
+  def banned(state_dict=None,**_): state_dict['allows']=[]; return {'removed_allows':[]}
+  with patch.object(g,'pardon_ip',return_value=True),patch.object(g,'sync_ban_history',banned):
+   out=MainTests('test_unreserve').run_main(['allow','MC','8.8.8.8'],s,inspect_value=live_for(s,'100.100.10.20'))[1]
+  self.assertEqual([a['ip'] for a in out['s']['allows']],['8.8.8.8'])
 
 
 class RuleOrderTests(unittest.TestCase):
@@ -1514,7 +1533,7 @@ class BotHttpTests(unittest.TestCase):
    with ThreadPoolExecutor(4) as pool: codes=sorted(pool.map(self.get,[url]*4))
    self.assertEqual(codes,[200,403,403,403])
    self.assertEqual([c for c in calls if c['op']=='allow'],[{'op':'allow','profile':'MC','ip':'8.8.8.8'}])
-   self.assertIn('1件',invoke('unallow')); self.assertIn({'op':'revoke','profile':'MC','ip':'8.8.8.8'},calls)
+   self.assertIn('1件',invoke('unallow')); self.assertIn({'op':'revoke','profile':'MC','ip':'8.8.8.8','own':True},calls)
   self.run_bot(body,trust_forwarded_for=True)
  def test_failed_redeem_keeps_link(self):
   def body(invoke,calls,cfg):
@@ -1583,13 +1602,7 @@ class BotHelperTests(unittest.TestCase):
   return {'next_id':1,'rules':[],'reserved':[],'allows':[{'profile':'MC','ip':'8.8.8.8','issued':issued,'expires':9999999999}]}
  def test_allow_policy_comes_from_config(self):
   _,calls,_=self.call({'op':'allow','profile':'MC','ip':'8.8.8.8','ttl':'30d','daddr':'1.1.1.1'})
-  self.assertEqual(calls[0],['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9'])
-  self.assertEqual([c[:2] for c in calls[1:]],[['nft','delete']])  # lifts a temporary ban
- def test_allow_reports_a_ban_that_stays(self):
-  for pardoned in (True,False):
-   with patch.object(g,'pardon_ip',return_value=pardoned), redirect_stdout(io.StringIO()) as out:
-    self.assertEqual(self.call({'op':'allow','profile':'MC','ip':'8.8.8.8'})[0],0)
-   self.assertEqual(g.STILL_BANNED in out.getvalue(),not pardoned)
+  self.assertEqual(calls[0],['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9','--link']); self.assertEqual(len(calls),1)
  def test_rejects_everything_else(self):
   for req in ('','[]','{','null','['*4000,{'op':'suspend'},{'op':['on']},{'op':'del','profile':'MC'},{'op':'allow','profile':'Other','ip':'8.8.8.8'},
               {'op':'allow','profile':'MC','ip':'--renew'},{'op':'allow','profile':'MC'},{'op':'on','profile':'--help'},{'op':'off','profile':['MC']},
@@ -1609,7 +1622,8 @@ class BotHelperTests(unittest.TestCase):
   req={'op':'revoke','profile':'MC','ip':'8.8.8.8'}
   self.assertEqual(self.call(req)[1],[])
   _,calls,_=self.call(req,state=self.allowed(1))
-  self.assertEqual(calls,[['unallow','MC','8.8.8.8']])
+  self.assertEqual(calls,[['unallow','MC','8.8.8.8','--revoke']])
+  self.assertEqual(self.call(dict(req,own=True),state=self.allowed(1))[1],[['unallow','MC','8.8.8.8']])
   self.assertEqual(self.call(dict(req,op='unallow'))[1],[['unallow','MC','8.8.8.8','--no-ban']])
  def test_config_set_preserves_file(self):
   _,_,saved=self.call({'op':'config-set','key':'allow_ttl','value':'2h'})
