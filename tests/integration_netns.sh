@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict|compat runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -85,6 +85,12 @@ g = importlib.util.module_from_spec(spec); loader.exec_module(g)
 g.DIR = work / 'state'; g.DB = g.DIR / 'rules.json'
 g.CONFIG = work / 'etc' / 'config.json'
 g.TS_IF = os.environ.get('GSIT_TS_IF', g.TS_IF)
+if (work / 'old_nft').exists():  # stand-in for a kernel/nft without dynset delete
+    real_run = g.run
+    def old_run(args, data=None):
+        if data and 'delete @allowed' in data: raise RuntimeError('Operation not supported (stub)')
+        return real_run(args, data)
+    g.run = old_run
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
 real = g.cmd_path
 g.self_command = lambda: [sys.executable, '-I', __file__, gs_path, str(work)]
@@ -514,6 +520,47 @@ expect "[$prio] deleted: closed" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEO
 gs unreserve udp 30000 --yes >/dev/null 2>&1
 done
 inp nft delete table ip foreign
+fi
+
+if want compat; then
+echo "== compatibility mode (old kernel/nft)"
+expect "nft-check on this host" "$(gs nft-check)" "nftables: full"
+: > "$WORK/old_nft"
+expect "nft-check on an old host" "$(gs nft-check)" "nftables: compat*"
+run_ok "add with fallback" gs add udp 30000 "$LANIP" 2999 --profile pub
+run_ok "add another" gs add tcp 30002 "$LANIP" 25565 --profile other
+run_ok "allow" gs allow pub 9.9.9.10 --ttl 1h
+run_ok "allow someone else elsewhere" gs allow other 9.9.9.12 --ttl 1h
+expect "forwards" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
+expect "list: kernel matches" "$(kernel_line)" "*matching revision*"
+expect "doctor mentions the mode" "$(gs doctor 2>&1 || true)" "*compatibility mode*"
+expect "overstepping" "$(wprobe tcp 9.9.9.1 30002 9.9.9.10 0)" "TIMEOUT"
+expect "is dropped at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+run_ok "expire tick" gs expire
+expect "which removes the allow" "$(gs allows | grep -c 9.9.9.10 || true)" "0"
+rm "$WORK/old_nft"
+run_ok "apply after an upgrade" gs apply
+expect "returns to the full rules" "$(inp nft list table ip game_share_managed)" "*delete @allowed*"
+
+echo "== install.sh"
+SRC=$(dirname "$GS"); R="$WORK/root"
+setup() { DESTDIR="$R" inp sh "$SRC/install.sh" "$@"; }
+run_ok "dry run" setup --init systemd --bot --dry-run
+expect "changes nothing" "$(ls "$R" 2>&1 || true)" "*No such file*"
+run_ok "systemd with bot" setup --init systemd --bot
+expect "files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*bot.env*config.json*game-presets.json*game-share-bot.service*game-share-expire.service*sbin/game-share *"
+expect "config is not world-readable" "$(stat -c %a "$R/etc/game-share/config.json" "$R/etc/game-share/bot.env" | tr '\n' ' ')" "640 600 "
+echo '{"mode":"public"}' > "$R/etc/game-share/config.json"; echo keep > "$R/etc/game-share/bot.env"
+mkdir -p "$R/opt/game-share-bot/bin"; cp "$WORK/bin/systemctl" "$R/opt/game-share-bot/bin/python"
+run_ok "update" setup --init systemd --bot
+expect "update keeps config and secrets" "$(cat "$R/etc/game-share/config.json" "$R/etc/game-share/bot.env" | tr '\n' ' ')" '{"mode":"public"} keep '
+expect "previous version kept" "$(ls "$R/etc/game-share")" "*game-share.previous*"
+expect "venv python used" "$(grep ^ExecStart "$R/etc/systemd/system/game-share-bot.service")" "ExecStart=/opt/game-share-bot/bin/python /usr/local/sbin/game-share bot"
+mkdir -p "$R/var/lib/game-share"; echo '{"next_id":1,"rules":[],"reserved":[["tcp",22]]}' > "$R/var/lib/game-share/rules.json"
+run_fail "refuses while SSH is registered" "SSH port is registered" setup --init systemd
+rm -r "$R"
+run_ok "OpenRC" setup --init openrc
+expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*"
 fi
 
 echo

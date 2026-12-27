@@ -954,6 +954,11 @@ class LeakFix631Tests(unittest.TestCase):
   self.assertEqual(removed,[])
   self.assertIn('8.8.8.8',[a['ip'] for a in s['allows']])
 
+ def test_ban_right_after_allow_still_removes_it(self):
+  s={'allows':[{'profile':'MC','ip':'8.8.8.8','issued':1000,'expires':99999}]}
+  g.remove_allows_for_banned(s,[('8.8.8.8',999+3600)],now=1001)
+  self.assertEqual(s['allows'],[])
+
  def test_connlimit_bans_at_50(self):
   s={'next_id':2,'mode':'both','reserved':[['tcp',25565]],
      'rules':[{'id':1,'name':'t','proto':'tcp','port':25565,'target':'192.168.1.100',
@@ -1381,6 +1386,29 @@ class BanEndsAllowTests(unittest.TestCase):
   self.assertLessEqual(g.next_wakeup(s),now+1801)
   s['allows']=[]; self.assertIsNone(g.next_wakeup(s))
   s['rules'][0]['expires']=now+9999; self.assertEqual(g.next_wakeup(s),now+9999)
+
+
+class CompatModeTests(unittest.TestCase):
+ TS='100.100.10.20'
+ def check(self,s,reject):
+  def run(argv,data=None):
+   if reject(data): raise RuntimeError('unsupported')
+   return ''
+  err=io.StringIO()
+  with patch.object(g,'run',side_effect=run),redirect_stderr(err): return g.checked_batch(s,self.TS,None),err.getvalue()
+ def state(self): return DosbanRateTests('test_default_200_burst_400').state()
+ def test_falls_back_and_recovers(self):
+  s=self.state(); full=g.fingerprint(s,self.TS)
+  data,err=self.check(s,lambda d:'delete @allowed' in d)
+  self.assertNotIn('delete @allowed',data); self.assertIn('add @ban',data); self.assertIn('compatibility',err)
+  self.assertTrue(s['ban_compat']); self.assertNotEqual(full,g.fingerprint(s,self.TS))
+  self.assertIn(g.fingerprint(s,self.TS),data)
+  data,err=self.check(s,lambda d:False)  # after an upgrade
+  self.assertIn('delete @allowed',data); self.assertEqual(err,''); self.assertNotIn('ban_compat',s)
+ def test_other_errors_are_not_hidden(self):
+  s=self.state()
+  with self.assertRaisesRegex(RuntimeError,'unsupported'): self.check(s,lambda d:True)
+  self.assertNotIn('ban_compat',s)
 
 
 class RuleOrderTests(unittest.TestCase):

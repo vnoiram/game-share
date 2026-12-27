@@ -792,9 +792,9 @@ def fingerprint(s, ts):
     reserved = sorted({tuple(x) for x in s['reserved']})
     allows = sorted((a['profile'],a['ip'],a.get('daddr','')) for a in live_allows(s))
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
-             sorted(s.get('ignore_ips') or []),
+             sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([11,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([12,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -804,7 +804,15 @@ def mode_of(s):
 # Every ban also takes the source out of @allowed, in the same packet and
 # before the ban itself: even if the ban set is full or broken, the allow is
 # already gone. The saved record follows in reconcile_allows().
-BAN_ACTION = 'delete @allowed { ip saddr } add @ban { ip saddr timeout 1h } counter drop'
+BAN_ACTION_COMPAT = 'add @ban { ip saddr timeout 1h } counter drop'
+BAN_ACTION = 'delete @allowed { ip saddr } ' + BAN_ACTION_COMPAT
+
+
+def ban_action(s):
+    # Without support for "delete" in rules (old kernel or nft), only the ban
+    # stops the source at first; sync-bans and expire then remove the allow
+    # before the ban ends.
+    return BAN_ACTION_COMPAT if s.get('ban_compat') else BAN_ACTION
 
 
 def rule_rate_pps(r):
@@ -1007,7 +1015,7 @@ def render(s, ts, guard_only=False):
         for _p,_n in sorted(public_drop_keys(s)):
             pre.insert(0, f'  iifname != "{TS_IF}"{_excl} {_p} dport {_n} ct state new '
                           'add @connlimit { ip saddr ct count over 50 } '
-                          + BAN_ACTION)
+                          + ban_action(s))
     if not guard_only:
         # BAN set: unauthorised/spoofed/DoS sources to allow-enabled ports
         # are added for 1 hour and dropped on sight meanwhile. The ban-add
@@ -1020,11 +1028,11 @@ def render(s, ts, guard_only=False):
         excl = (' ip saddr != { %s }' % ', '.join(ignore)) if ignore else ''
         _dosban_rate = dosban_rate_pps(s)
         ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
-               *[f'  iifname != "{TS_IF}"{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {BAN_ACTION}'
+               *[f'  iifname != "{TS_IF}"{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         # Only traffic addressed to this host: a LAN client routed through it
         # to a game server elsewhere is not an intruder.
-        ban_add = [f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} {BAN_ACTION}'
+        ban_add = [f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} {ban_action(s)}'
                    for p,n in sorted(public_drop_keys(s))]
         pre = ban + pre + ban_add
         local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
@@ -1206,7 +1214,9 @@ def remove_allows_for_banned(s, episodes, now=None):
     now = int(time.time()) if now is None else now
     removed = []
     for ip, expires_at in episodes:
-        ban_start = (expires_at - 3600) if expires_at is not None else now
+        # nft rounds the remaining time down, which makes a ban look older than
+        # it is. When in doubt the allow goes: the link can be reopened.
+        ban_start = (expires_at - 3600 + 2) if expires_at is not None else now
         kept = []
         for a in s.get('allows', []):
             if a['ip'] == ip and int(a.get('issued', 0)) <= ban_start:
@@ -1430,6 +1440,38 @@ def flush_conntrack(s, removed_allows=None):
                 return
 
 
+def checked_batch(s, ts, live, guard_only=False):
+    """The batch to load, verified with nft -c. Decided anew every time, so
+    a kernel or nft upgrade switches back to the full rules by itself."""
+    s.pop('ban_compat',None)
+    data=batch(s,ts,live,guard_only)
+    try:
+        run(['nft','-c','-f','-'],data); return data
+    except RuntimeError as full:
+        s['ban_compat']=True
+        data=batch(s,ts,live,guard_only)
+        try: run(['nft','-c','-f','-'],data)
+        except RuntimeError:
+            s.pop('ban_compat'); raise full from None  # not a matter of support
+        print('WARNING: this kernel/nft cannot remove an allow within a ban rule; using compatibility mode '
+              '(banned sources are dropped at once, their allow is removed within 30 minutes)',file=sys.stderr)
+        return data
+
+
+def nft_check():
+    """Which rule set can this host load? Changes nothing."""
+    now=int(time.time()); s={'next_id':2,'reserved':[['tcp',1],['udp',1]],
+       'rules':[{'id':1,'name':'','proto':'both','port':1,'target':'192.168.0.1','target_port':2,'enabled':True,'profile':'x'}],
+       'allows':[{'profile':'x','ip':'9.9.9.9','issued':now,'expires':now+3600}]}
+    # Replace, inside the check only, whatever table is there now.
+    live=[{'table':{'family':f,'name':TABLE}} for f in ('ip','ip6')]
+    data=lambda: ''.join(f'table {f} {TABLE} {{ }}\n' for f in ('ip','ip6'))+batch(s,'100.100.100.100',live)
+    try: run(['nft','-c','-f','-'],data()); print('nftables: full'); return 0
+    except RuntimeError: s['ban_compat']=True
+    run(['nft','-c','-f','-'],data())
+    print('nftables: compat (allows of banned sources are removed within 30 minutes instead of at once)'); return 0
+
+
 def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_foreign=False):
     if live is not None and not is_ours(live):
         # Never delete a table we cannot prove is ours. A stopping change
@@ -1442,8 +1484,7 @@ def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_fore
                            'and delete it manually only if it is yours.')
     s['last_ts']=ts
     if check and not guard_only: check_routes(s)
-    data=batch(s,ts,live,guard_only)
-    run(['nft','-c','-f','-'],data)
+    data=checked_batch(s,ts,live,guard_only)
     # Desired state is durable before kernel update; a failed update is explicitly visible.
     if persist: save(s)
     saved_sets = dump_set_elements()
@@ -1727,6 +1768,7 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
                 problems.append('IPv4 forwarding is disabled while rules are ON')
         except (RuntimeError,OSError,subprocess.SubprocessError) as e:
             print(name+': WARNING '+clean_output(str(e))); problems.append(name)
+    if s.get('ban_compat'): print('NOTE: compatibility mode: this kernel/nft cannot end an allow at the moment of a ban')
     management = sorted((p,n) for p,n in {tuple(x) for x in s['reserved']} if n in MANAGEMENT_PORTS)
     if management:
         print('WARNING: management port(s) '+', '.join(f'{p}/{n}' for p,n in management)
@@ -2840,6 +2882,7 @@ def main_once():
     sub.add_parser('allows',help='List source-IP allows')
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
+    sub.add_parser('nft-check',help='Show which rule set this host supports (changes nothing)')
     sub.add_parser('sync-bans',help='Count nft-caused bans toward history/permanent BAN')
     sub.add_parser('bot',help='Run the Discord allow bot as its own unprivileged user')
     sub.add_parser('bot-helper',help='Root side of the bot: one JSON request on stdin (via sudo/doas)')
@@ -2876,6 +2919,9 @@ def main_once():
         if os.geteuid()!=0: raise RuntimeError('Run with sudo')
         if explicit_config: raise ValueError('bot-helper does not accept --config')
         return bot_helper(CONFIG, sys.stdin.buffer.read(4096))
+    if args.cmd=='nft-check':
+        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        return nft_check()
     if args.cmd in ('presets','preset'):
         config=read_config(config_path, required=explicit_config, allow_unreadable=not explicit_config)
         meta=preset_metadata(config); entries=catalog(config,meta)

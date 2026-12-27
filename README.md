@@ -7,6 +7,25 @@ Raspberry Pi の Tailscale Subnet Router に、IPv4 の TCP/UDP 転送を追加�
 
 ## 新規導入
 
+### セットアップスクリプト（推奨）
+
+環境を判定して、合うファイルとサービスを配置します。更新にも使えます。
+
+```sh
+sudo sh install.sh --dry-run   # 何をするか確認
+sudo sh install.sh             # bot も使う場合は --bot を付ける
+```
+
+- systemd と OpenRC を判別し、起動時フックを登録します。
+- nftables の対応状況を調べます（`game-share nft-check` と同じ）。古い環境では自動で互換モードになります。
+- 既存の `config.json` とトークンは上書きしません。更新時は、前の版を `/etc/game-share/game-share.previous` に残します。
+- SSH のポートが登録済みの場合は、締め出しを防ぐため中断します。
+- ルールの適用と bot の起動は行いません。最後に表示される手順に従ってください。
+
+互換モードでは、BAN した IP の通信は同じくすぐに止まります。違いは、allow が外れるのが BAN と同時ではなく、最長 30 分後（bot があれば 5 分以内）になる点です。カーネルや nftables を更新すると、次の適用時に自動で通常モードへ戻ります。
+
+以下は手動で行う場合の手順です。
+
 ### 共通
 
 本体と設定を配置します。config.json は存在しない場合だけコピーしてください。
@@ -378,6 +397,8 @@ Discord bot も内蔵しています。bot は専用ユーザー `game-share-bot
 ### bot の導入
 
 root で実行します。先に config の `discord` 節を設定してください。
+
+`sudo sh install.sh --bot` で、ユーザー作成、権限、sudoers、サービスの配置まで行えます。手動の場合は次のとおりです。
 
 ```sh
 # 専用ユーザー（Alpine: addgroup -S game-share-bot; adduser -S -D -H -s /sbin/nologin -G game-share-bot game-share-bot）
@@ -766,7 +787,7 @@ stateDiagram-v2
 ```
 
 - BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
-- BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
+- BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります（互換モードでは次の `sync-bans` か `expire` の時点）。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
 - 保存ファイル側の allow の削除と回数の集計は、`sync-bans` やルールの再描画時に行います。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で行います。cron は不要です。
 - BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
 
@@ -861,7 +882,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 
