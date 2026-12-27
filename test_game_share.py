@@ -25,7 +25,9 @@ def live_for(s,ts,guard_only=False):
   ('ip','postrouting'):{'type':'nat','hook':'postrouting','prio':99,'policy':'accept'},
   ('ip','gate'):{},('ip','forward'):{'type':'filter','hook':'forward','prio':-5,'policy':'accept'},
   ('ip','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'},
-  ('ip6',rev):{},('ip6','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'}}
+  ('ip6',rev):{},('ip6','prerouting'):{'type':'filter','hook':'prerouting','prio':-101,'policy':'accept'},
+  ('ip6','forward'):{'type':'filter','hook':'forward','prio':-5,'policy':'accept'},
+  ('ip6','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'}}
  for (fam,name),meta in chains.items():
   live.append({'chain':{'family':fam,'table':g.TABLE,'name':name,**meta}})
  def rules(fam,chain,verdict,n):
@@ -435,7 +437,7 @@ class SelfReviewTests(unittest.TestCase):
  def test_render_ipv6_guard_and_ts_validation(self):
   self.add(); r=g.render(self.s,self.ts)
   self.assertIn('table ip6 game_share_managed',r)
-  self.assertIn('iifname "tailscale0" tcp dport 25565 counter drop',r)
+  self.assertIn('iifname != "lo" tcp dport 25565 counter drop',r.split('table ip6')[1])
   guard=g.render(self.s,self.ts,guard_only=True)
   self.assertNotIn('dnat to',guard); self.assertIn('counter drop',guard)
   with self.assertRaises(ValueError): g.render(self.s,'100.100.10.20 } evil {')
@@ -1269,7 +1271,7 @@ class PublicHostTests(unittest.TestCase):
 class ProfileRemovalTests(unittest.TestCase):
  state=DosbanRateTests.state
  def test_registered_port_is_closed_without_any_allow(self):
-  rule='iifname != { "tailscale0", "lo" } tcp dport 25565 ct direction original counter drop'
+  rule='iifname != "lo" tcp dport 25565 counter drop'
   for mode in ('both','public','tailscale'):
    for enabled in (True,False):
     s=self.state(); s['allows']=[]; s['mode']=mode; s['rules'][0]['enabled']=enabled
@@ -1277,6 +1279,33 @@ class ProfileRemovalTests(unittest.TestCase):
      r=g.render(s,'100.100.10.20',guard_only=guard)
      self.assertEqual(r.count(rule),2)  # ip and ip6
      self.assertNotIn('iifname != "tailscale0" ip saddr 8.8.8.8',r)
+ def chain(self,text,family,name):
+  return text.split(f'table {family} ')[1].split(f' chain {name} {{')[1].split('\n }')[0].splitlines()[2:]
+ def test_ban_and_blocklist_cover_both_directions_without_any_allow(self):
+  for allows in ([],self.state()['allows']):
+   s=self.state(); s['allows']=allows; fwd=self.chain(g.render(s,'100.100.10.20'),'ip','forward')
+   for name in ('ban','blocklist'):
+    drops=[f'  iifname != "tailscale0" ip saddr @{name} counter drop',f'  oifname != "tailscale0" ip daddr @{name} counter drop']
+    accept=min(i for i,l in enumerate(fwd) if l.endswith('accept'))
+    for d in drops: self.assertLess(fwd.index(d),accept)
+ def test_tailscale_accept_is_bound_to_the_tailscale_address(self):
+  for l in self.chain(g.render(self.state(),'100.100.10.20'),'ip','forward'):
+   if l.endswith('accept') and 'ifname "tailscale0"' in l: self.assertIn('ct original ip daddr 100.100.10.20',l)
+ def test_replies_pass_before_port_drops(self):
+  r=g.render(self.state(),'100.100.10.20'); reply='  ct direction reply counter accept'; drop=' tcp dport 25565 counter drop'
+  for fam,name in (('ip','input'),('ip','forward'),('ip6','prerouting'),('ip6','input')):
+   c=self.chain(r,fam,name)
+   self.assertLess(c.index(reply),min(i for i,l in enumerate(c) if l.endswith(drop)),(fam,name))
+ def test_bans_only_judge_traffic_to_this_host(self):
+  for l in g.render(self.state(),'100.100.10.20').splitlines():
+   if 'add @ban' in l: self.assertIn('fib daddr type local',l)
+ def test_rule_order_and_older_layout(self):
+  s=self.state(); ts='100.100.10.20'; live=live_for(s,ts); self.assertTrue(g.matches(live,s,ts))
+  fwd=[i for i,x in enumerate(live) if x.get('rule',{}).get('family')=='ip' and x['rule']['chain']=='forward']
+  swapped=list(live); swapped[fwd[0]],swapped[fwd[-1]]=live[fwd[-1]],live[fwd[0]]
+  self.assertFalse(g.matches(swapped,s,ts))
+  old=[x for x in live if not any(x.get(k,{}).get('family')=='ip6' and x[k].get('name',x[k].get('chain')) in ('prerouting','forward') for k in ('chain','rule'))]
+  self.assertTrue(g.is_ours(old)); self.assertFalse(g.matches(old,s,ts))
  def test_del_and_boot_cleanup_end_allows(self):
   s=self.state(); g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(s['allows'],[])
   self.assertIn('ct original proto-dst 25565 counter drop',g.render(s,'100.100.10.20'))

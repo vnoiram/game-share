@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict|compat runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict|compat|paths runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -182,6 +182,28 @@ elif cmd == 'flood':  # one UDP flow, many packets: count the replies
     try:
         while True: s.recv(2048); n += 1
     except socket.timeout: print('LIMITED' if 100 <= n < 1200 else f'replies={n}')
+elif cmd == 'push':  # UDP server that keeps sending to everyone who ever wrote to it
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('0.0.0.0', int(sys.argv[2]))); s.settimeout(0.05); peers = set()
+    while True:
+        try: peers.add(s.recvfrom(2048)[1])
+        except socket.timeout: pass
+        for peer in peers:
+            try: s.sendto(b'p', peer)
+            except OSError: pass
+elif cmd == 'follow':  # write once, then only listen: does the return path stop after FLAG?
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[4], 0)); s.settimeout(2)
+    result = 'NEVER'
+    try:
+        s.sendto(b'x', (sys.argv[2], int(sys.argv[3]))); s.recv(2048)
+        open(sys.argv[5] + '.ready', 'w').close()
+        while not os.path.exists(sys.argv[5]): s.recv(2048)
+        end = time.time() + 0.3; s.settimeout(0.1)
+        while time.time() < end:
+            try: s.recv(2048)
+            except socket.timeout: pass
+        s.settimeout(1); s.recv(2048); result = 'STILL-SENDING'
+    except socket.timeout: result = 'CUT' if os.path.exists(sys.argv[5]) else 'NEVER'
+    open(sys.argv[6], 'w').write(result)
 elif cmd == 'hold':
     host, port, flag, out = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
     s = socket.create_connection((host, port), timeout=1.5); s.sendall(b'1')
@@ -212,6 +234,13 @@ run_ok() { # name cmd...
 run_fail() { # name pattern cmd...
   name=$1; pat=$2; shift 2
   if out=$("$@" 2>&1); then ng "$name" "unexpected success"; else expect "$name" "$out" "*$pat*"; fi
+}
+fresh() { # parts must not see each other's tables or saved state
+  for t in "ip game_share_managed" "ip6 game_share_managed" "ip foreign" "ip6 foreign" "inet host_firewall"; do
+    # shellcheck disable=SC2086
+    inp nft delete table $t 2>/dev/null || true
+  done
+  rm -rf "$WORK/state"; mkdir "$WORK/state"; echo '{}' > "$WORK/etc/config.json"
 }
 kernel_line() { gs list 2>&1 | grep '^Kernel' || true; }
 
@@ -252,6 +281,7 @@ ip netns exec "$P" python3 -I "$WORK/net.py" serve tcp 2222 pi $V6ARG & PIDS="$P
 sleep 0.5
 
 if want core; then
+fresh
 echo "== baseline (no game-share rules)"
 expect "friend reaches Pi-local tcp/25565 over IPv4" "$(probe tcp $TS4 25565)" "pi:*"
 expect6 "friend reaches Pi-local tcp/25565 over IPv6" "$(probe tcp $TS6 25565)" "pi:*"
@@ -345,6 +375,7 @@ expect "foreign table left intact" "$(inp nft list table ip game_share_managed)"
 fi
 
 if want public; then
+fresh
 echo "== public allow (global source IP)"
 expect "before registration: host-local service is public" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "pi:*"
 run_ok "register tcp/25565 OFF" gs add tcp 25565 "$LANIP" --profile shut --off
@@ -457,6 +488,7 @@ run_ok "unreserve udp 30000" gs unreserve udp 30000 --yes
 fi
 
 if want relay; then
+fresh
 echo "== relay: internet -> A (allow) -> B over Tailscale -> game server"
 # A is the Pi namespace; B is the friend namespace with its own game-share.
 mkdir -p "$WORK/b/state" "$WORK/b/etc" "$WORK/b/bin"
@@ -523,6 +555,7 @@ run_ok "A: unreserve udp 30001" gs unreserve udp 30001 --yes
 fi
 
 if want conflict; then
+fresh
 echo "== conflict: another tool publishes the same port"
 foreign() { inp nft -f - <<N
 table ip foreign
@@ -564,7 +597,85 @@ done
 inp nft delete table ip foreign
 fi
 
+if want paths; then
+fresh
+echo "== both directions, other ways in, and unrelated traffic"
+spawn() { ns=$1; shift; ip netns exec "$ns" python3 -I "$WORK/net.py" "$@" & PIDS="$PIDS $!"; }
+# cut NAME PORT cmd...: the server's packets to 9.9.9.10 must stop after cmd
+cut() {
+  name=$1; cport=$2; shift 2; rm -f "$WORK/fl" "$WORK/fl.ready" "$WORK/fl.out"
+  ip netns exec "$W" python3 -I "$WORK/net.py" follow 9.9.9.1 "$cport" 9.9.9.10 "$WORK/fl" "$WORK/fl.out" & fpid=$!
+  n=0; while [ ! -e "$WORK/fl.ready" ] && [ $n -lt 40 ]; do n=$((n+1)); sleep 0.1; done
+  "$@" >"$WORK/cmd.txt" 2>&1 || ng "$name: command" "$(tail -1 "$WORK/cmd.txt")"
+  touch "$WORK/fl"; wait $fpid || true
+  expect "$name" "$(cat "$WORK/fl.out")" "CUT"
+}
+elem() { inp nft "$1" element ip game_share_managed "$2" "{ 9.9.9.10 }"; }
+ip -n "$L" route add default via "$PILAN"; ip -n "$W" route add 192.168.77.0/24 via 9.9.9.1
+ip -n "$F" route add "$PILAN/32" via "$TS4" dev ts-peer
+spawn "$L" push 3000; spawn "$F" push 3000; spawn "$W" serve udp 3001 wan; spawn "$F" serve udp 3001 peer
+spawn "$P" serve udp 30005 pi
+sleep 0.4
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+run_ok "add LAN target" gs add udp 30000 "$LANIP" 3000 --profile lan
+run_ok "add Tailscale target" gs add udp 30001 100.64.0.2 3000 --profile rel
+run_ok "register a port with a local listener" gs add tcp 25565 "$LANIP" --profile shut --off
+run_ok "and one over UDP" gs add udp 30005 "$LANIP" --profile shut --off
+
+for pp in lan:30000 rel:30001; do
+prof=${pp%:*}; pt=${pp#*:}
+gs allow "$prof" 9.9.9.10 --ttl 1h >/dev/null 2>&1
+cut "[$prof] unallow stops the return path" "$pt" gs unallow "$prof" 9.9.9.10 --no-ban
+gs allow "$prof" 9.9.9.10 --ttl 1h >/dev/null 2>&1
+cut "[$prof] blocklist stops the return path" "$pt" elem add blocklist
+elem delete blocklist
+cut "[$prof] ban stops the return path" "$pt" elem add ban
+elem delete ban
+gs unallow "$prof" 9.9.9.10 --no-ban >/dev/null 2>&1
+done
+
+inp nft -f - <<N
+table ip foreign {
+ chain n { type nat hook prerouting priority -100; udp dport 31000 dnat to $LANIP:3000; tcp dport 31001 redirect to :25565; }
+ chain m { type nat hook postrouting priority 100; ip daddr $LANIP masquerade; }
+}
+N
+cut "ban cuts another tool's forward with no allow present" 31000 elem add ban
+elem delete ban
+expect "redirect to a registered port is closed" "$(wprobe tcp 9.9.9.1 31001 9.9.9.12 0)" "TIMEOUT"
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
+expect "also while somebody is allowed" "$(wprobe tcp 9.9.9.1 31001 9.9.9.12 0)" "TIMEOUT"
+inp nft delete table ip foreign
+
+expect "closed on this host's LAN address over Tailscale" "$(probe tcp "$PILAN" 25565)" "TIMEOUT"
+expect "unregistered port there still open" "$(probe tcp "$PILAN" 2222)" "pi:*"
+inp nft -f - <<N
+table ip foreign { chain r { type filter hook prerouting priority -300; udp dport 30005 notrack; }; }
+N
+expect "untracked packets are closed too" "$(wprobe udp 9.9.9.1 30005 9.9.9.12 0)" "TIMEOUT"
+inp nft delete table ip foreign
+
+expect "own request over Tailscale from a registered port number" "$(inp python3 -I "$WORK/net.py" probe udp 100.64.0.2 3001 "$TS4" 30001)" "peer:*"
+expect "routed LAN request from a registered port number" "$(ip netns exec "$L" python3 -I "$WORK/net.py" probe udp 9.9.9.10 3001 "$LANIP" 30001)" "wan:*"
+
+expect "kernel matches" "$(kernel_line)" "*matching revision*"
+
+if [ $HAVE6 = 1 ]; then
+ip -n "$P" addr add fd01::1/64 dev wan0 nodad; ip -n "$W" addr add fd01::2/64 dev inet0 nodad
+ip -n "$P" addr add fd02::1/64 dev lan0 nodad; ip -n "$L" addr add fd02::10/64 dev eth0 nodad
+ip -n "$L" route add default via fd02::1; inp sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
+spawn "$L" serve tcp 3002 lan v6; sleep 0.3
+inp nft -f - <<N
+table ip6 foreign { chain n { type nat hook prerouting priority -100; tcp dport { 25565, 31002 } dnat to [fd02::10]:3002; }; }
+N
+expect "IPv6: another tool's forward works on an unregistered port" "$(wprobe tcp fd01::1 31002)" "lan:*"
+expect "IPv6: but not on a registered one" "$(wprobe tcp fd01::1 25565)" "TIMEOUT"
+inp nft delete table ip6 foreign
+fi
+fi
+
 if want compat; then
+fresh
 echo "== compatibility mode (old kernel/nft)"
 expect "nft-check on this host" "$(gs nft-check)" "nftables: full"
 : > "$WORK/old_nft"

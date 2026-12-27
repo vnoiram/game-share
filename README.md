@@ -310,7 +310,7 @@ candidate は `create --on` では有効化できません。作成と有効化�
 
 Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
 
-予約ポートについては、Tailscale IPv6 アドレス経由で Pi ローカルの同ポートへ到達できないよう、ip6 テーブルでも遮断します。
+予約ポートは IPv6 でも遮断します。Pi ローカルの同ポートへの到達と、他ツール（Docker など）による IPv6 の転送の両方が対象です。
 
 既存の Tailscale ルールは変更しません。ただし他のファイアウォールとの相互作用は、実機確認が必要です。
 
@@ -322,10 +322,10 @@ Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
 
 - チェーン構成
 - フック、優先度、ポリシー
-- ルール数
+- ルール数と順番
 - 各ルールの終端判定
 
-テーブルが手動で flush されたり、同数で改変されたりすると、不一致として検出されます。
+テーブルが手動で flush されたり、同数で改変・並べ替えされたりすると、不一致として検出されます。
 
 fingerprint はカーネルに関係する状態だけで計算します。有効ルール、予約ポート、Tailscale IP です。名前や TTL だけの変更は不一致になりません。
 
@@ -635,7 +635,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 
 `discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
 
-BAN と blocklist の判定は forward フックでも行います。既存接続も切ります。CrowdSec 相当です。
+BAN と blocklist の判定は forward フックでも、allow の有無によらず往路と復路の両方で行います。既存接続も切れ、ゲームサーバーから相手への送信も止まります。CrowdSec 相当です。
 
 テーブル再描画時は、BAN と blocklist セットの中身を退避して復元します。永久 BAN も保持します。
 
@@ -647,7 +647,7 @@ BAN と blocklist の判定は forward フックでも行います。既存接�
 - 同時接続 `ct count` 50 超は BAN 追加（1 時間）＋drop。BAN は revoke 扱いで allow も失効します
 - 条件付き BAN（既定で毎秒 200 件超の新規接続で BAN 追加）は許可済みでも発火。確立済み通信のパケット数は数えません
 
-明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。
+明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。こちら側から始めた通信への応答は、送信元ポートが登録済みポートと同じ番号でも通します。自動 BAN の判定は、このホスト宛の通信だけが対象です。
 
 ### 公開ホストでの注意
 
@@ -889,7 +889,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 
