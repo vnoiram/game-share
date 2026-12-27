@@ -1316,6 +1316,14 @@ class ProfileRemovalTests(unittest.TestCase):
     for fam in ('ip','ip6'):
      self.assertIn('  tcp dport 25565 counter drop',self.chain(r,fam,'forward'))
      self.assertIn('  iifname != "lo" tcp dport 25565 counter drop',self.chain(r,fam,'input'))
+ def test_public_ipv6_is_dropped_entirely_except_in_tailscale_mode(self):
+  rule='  iifname != { "tailscale0", "lo" } ip6 saddr != { fe80::/10, fc00::/7 } meta l4proto != ipv6-icmp counter drop'
+  for mode,n in (('both',1),('public',1),('tailscale',0)):
+   for guard in (True,False):
+    s=self.state(); s['mode']=mode; r=g.render(s,'100.100.10.20',guard_only=guard)
+    for name in ('input','forward'): self.assertEqual(self.chain(r,'ip6',name).count(rule),n)
+  s=self.state(); s['rules']=[]; s['reserved']=[]; s['allows']=[]
+  self.assertNotIn('ip6 saddr',g.render(s,'100.100.10.20'))  # nothing registered: hands off
  def test_bans_only_judge_traffic_to_this_host(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertIn('fib daddr type local',l)

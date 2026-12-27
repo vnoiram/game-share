@@ -709,6 +709,25 @@ expect "IPv6: a LAN address is reachable directly" "$(wprobe tcp fd02::10 3002)"
 echo '{"mode":"public"}' > "$WORK/etc/config.json"
 run_ok "register that port" gs add tcp 3002 "$LANIP" --profile six --off
 expect "IPv6: then it is closed from the internet (mode=public)" "$(wprobe tcp fd02::10 3002)" "TIMEOUT"
+ip -n "$P" addr add 2001:db8:1::1/64 dev wan0 nodad; ip -n "$W" addr add 2001:db8:1::2/64 dev inet0 nodad
+ip -n "$P" addr add 2001:db8:2::1/64 dev lan0 nodad; ip -n "$L" addr add 2001:db8:2::10/64 dev eth0 nodad
+ip -n "$W" route add 2001:db8:2::/64 via 2001:db8:1::1
+spawn "$L" serve tcp 3005 lan v6; spawn "$W" serve tcp 3006 wan v6; sleep 0.3
+gs del --profile rel --yes >/dev/null 2>&1; echo '{"mode":"tailscale"}' > "$WORK/etc/config.json"
+run_ok "mode=tailscale" gs sync-config
+expect "IPv6: unregistered ports are not touched" "$(wprobe tcp 2001:db8:1::1 2222)" "pi:*"
+expect "IPv6: nor forwarded ones" "$(wprobe tcp 2001:db8:2::10 3005)" "lan:*"
+for m in both public; do
+echo "{\"mode\":\"$m\"}" > "$WORK/etc/config.json"
+run_ok "mode=$m" gs sync-config
+expect "IPv6: [$m] every port of this host is closed to the internet" "$(wprobe tcp 2001:db8:1::1 2222)" "TIMEOUT"
+expect "IPv6: [$m] and nothing is forwarded from there" "$(wprobe tcp 2001:db8:2::10 3005)" "TIMEOUT"
+expect "IPv6: [$m] own outgoing connections work" "$(inp python3 -I "$WORK/net.py" probe tcp 2001:db8:1::2 3006)" "wan:*"
+expect "IPv6: [$m] Tailscale still reaches unregistered ports" "$(probe tcp $TS6 2222)" "pi:*"
+expect "IPv6: [$m] so does a private LAN address" "$(ip netns exec "$L" python3 -I "$WORK/net.py" probe tcp fd02::1 2222)" "pi:*"
+done
+expect "IPv4: unregistered ports stay as they were" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+expect "kernel matches with the IPv6 rules" "$(kernel_line)" "*matching revision*"
 fi
 fi
 

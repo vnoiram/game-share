@@ -799,7 +799,7 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([16,ts,enabled,reserved,allows,extra,stopped],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([17,ts,enabled,reserved,allows,extra,stopped],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -1023,6 +1023,11 @@ def render(s, ts, guard_only=False):
     translated = [f'  ct status dnat meta l4proto {p} ct original proto-dst {n} counter drop' for p,n in reserved]
     # Routed through this host without any DNAT.
     routed = [f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))]
+    # Public access is IPv4 only, so on a public host all other IPv6 from the
+    # internet is dropped too, registered port or not. Link-local and private
+    # sources are the LAN; ICMPv6 is needed for IPv6 itself.
+    public6 = [f'  iifname != {{ "{TS_IF}", "lo" }} ip6 saddr != {{ fe80::/10, fc00::/7 }} meta l4proto != ipv6-icmp counter drop'] \
+        if reserved and mode_of(s) != 'tailscale' else []
     local = [replies, *closed]
     rev = fingerprint(s,ts)
     connlimit = []
@@ -1083,8 +1088,8 @@ def render(s, ts, guard_only=False):
         # host, through other tools' DNAT, and routed straight to a LAN address.
         f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',
         ' chain prerouting {','  type filter hook prerouting priority -101; policy accept;',replies,*pre_closed,' }',
-        ' chain forward {','  type filter hook forward priority -5; policy accept;',*translated,replies,*routed,' }',
-        ' chain input {','  type filter hook input priority -5; policy accept;',replies,*closed,' }','}'])+'\n'
+        ' chain forward {','  type filter hook forward priority -5; policy accept;',*translated,replies,*routed,*public6,' }',
+        ' chain input {','  type filter hook input priority -5; policy accept;',replies,*closed,*public6,' }','}'])+'\n'
 
 
 BAN_ELEMENTS_FILE = 'ban-elements.json'
