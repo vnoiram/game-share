@@ -1,6 +1,106 @@
 {
+  "mode": "both",
+  "allow_global_targets": false,
   "default_target": "games",
-  "hosts": {"games": "192.168.1.100", "second": "gamebox.local"},
-  "presets": {"custom-game": [{"proto": "both", "port": 7777, "name": "Game"}]},
-  "profiles": {"Minecraft": {"preset": "minecraft-java"}, "Palworld": {"preset": "palworld", "target": "second"}}
+  "hosts": {
+    "games": "192.168.1.100",
+    "second": "gamebox.local",
+    "third": "192.168.1.101"
+  },
+  "presets": {
+    "custom-game": [
+      {
+        "proto": "both",
+        "port": 7777,
+        "name": "Game"
+      }
+    ],
+    "my-valheim": [
+      {
+        "proto": "udp",
+        "port": 2456,
+        "name": "Valheim"
+      },
+      {
+        "proto": "udp",
+        "port": 2457,
+        "name": "Valheim query"
+      }
+    ]
+  },
+  "profiles": {
+    "Minecraft": {
+      "preset": "minecraft-java",
+      "aliases": [
+        "MC",
+        "マイクラ"
+      ],
+      "rate_pps": 200
+    },
+    "Palworld": {
+      "preset": "palworld",
+      "aliases": [
+        "パルワールド"
+      ],
+      "target": "second",
+      "rate_pps": 300
+    },
+    "Valheim": {
+      "preset": "my-valheim",
+      "rate_pps": 200
+    },
+    "Terraria": {
+      "preset": "custom-game",
+      "target": "third",
+      "rate_pps": 100
+    },
+    "Shooter": {
+      "preset": "custom-game",
+      "rate_pps": 500
+    }
+  },
+  "discord": {
+    "public_base_url": "https://games.example.com",
+    "public_ip": "203.0.113.10",
+    "http_bind": "127.0.0.1",
+    "http_port": 8765,
+    "trust_forwarded_for": true,
+    "client_ip_header": "CF-Connecting-IP",
+    "token_ttl": 300,
+    "allow_ttl": "1h",
+    "max_allow_lifetime": "24h",
+    "allowed_role_id": null,
+    "notify_channel_id": null,
+    "guild_id": null,
+    "voice_channel_ids": [],
+    "profiles": [
+      "Minecraft",
+      "Palworld",
+      "Valheim"
+    ],
+    "config_via_discord": true,
+    "locked": [
+      "public_ip"
+    ],
+    "admin_user_ids": [],
+    "allowed_user_ids": [],
+    "ignore_ips": [],
+    "rate_limit": {
+      "max": 5,
+      "window_seconds": 600
+    },
+    "webhook_secret": null,
+    "tls_cert": null,
+    "tls_key": null,
+    "acme_challenge_dir": null,
+    "allowed_channel_ids": []
+  },
+  "dosban_ports": [
+    22,
+    80,
+    443,
+    8765
+  ],
+  "dosban_profile_ports": true,
+  "dosban_rate_pps": 200
 }

@@ -1,65 +1,87 @@
-# game-share 6.7.3
+# game-share 6.34
 
-Raspberry Pi の既存 Tailscale Subnet Router に IPv4 TCP/UDP 転送を追加するツール。
+Raspberry Pi の Tailscale Subnet Router に、IPv4 の TCP/UDP 転送を追加するツールです。
 
-## テスト
+公開 IP を持つホストでは、Discord bot 経由で友人の IP だけを許可する公開転送も使えます。
 
-```sh
-sh test.sh
-```
-
-106件の単体・回帰テストとCLIスモークテストを実行します。Python 3のみ必要です。
-
-結合テスト（root必要・iproute2/nftables/python3）は、隔離したネットワーク名前空間に Pi・LAN 側ホスト・友人役を作り、実際の nftables と TCP/UDP 通信で転送・OFF・TTL 期限切れ・再起動後のガードを確認します。ホストのネットワークと /var/lib/game-share・/etc/game-share には触れません。Tailscale 本体と Node Sharing は再現しません。
-
-```sh
-sudo sh tests/integration_netns.sh
-```
 
 ## 新規導入
 
-```sh
-sudo apt install python3 nftables iproute2
-sudo install -m 755 game-share /usr/local/sbin/game-share
-sudo install -d -m 755 /etc/game-share
-sudo install -m 644 game-presets.json /etc/game-share/game-presets.json
-# config.json が存在しない場合だけ実行
-sudo install -m 600 game-share-config.example.json /etc/game-share/config.json
-sudoedit /etc/game-share/config.json
-sudo game-share validate-config
-sudo game-share doctor
-```
+### 共通
 
-### Alpine Linux（OpenRC）の場合
-
-systemdの代わりにOpenRC用スクリプトを使います。`sudo` が無い環境では `doas` かrootで実行してください。
+本体と設定を配置します。config.json は存在しない場合だけコピーしてください。
 
 ```sh
-apk add python3 nftables iproute2 tailscale-openrc
 install -m 755 game-share /usr/local/sbin/game-share
 install -d -m 755 /etc/game-share
 install -m 644 game-presets.json /etc/game-share/game-presets.json
 [ -e /etc/game-share/config.json ] || install -m 600 game-share-config.example.json /etc/game-share/config.json
 vi /etc/game-share/config.json
+game-share validate-config
+game-share doctor
+```
+
+### systemd
+
+Debian／Ubuntu 系の例です。他のディストリビューションでは、パッケージ名とインストール方法を読み替えてください。
+
+```sh
+sudo apt install python3 nftables iproute2
+sudo install -m 644 game-share-expire.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable game-share-expire.service
+```
+
+### Alpine Linux（OpenRC）
+
+systemd の代わりに OpenRC 用スクリプトを使います。
+
+`sudo` が無い環境では `doas` か root で実行してください。
+
+```sh
+apk add python3 nftables iproute2 tailscale-openrc
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/game-share.conf
 sysctl -p /etc/sysctl.d/game-share.conf
 rc-update add tailscale default
 rc-service tailscale start
-tailscale up --advertise-routes=192.168.1.0/24   # 既存Subnet Routerなら不要。LANに合わせて変更
-game-share validate-config
-game-share doctor
+tailscale up --advertise-routes=192.168.1.0/24   # 既存 Subnet Router なら不要。LAN に合わせて変更
 # 起動時フック（TTL・ガード再設置用）
 install -m 755 game-share-expire.openrc /etc/init.d/game-share-expire
 rc-update add game-share-expire default
 ```
 
-- TTLはポーリングしません。期限にワンショット（sleepプロセス）を設置し、起動時フックが発火しなかった期限切れルールを削除してガードを再設置します。`doctor` はワンショットの有無・boot runlevel登録・最終expire時刻を確認し、欠けていれば再設置します。
-- `nftables-openrc` のサービス（`/etc/nftables.nft` を読み込む）を有効化している場合、その内容でgame-shareのテーブルを消さないよう注意してください。game-share自体はそのサービスを必要としません。
-- TUIはpython3同梱のcursesを使います。表示が崩れる場合は `apk add ncurses-terminfo-base` を入れてください。
+TTL はポーリングしません。期限にワンショット（sleep プロセス）を設置します。
 
-既存版から更新する場合は先に `sudo game-share suspend` を実行し、/var/lib/game-share と /etc/game-share をバックアップしてください。既存 config.json を上書きせず、本体・カタログ・systemd unitを更新して `sudo systemctl daemon-reload` 後、再度 suspend で同期してください。旧版の `game-share-expire.timer` は不要になったので `sudo systemctl disable --now game-share-expire.timer` で止めて削除し、新しい起動時フックを `sudo systemctl enable game-share-expire.service` で有効化してください。Alpineではinitスクリプトを差し替えて `rc-update add game-share-expire default` し直してください（旧常駐ループ版が残ると旧挙動のままです）。suspend は全ルールをOFFにするため、更新後に必要なプロファイルだけ `on` し直してください。更新前に `sudo game-share validate-config` で既存configの静的チェック（エイリアス循環・公開IP宛先・カタログ上書き警告）を通しておくと安全です。
+起動時フックは、発火しなかった期限切れルールを削除し、ガードを再設置します。
 
-`--config` で明示したファイルが存在しない場合は、設定を使う操作ではエラーになります（タイプミスで空設定として動くことはありません）。緊急停止系（off/del/suspend/expire/unreserve）と list/preview/doctor は、タイプミスしたconfigに引きずられないよう存在しない明示configを無視します。`validate-config` は既定パスでも config.json の存在を必須とします。config.json が600のため、通常ユーザーで `presets` を実行するとカスタムプリセットは表示されず警告が出ます（カタログ検索自体は可能）。
+`doctor` はワンショットの有無、boot runlevel 登録、最終 expire 時刻を確認します。欠けていれば再設置します。
+
+`nftables-openrc` サービスを有効化している場合は注意してください。その設定で game-share のテーブルを消さないようにしてください。game-share 自体はそのサービスを必要としません。
+
+TUI は python3 同梱の curses を使います。表示が崩れる場合は `apk add ncurses-terminfo-base` を入れてください。
+
+## 既存版からの更新
+
+1. `sudo game-share validate-config` で既存 config を確認する
+2. `sudo game-share suspend` で全ルールを OFF にする
+3. `/var/lib/game-share` と `/etc/game-share` をバックアップする
+4. 本体とカタログを更新する。既存の `config.json` は上書きしない
+5. systemd の場合は unit を更新し、`sudo systemctl daemon-reload` する
+6. 旧版の `game-share-expire.timer` があれば `sudo systemctl disable --now game-share-expire.timer` で止めて削除する
+7. `sudo systemctl enable game-share-expire.service` で起動時フックを有効化する
+8. Alpine の場合は init スクリプトを差し替え、`rc-update add game-share-expire default` し直す
+9. 再度 `sudo game-share suspend` で同期する
+10. 必要なプロファイルだけ `on` し直す
+
+## `--config` の扱い
+
+明示した config ファイルが存在しない場合、設定を使う操作はエラーになります。タイプミスで空設定として動くことはありません。
+
+緊急停止系（off、del、suspend、expire、unreserve）と list、preview、doctor は例外です。タイプミスした config に引きずられないよう、存在しない明示 config を無視します。
+
+`validate-config` は既定パスでも `config.json` の存在を必須とします。
+
+`config.json` は権限 600 です。通常ユーザーで `presets` を実行すると、カスタムプリセットは表示されず警告が出ます。カタログ検索自体は可能です。
 
 ## 操作例
 
@@ -73,39 +95,102 @@ sudo game-share off --profile minecraft-java
 sudo game-share tui
 ```
 
-転送先は実際のLAN IPに変更してください。Tailscale管理画面でPiをNode Sharingし、Grantsで必要なゲーム用ポートのみ許可してください。友人はPiのTailscale IPとポートを指定します。既存の広範な許可設定にも注意してください。
+転送先は実際の LAN IP に変更してください。
 
-ホストエイリアスは連鎖できます（`a`→`b`→IP）。IPリテラルを直接指定した場合は同名エイリアスより優先されます（同名エイリアスは無効で、validate-configが警告します）。相対パスの `preset_file` はconfigファイルのあるディレクトリ基準で解決されます（カレントディレクトリ基準ではありません）。カスタムプリセットがカタログと同名の場合はカスタム側が優先され、validate-configが警告します。
+Tailscale 管理画面で Pi を Node Sharing してください。Grants では必要なゲーム用ポートだけを許可してください。
 
-## TTL（任意）
+友人は Pi の Tailscale IP とポートを指定します。既存の広範な許可設定にも注意してください。
+
+## プロファイル alias
+
+config のプロファイル定義に `aliases`（文字列の配列）を書くと、プロファイル名の代わりに alias で指定できます。複数指定できます。
+
+```json
+"profiles": {
+  "Minecraft": { "preset": "minecraft-java", "aliases": ["MC", "マイクラ"] }
+}
+```
+
+この場合、`/allow MC`、`/allow マイクラ`、`sudo game-share allow MC <IP>`、`on --profile MC`、`switch MC` などはすべて `Minecraft` として扱われます。CLI の `allow` / `unallow`、`on` / `off` / `del` / `list` の `--profile`、`switch`、`retarget`、ルールへのプロファイル割り当て（`add --profile`、`profile`）で解決されます。webhook の `profile` と `discord.profiles` の要素にも alias を書けます。
+
+重複した alias は、後から読み込んだプロファイルのその alias だけが無効になります。先に読み込んだ方が有効です。プロファイル自体や他の alias は使えます。
+
+alias がいずれかのプロファイル名と一致する場合は、プロファイル名が優先され、その alias は無効です。
+
+alias の照合は大文字小文字・全角半角・濁点の合成/分解を区別しません（例: `mc`、`ＭＣ`、`ﾏｲｸﾗ`）。正規化後に重複する alias も後読み込み側だけ無効になります。
+
+無効になった alias は `validate-config` と `doctor` が警告します。bot 起動時にもログへ警告します。
+
+alias は config から毎回解決されます。alias の追加・変更に `sync-config` は不要です。bot は `/allow` のたびに config を読み直すため、bot 再起動も不要です。
+
+## ホストエイリアスとプリセット
+
+ホストエイリアスは連鎖できます（`a` → `b` → IP）。
+
+IP リテラルを直接指定した場合は、同名エイリアスより優先されます。同名エイリアスは無効になり、`validate-config` が警告します。
+
+相対パスの `preset_file` は、config ファイルのあるディレクトリ基準で解決されます。カレントディレクトリ基準ではありません。
+
+カスタムプリセットがカタログと同名の場合は、カスタム側が優先されます。`validate-config` が警告します。
+
+## TTL
 
 ```sh
-sudo install -m 644 game-share-expire.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable game-share-expire.service
 sudo game-share on --profile minecraft-java --ttl 3h
 ```
 
-ポーリングはしません。一番近い期限にワンショットタイマー（systemd-run／Alpineはsleepプロセス）を設置し、発火時に期限到来分を止めて次の期限へ張り替えます。厳密な期限保証ではなく、Node Sharingの解除も行いません。
+ポーリングはしません。一番近い期限にワンショットタイマーを設置します。systemd では `systemd-run`、Alpine では sleep プロセスです。
 
-- TTL付きでONのルールに再度 `on`（`--ttl` なし）を実行しても期限は消えません。恒常化する場合は `on --no-ttl` を明示してください。`switch` でも選択プロファイルの期限は保持されます。
-- ワンショット設置に失敗した場合は警告と終了コード1で知らせます（期限はDBに残るため、起動時フックか手動 `expire` で止まります）。`doctor` は欠けたワンショットを再設置します。期限が既に過ぎたルールを再度 `on` する場合は `--ttl` か `--no-ttl` の明示が必要です（黙って恒常化しません）。
-- 状態不一致のとき、expireは期限到来分だけを止め、恒常ルールを巻き添えで止めません。保存状態が全OFFなのにカーネルが転送し続けている場合（停止保存後の失敗・強制終了）は、expire／起動時フックがガードのみへ整合します。再起動後に恒常ルールを勝手に再開することもありません（ガードのみ設置）。再開するには `sudo game-share apply` を実行してください。不一致のまま期限が来ていない場合はexpireが終了コード1で知らせます。対象を絞った `off`／`del`／`unreserve` は、全OFFになる場合に限り不一致状態でも行えます。
-- 期限切れ時にnftテーブルが手動削除されていても、遮断用ガードテーブルを再設置して古いDNAT conntrackの復帰を防ぎます。再起動直後（期限未到来）は転送を再開しません。
-- Tailscaleが停止していても、最後に使ったTailscale IPで `off`／`del`／`suspend`／期限切れ停止が行えます。
+発火時に期限到来分を止め、次の期限へ張り替えます。厳密な期限保証ではなく、Node Sharing の解除も行いません。
 
-## 予約ポートの解放・アンインストール
+TTL 付きで ON のルールに再度 `on` しても、期限は消えません。恒常化する場合は `on --no-ttl` を明示してください。
 
-登録したポートはOFF・削除後も遮断用に予約され、Pi自身の同ポートのサービスへTailscale経由で到達できなくなります（管理ポート22等の登録時は警告が出ます）。ルールを削除したうえで解放できます。
+`switch` でも選択プロファイルの期限は保持されます。
+
+ワンショット設置に失敗した場合は、警告と終了コード 1 で知らせます。期限は DB に残るため、起動時フックか手動 `expire` で止まります。
+
+`doctor` は欠けたワンショットを再設置します。
+
+期限が過ぎたルールを再度 `on` する場合は、`--ttl` か `--no-ttl` の明示が必要です。黙って恒常化しません。
+
+状態不一致のとき、expire は期限到来分だけを止めます。恒常ルールを巻き添えで止めません。
+
+保存状態が全 OFF なのにカーネルが転送し続けている場合は、expire と起動時フックがガードのみへ整合します。停止保存後の失敗や強制終了が該当します。
+
+再起動後に恒常ルールを勝手に再開することもありません。ガードのみ設置します。再開するには `sudo game-share apply` を実行してください。
+
+不一致のまま期限が来ていない場合は、expire が終了コード 1 で知らせます。
+
+対象を絞った `off`、`del`、`unreserve` は、全 OFF になる場合に限り不一致状態でも行えます。
+
+期限切れ時に nft テーブルが手動削除されていても、遮断用ガードテーブルを再設置します。古い DNAT conntrack の復帰を防ぐためです。
+
+再起動直後（期限未到来）は転送を再開しません。
+
+Tailscale が停止していても、最後に使った Tailscale IP で `off`、`del`、`suspend`、期限切れ停止が行えます。
+
+## 予約ポートの解放
+
+登録したポートは、OFF や削除の後も遮断用に予約されます。そのため Pi 自身の同ポートのサービスへ、Tailscale 経由で到達できなくなります。
+
+管理ポート 22 等を登録すると警告が出ます。ルールを削除したうえで解放できます。
 
 ```sh
 sudo game-share del --profile minecraft-java
 sudo game-share unreserve tcp 25565
 ```
 
-解放すると、残っているconntrackやPiローカルのリスナーがTailscale経由で到達可能になる場合があります。`list` にガード専用予約ポートが表示されます。確認プロンプトでキャンセルした場合は終了コード1を返します。確認中に状態が変わった場合は何もせずエラーになります。
+解放すると、残っている conntrack や Pi ローカルのリスナーが、Tailscale 経由で到達可能になる場合があります。
 
-アンインストール時は先に `sudo game-share suspend` し、起動時フックを止めてからテーブルと状態を削除してください。古いconntrackが残っている間は転送が復帰する可能性があるため、緊急時はNode Sharingの解除が確実です。
+`list` にはガード専用の予約ポートが表示されます。
+
+確認プロンプトでキャンセルした場合は、終了コード 1 を返します。確認中に状態が変わった場合は、何もせずエラーになります。
+
+## アンインストール
+
+まず `sudo game-share suspend` を実行してください。起動時フックを止めてから、テーブルと状態を削除してください。
+
+古い conntrack が残っている間は転送が復帰する可能性があります。緊急時は Node Sharing の解除が確実です。
 
 ```sh
 sudo game-share suspend
@@ -113,7 +198,7 @@ sudo systemctl disable game-share-expire.service || true
 sudo systemctl stop 'game-share-expire-oneshot-*.timer' || true
 # Alpine: kill $(cat /var/lib/game-share/expire-oneshot.pid) 2>/dev/null || true
 # Alpine: rc-update del game-share-expire default
-# Alpine残骸: /etc/sysctl.d/game-share.conf（ip_forward有効化）
+# Alpine 残骸: /etc/sysctl.d/game-share.conf（ip_forward 有効化）
 sudo nft delete table ip game_share_managed || true
 sudo nft delete table ip6 game_share_managed || true
 sudo rm -rf /var/lib/game-share /etc/game-share /usr/local/sbin/game-share
@@ -121,12 +206,421 @@ sudo rm -f /etc/systemd/system/game-share-expire.service /etc/systemd/system/gam
 sudo systemctl daemon-reload || true
 ```
 
-## 制約・検証
+## 制約と検証範囲
 
-- 54ゲームのカタログは候補値を含み（referenceはValheimのみ）、全件の公式ポート照合は未完了です。candidateは `create --on` では有効化できず、作成・有効化時に警告が出ます。例示configのカスタムプリセットを加えると `validate-config` は55件と表示します。
-- 転送はIPv4のみ。転送先はRFC1918かつ直接到達可能なLANに限定。Pi自身のIPやゲートウェイ経由の転送先は拒否します。予約ポートについては、Tailscale IPv6アドレス経由でPiローカルの同ポートへ到達できないよう ip6 テーブルでも遮断します。
-- 既存Tailscaleルールを変更しませんが、他のファイアウォールとの相互作用は実機確認が必要です。flush ruleset は実行しないでください。同名でもgame-shareのリビジョンチェーンを持たないnftテーブルは上書き・削除しません（旧版テーブルで止まる場合は内容を確認のうえ手動削除）。
-- カーネル状態の照合はリビジョンチェーンだけでなく、チェーン構成・フック/優先度/ポリシー・ルール数・各ルールの終端判定まで確認します。テーブルが手動でflush・同数改変されると不一致として検出されます。fingerprintはカーネルに関係する状態（有効ルール・予約ポート・Tailscale IP）のみで計算するため、名前やTTLだけの変更は不一致になりません。
-- OFF/削除後もconntrackは残り、再ON時に既存接続が復帰する可能性があります。
-- `doctor` は問題があると終了コード1を返します（ワンショット欠落・起動時フック未enableの期限付きルール、期限切れのままON、設定・カタログ不正、状態不一致、状態/設定ファイルの権限、ローカルリスナー競合など）。外部NATルールの手動確認警告だけでは失敗しません。新規導入直後（テーブル未設置・ルールなし）は正常として扱います。
-- 単体テストは実カーネルを使用しません。PiでのTCP/UDP、Node Sharing、TTL、TUIの統合試験は未実施です。緊急時はNode Sharingを解除してください。
+54 ゲームのカタログは候補値を含みます。reference は Valheim のみで、全件の公式ポート照合は未完了です。
+
+candidate は `create --on` では有効化できません。作成と有効化の時に警告が出ます。
+
+例示 config のカスタムプリセットを加えると、`validate-config` は 55 件と表示します。
+
+転送は IPv4 のみです。転送先は既定では RFC1918 かつ直接到達可能な LAN に限定します。状況に応じてグローバル IP の転送先が必要な場合は、config の `allow_global_targets: true` で許可できます（既定 `false`）。CGNAT（100.64.0.0/10、Tailscale IP）は `allow_global_targets` 不要ですが、`mode` が `both`／`public` の場合のみ選択でき、経路が tailscale0 経由でなければ拒否します（public で受けて Tailscale 先ホストへ転送する用途）。ループバック等は転送先にできません。
+
+Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
+
+予約ポートについては、Tailscale IPv6 アドレス経由で Pi ローカルの同ポートへ到達できないよう、ip6 テーブルでも遮断します。
+
+既存の Tailscale ルールは変更しません。ただし他のファイアウォールとの相互作用は、実機確認が必要です。
+
+`flush ruleset` は実行しないでください。
+
+同名でも game-share のリビジョンチェーンを持たない nft テーブルは、上書きも削除もしません。旧版テーブルで止まる場合は、内容を確認のうえ手動で削除してください。
+
+カーネル状態の照合では、リビジョンチェーンだけでなく次も確認します。
+
+- チェーン構成
+- フック、優先度、ポリシー
+- ルール数
+- 各ルールの終端判定
+
+テーブルが手動で flush されたり、同数で改変されたりすると、不一致として検出されます。
+
+fingerprint はカーネルに関係する状態だけで計算します。有効ルール、予約ポート、Tailscale IP です。名前や TTL だけの変更は不一致になりません。
+
+OFF や削除の後も conntrack は残ります。再 ON 時に既存接続が復帰する可能性があります。
+
+`doctor` は問題があると終了コード 1 を返します。対象は次のようなものです。
+
+- ワンショット欠落
+- 起動時フック未 enable の期限付きルール
+- 期限切れのまま ON
+- 設定やカタログの不正
+- 状態不一致
+- 状態ファイルや設定ファイルの権限
+- ローカルリスナー競合
+
+外部 NAT ルールの手動確認警告だけでは失敗しません。
+
+新規導入直後（テーブル未設置、ルールなし）は正常として扱います。
+
+単体テストは実カーネルを使用しません。Pi での TCP/UDP、Node Sharing、TTL、TUI の統合試験は未実施です。
+
+緊急時は Node Sharing を解除してください。
+
+## 公開ホスト向け allow
+
+Global IP を持つホストに game-share を置く場合、プロファイル単位で送信元 IP 限定の公開転送ができます。
+
+```sh
+sudo game-share allow Minecraft 203.0.113.5 --ttl 6h
+sudo game-share allows
+sudo game-share unallow Minecraft 203.0.113.5
+# alias でも同じです（Minecraft に aliases: ["MC"] がある場合）
+sudo game-share allow MC 203.0.113.5 --ttl 6h
+```
+
+許可は有効な（ON の）プロファイルルールに対してのみ効きます。
+
+期限切れは既存のワンショット expire で自動削除されます。
+
+Tailscale 経由の転送とは独立した公開経路です。
+
+## Discord bot
+
+Discord bot も内蔵しています。config の `discord` 節を設定し、`pip install discord.py` のうえで起動します。
+
+```sh
+sudo DISCORD_TOKEN=... game-share bot
+```
+
+友人が `/allow Minecraft` と打つと、ワンタイム URL が発行されます。有効期限は 5 分、1 回限りです。プロファイル alias でも指定できます（例: `/allow MC`）。
+
+プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
+
+URL を開いた場所のグローバル IP が許可されます。
+
+Discord でログイン中は 5 分ごとに TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。
+
+延長条件は次のいずれかです。
+
+- Discord プレゼンスがオフラインでない
+- 設定したボイスチャンネル（`discord.voice_channel_ids`）に参加している
+- 実際のゲーム通信がある（allow DNAT ルールの nft カウンタが増えている）
+
+URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有効時は `X-Forwarded-For` を実 IP として使います。
+
+プロキシ以外から直接届く構成では、`trust_forwarded_for` を無効にしてください。
+
+bot には Presence Intent と Server Members Intent の有効化が必要です。
+
+### bot の参加方法（初期設定）
+
+1. https://discord.com/developers/applications で「New Application」を作成します。
+2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent と Server Members Intent を ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。
+3. 左メニュー「OAuth2」→「URL Generator」で、スコープ `bot` と `applications.commands` にチェックします。Bot Permissions は最小限（Send Messages 程度）でよいです。生成された URL を開き、参加させたい Discord サーバーを選んで「認証」します。サーバー管理権限が必要です。
+4. bot がサーバーに参加し、オンライン表示になれば参加完了です。スラッシュコマンド `/allow` が候補に出ることを確認してください。グローバル同期は反映まで数分かかる場合があります。`discord.guild_id` を設定すると、そのサーバーへ即時同期されます。
+5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。`DISCORD_TOKEN` を渡して `sudo game-share bot` を起動してください。systemd / OpenRC での常駐を推奨します。
+6. 以後の日常設定と運用は Discord コマンドで実施します。
+
+### 利用者と管理者の制限
+
+`/allow` の利用者は、サーバー側 config の `discord.allowed_user_ids` で制限できます。空なら全員です。ロール制限と併用できます。
+
+試行回数制限は `discord.rate_limit` です。既定は 600 秒に 5 回です。
+
+どちらも Discord からは変更できません。
+
+初期設定で `discord.allowed_channel_ids` にチャンネル ID を入れると、そのチャンネルでのみ `/allow` が使えます。空なら制限なしです。
+
+管理者判定は Discord の管理者権限ではありません。サーバー側 config の `discord.admin_user_ids` が正です。
+
+このリスト自体は Discord から変更できません。
+
+未登録者が設定コマンドを使うと、自分のユーザー ID が表示されます。運用者がサーバー側で追加してください。
+
+### Discord コマンドでの設定と運用
+
+設定は Discord コマンドでも変更できます。`admin_user_ids` への登録が必要です。変更は config へ永続化されます。
+
+```text
+/gs-config voice-add|voice-remove|ttl|profile-toggle|show|role|notify-channel|public-ip|token-ttl
+/gs status|profile-on|profile-off|revoke
+```
+
+いずれも管理者向けです。
+
+サーバー側 config の `discord.locked` にキー名（例: `public_ip`）を列挙すると、その設定は Discord から変更できなくなります。
+
+`discord.config_via_discord: false` で、全設定をサーバー側のみに固定できます。
+
+`discord.public_ip` を設定すると、公開 DNAT の宛先をその IP に制限します。設定を推奨します。
+
+`discord.guild_id` を設定すると、コマンドはそのサーバーへ即時同期されます。
+
+`/profiles` では、プロファイル一覧（ON/OFF、ポート）と接続先（global IP:port）を表示します。有効な alias がある場合は `alias: MC, マイクラ -> Minecraft` の形でも表示します。
+
+プロファイル定義とレート制限（`rate_pps`）はサーバー側設定のみです。Discord 側では変更できません。
+
+bot は非 root 実行を推奨します。nft 操作は sudoers で `game-share allow` / `unallow` のみに限定してください。
+
+ワンタイム URL の形式は次のとおりです。
+
+`https://games.example.com/<起動時ランダム値>/allow/<64文字ランダム>?token=<64文字ランダム>`
+
+起動時ランダム値は初回起動時に生成され、`bot-tokens.json` に保存されます。再起動しても同じ値が使われ、発行済み URL は自身の有効期限まで有効です。パス側と `token` 側の 64 文字ランダム値は毎回別々に生成され、両方が保存されたハッシュと一致しなければ許可されません。
+
+同じユーザー・プロファイルで IP が変わって再許可された場合、旧 IP の許可は取り消されます。プロファイルが OFF（DORMANT）の間、bot は許可を延長しません。
+
+## webhook
+
+Discord の Webhook は送信専用で、コマンド受信はできません。
+
+bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secret` を設定してください。
+
+`POST /webhook` にヘッダ `X-Game-Share-Secret` と JSON `{"user":"...","profile":"..."}` を送ると、ワンタイム URL を返します。`profile` には alias も書けます。`profile` を省略すると、その `user` が前回指定したプロファイルを使います。応答 JSON には解決後の正規プロファイル名 `profile` も含まれます。
+
+シークレット保持者は、任意の許可ユーザー名義で発行できる前提です。シークレットは 16 文字以上が必須です。
+
+この場合は受け口が常駐します。プレゼンス判定とボイス判定は使えません。ゲーム通信カウンタ判定は有効です。
+
+## 受け口の単体待ち受けと HTTPS
+
+受け口は単体でも待ち受けられます。
+
+`discord.http_bind: "0.0.0.0"` で全インターフェースに bind します。
+
+`discord.tls_cert` と `tls_key` を設定すると、HTTPS で直接待ち受けます。証明書は Let's Encrypt 等を使ってください。
+
+その場合は `trust_forwarded_for: false` にしてください。有効なまま非ループバックに bind すると IP 詐称が可能になるため、起動時にエラーにします。
+
+### Let's Encrypt
+
+certbot の webroot モードと組み合わせます。
+
+`discord.acme_challenge_dir` を設定すると、`/.well-known/acme-challenge/` を配信します。
+
+```sh
+certbot certonly --webroot -w <dir> -d games.example.com
+```
+
+取得後は `tls_cert` に `/etc/letsencrypt/live/<domain>/fullchain.pem` を、`tls_key` に `privkey.pem` を指定してください。
+
+証明書の更新後は、bot を再起動して新しい証明書を読み直してください。
+
+### Cloudflare 等のプロキシ経由
+
+`trust_forwarded_for: true` と `client_ip_header: "CF-Connecting-IP"` で実 IP を取得します。
+
+ただしオリジンへ直接到達できると、ヘッダ詐称が可能になります。
+
+オリジンはプロキシの IP レンジに制限してください。またはトンネルや Authenticated Origin Pulls で迂回を塞いでください。
+
+## mode
+
+`mode` は `tailscale`、`public`、`both` で明示切替できます。
+
+Discord 設定は必須ではありません。bot を使わない公開運用（CLI allow や webhook のみ）も可能です。
+
+mode は render に効きます。
+
+- `tailscale`: 公開 allow が無効
+- `public`: Tailscale DNAT が無効
+- `both`: 両方有効
+
+## 守りのルール（BAN、DoS）
+
+allow ルールには送信元ごとのレート制限が付きます。200pps 超（burst 400）は drop です。
+
+許可されていない公開トラフィックは、ゲームポート宛でも明示 drop されます。
+
+forward 方向も明示 deny です。管理対象ポートへの転送は、Tailscale 経路（gate 通過）と DNAT 済み公開経路以外は drop されます。
+
+受け口自体にも送信元 IP 単位のレート制限があります。10 分に 30 回までです。トークンや webhook シークレットの総当たりを抑えます。
+
+OFF や期限切れ時は conntrack エントリも削除します。`conntrack` コマンドがある場合です。古い UDP 疑似セッションが更新され続けないようにします。
+
+### BAN
+
+allow 有効ポートへの未許可、詐称、DoS 送信元は、即時 `ban` セットに入ります。
+
+BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。
+
+revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。
+
+過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になります。
+
+`discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
+
+BAN と blocklist の判定は forward フックでも行います。既存接続も切ります。CrowdSec 相当です。
+
+テーブル再描画時は、BAN と blocklist セットの中身を退避して復元します。永久 BAN も保持します。
+
+### 許可済みでも DoS は弾く
+
+許可済みの送信元でも、違反があれば繋がりません。
+
+- allow 毎 200pps 超（burst 400）は drop
+- 同時接続 `ct count` 50 超は BAN 追加（1 時間）＋drop。BAN は revoke 扱いで allow も失効します
+- 条件付き BAN（200pps 超で BAN 追加）は許可済みでも発火
+
+明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。
+
+### blocklist
+
+著名ブラックリスト（Spamhaus DROP、blocklist.de）を `blocklist` セットに読み込みます。初回接続時から drop できます。
+
+更新は単一の nft トランザクション（flush＋add）で原子的に行います。失敗時は旧リストを保持します。フィードは 5MB、件数は 20 万件が上限で、超過や取得失敗では更新しません。
+
+FireHOL level1 は採用しません。bogon（私設帯、Tailscale 帯）を含むためです。
+
+### DoS BAN の対象ポート
+
+`dosban_ports` で、DoS BAN 対象の追加ポート（管理、web 等）を設定できます。無ければ管理ポートが既定です。
+
+`dosban_profile_ports: false` で、各プロファイルのポートへの DoS BAN を一律無効にできます。
+
+`dosban_rate_pps` で DoS BAN の判定レートを変更できます。既定は 200 pps で、burst はその 2 倍です。サーバー側設定のみで、Discord からは変更できません。変更後は `sync-config` で反映します。
+
+### 著名実装との比較
+
+fail2ban の既定は、10 分に 5 回失敗で 10 分 BAN です。
+
+CrowdSec の既定 BAN は 4 時間です。
+
+本実装は、ゲームポートへの未許可到達自体を異常とみなして即時 BAN します。その分、厳しめです。
+
+再犯で BAN を延ばす fail2ban の `bantime.increment` 相当は、3 回で永久 BAN として実装しています。
+
+## レート制限の目安
+
+既定は 200pps（burst 400）です。
+
+プロファイルに `rate_pps` を書くと上書きできます。無ければ既定を使います。
+
+目安として、Minecraft 20tick、Valheim、Terraria 等の通常プレイは、1 人あたり数十 pps 程度です。
+
+チャンク読込等のバーストでも数百 pps 程度です。
+
+シューター 64tick は高めです。300〜500 程度を見てください。
+
+同時利用は最大で 1 ゲーム 3 名、または 2 ゲーム各 1 名を想定しています。そのため既定 200pps で十分狭い設定です。
+
+## 状態遷移
+
+| 対象 | 遷移 | 既存接続 |
+|---|---|---|
+| ルール | OFF → ON（TTL 任意）→ 期限切れ / OFF | gate drop と conntrack 削除で切断 |
+| allow | 発行 → 延長（在席、ボイス、通信。最大寿命 24h で打ち切り）→ 失効 / unallow / revoke | forward accept は有効 IP 限定。失効で切断し conntrack 削除 |
+| 接続（自然解消） | 確立 → 相手やゲーム側の切断、無通信タイムアウト → conntrack 消滅 → 許可済みに戻る（TTL が残れば再接続可） | コード不要（カーネル任せ）だが遷移として明記 |
+| 接続（異常） | 確立 → 失効 / OFF / suspend / del → 強制切断（相手は接続中のつもり。再送 drop の後にタイムアウト） | gate / forward drop と conntrack 削除 |
+| ルール削除 | ON → del / unreserve → ガード解除 | conntrack 削除 |
+| 不一致 | カーネル改ざん / 手動削除 → mismatch → apply で復旧 / suspend で停止 | 停止系コマンドだけ許可 |
+| bot 再起動 | granted 期限内は復元、期限を跨ぐと失効。トークン未償還は受け口を再起動 | - |
+| トークン | 発行 → 5 分以内に 1 回だけ償還（失敗時は消費しない） | - |
+| granted | 許可時に期限付きで記録 → 延長で更新 → 失効で削除 | - |
+| ワンショット | 最寄り期限に設置 → 発火（`last_expire` 記録）/ 未発火は起動時フックで削除 | - |
+| カーネル | fingerprint 照合。不一致時は停止系コマンドだけ許可 | - |
+
+## 既存モデルとの比較
+
+fwknop（Single Packet Authorization）との比較です。
+
+- fwknop は、暗号化 SPA パケット 1 つで送信元 IP に短時間（既定 30 秒）だけポートを開けます。期限後はルールを削除します。既存接続は ESTABLISHED 許可で生き残る設計です。開けるための窓であり、切断は目的ではありません。
+- game-share は、Discord 認証とワンタイム URL で許可し、在席と通信で延長します。期限後は既存接続も切断します。forward accept を有効 IP に限定し、conntrack も削除します。ゲームセッションの終了を保証する側に倒しています。
+- リプレイ対策は、fwknop がダイジェスト記憶と時刻窓です。game-share は 64 文字×2（各 256 ビット）、1 回限り、ハッシュ保存のトークンです。
+- 受け口の露出は、fwknop が無応答スニッフで不可視です。game-share は HTTPS 受け口が見える代わりに、レート制限と短命トークンで抑えます。
+
+## 通信状態遷移図
+
+状態はホスト側の許可と conntrack 疑似セッションです。
+
+UDP 自体に状態は無く、相手の認識とはずれます。切断後も相手は接続中のつもりで再送し、タイムアウトで初めて切断を認識します。
+
+### 公開経路（allow）
+
+```mermaid
+stateDiagram-v2
+    CLOSED: CLOSED 未許可
+    AUTHORIZED: AUTHORIZED 許可済み
+    ESTABLISHED: ESTABLISHED 確立
+    CUT: CUT 強制切断（相手は接続中のつもり）
+    DROPPED: DROPPED（暫くdrop継続、相手はタイムアウトで切断認識）
+    CLOSED --> AUTHORIZED: URL償還 / allow追加
+    AUTHORIZED --> ESTABLISHED: 最初のパケット / DNAT
+    ESTABLISHED --> AUTHORIZED: 自然解消（許可期限内）= conntrack期限切れ
+    AUTHORIZED --> CLOSED: 失効（接続無し）
+    ESTABLISHED --> ESTABLISHED: 延長（最大24h）
+    ESTABLISHED --> CUT: 失効
+    CUT --> DROPPED: cutにより conntrack削除後 自動遷移
+    CLOSED --> BANNED: 未許可・IP spoof不一致 / drop＋1時間BAN
+    DROPPED --> CLOSED: 相手タイムアウト認識 / 終了
+    DROPPED --> AUTHORIZED: 再ノック / 再許可
+    ESTABLISHED --> BANNED: 許可済みでもDoS: dosban 既定200pps超 / BAN追加
+    AUTHORIZED --> BANNED: 許可済みでもDoS: dosban 既定200pps超 / BAN追加
+    AUTHORIZED --> BANNED: ct count 50超 / connlimit BAN追加
+    ESTABLISHED --> BANNED: ct count 50超 / connlimit BAN追加
+    CLOSED --> CLOSED: DoS: Web受け口 30回/10分超 / 429 drop
+    note right of DROPPED: ※ CLOSEDは便宜上の状態名。実態は全てdropしている
+    BANNED: BANNED 一時BAN（全IN drop、通常dropと別扱い）
+    AUTHORIZED --> BANNED: 本人が失効させて取り直し / 古いIPを1時間BAN
+    ESTABLISHED --> BANNED: revoke・unallow / そのIPを1時間BAN
+    BANNED --> CLOSED: BAN期限切れ（allowはBAN時に削除済み）
+    AUTHORIZED --> AUTHORIZED: 再起動 / 期限確認後に復旧
+    ESTABLISHED --> AUTHORIZED: 再起動 / 期限確認後に復旧（接続は切れる）
+    BANNED --> BANNED: 3回目 / 永久BAN（再起動後も復元）
+    BANNED --> AUTHORIZED: 再allow（同一IP）後にBAN期限切れ
+    DORMANT: DORMANT allow保持・profile OFF
+    TOKEN: TOKEN ワンタイムURL発行済み
+    GRANTED: GRANTED bot側allow記録
+    BLOCKLISTED: BLOCKLISTED blocklist掲載
+    AUTHORIZED --> DORMANT: profile off・switch / allow保持
+    ESTABLISHED --> DORMANT: profile off・switch / 接続切断・allow保持
+    DORMANT --> AUTHORIZED: profile on・switch復帰（期限内）
+    DORMANT --> CLOSED: 失効・suspend・del
+    CLOSED --> TOKEN: /allow・webhook / URL発行
+    TOKEN --> AUTHORIZED: URL償還成功 / トークン消費
+    TOKEN --> GRANTED: URL償還成功 / bot記録
+    TOKEN --> CLOSED: トークン期限切れ（失敗は消費されず期限内再試行可）
+    GRANTED --> AUTHORIZED: ticker延長（在席・ボイス・実通信）
+    GRANTED --> CLOSED: 期限切れ・最大24h到達後TTL満了・suspend検知で破棄
+    CLOSED --> BLOCKLISTED: blocklist掲載 / 初回drop
+    AUTHORIZED --> BLOCKLISTED: blocklist掲載 / drop
+    ESTABLISHED --> BLOCKLISTED: blocklist更新で掲載 / 既存接続も切断
+    BLOCKLISTED --> CLOSED: 次回blocklist更新で除外
+    BANNED --> CLOSED: unban手動解除 / 履歴も削除
+    CLOSED --> CLOSED: mode=tailscale / allow拒否
+```
+
+### Tailscale 経路
+
+```mermaid
+stateDiagram-v2
+    CLOSED: CLOSED OFF
+    LISTEN: LISTEN ON
+    ESTABLISHED: ESTABLISHED 確立
+    CUT: CUT 強制切断
+    DROPPED: DROPPED
+    CLOSED --> LISTEN: on / DNAT追加
+    LISTEN --> CLOSED: off（接続無し）
+    LISTEN --> ESTABLISHED: パケット / gate return
+    ESTABLISHED --> LISTEN: 自然解消 = conntrack期限切れ
+    ESTABLISHED --> CUT: off・期限切れ・suspend・del
+    CLOSED --> DROPPED: OFF中 / input drop
+    CUT --> DROPPED: cutにより conntrack削除後 自動遷移
+    DROPPED --> CLOSED: 相手タイムアウト認識 / 終了
+    LISTEN --> CLOSED: TTL期限切れ（接続無し）
+    note right of DROPPED: ※ CLOSEDは便宜上の状態名。実態は全てdropしている
+    LISTEN --> LISTEN: 再起動 / 期限確認後に復旧
+    ESTABLISHED --> LISTEN: 再起動 / 期限確認後に復旧（接続は切れる）
+```
+
+未許可、詐称、DoS 送信元は `ban` セットに 1 時間入ります。その間は Tailscale 経由を除く全 IN が drop されます。
+
+## テスト
+
+```sh
+sh test.sh
+```
+
+単体・回帰テスト 144 件と CLI スモークテストを実行します。必要なのは Python 3 だけです。
+
+結合テストは root が必要です。隔離したネットワーク名前空間に Pi、LAN 側ホスト、友人役を作り、実際の nftables と TCP/UDP 通信で確認します。
+
+確認するのは転送、OFF、TTL 期限切れ、再起動後のガードです。ホストのネットワークや `/var/lib/game-share`、`/etc/game-share` には触れません。
+
+Tailscale 本体と Node Sharing は再現しません。
+
+```sh
+sudo sh tests/integration_netns.sh
+```
+

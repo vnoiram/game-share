@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 DIR = Path('/var/lib/game-share')
@@ -26,7 +27,7 @@ TS_IF = 'tailscale0'
 CONFIG = Path('/etc/game-share/config.json')
 PRESET_FILE = Path('/etc/game-share/game-presets.json')
 
-VERSION = '6.7.3'
+VERSION = '6.34'
 MANAGEMENT_PORTS = {22,53,80,443,3389,5900,8080,8443}
 MAX_JSON_BYTES = 10_000_000
 
@@ -97,8 +98,14 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
             return {}
         raise ValueError(f'Cannot read config file: {path} (run with sudo?)')
     c = read_json(path)
-    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file'}:
+    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file','discord','mode','dosban_ports','dosban_profile_ports','dosban_rate_pps','allow_global_targets'}:
         raise ValueError('Invalid config keys')
+    if c.get('mode') not in (None,'tailscale','public','both'):
+        raise ValueError('mode must be tailscale, public, or both')
+    if 'allow_global_targets' in c and type(c['allow_global_targets']) is not bool:
+        raise ValueError('allow_global_targets must be true or false')
+    if 'dosban_rate_pps' in c and (type(c['dosban_rate_pps']) is not int or not 1 <= c['dosban_rate_pps'] <= 100000):
+        raise ValueError('dosban_rate_pps must be an integer from 1 to 100000')
     for k in ('hosts','presets','profiles'):
         if not isinstance(c.get(k,{}),dict): raise ValueError(f'{k} must be an object')
     for key, value in c.get('hosts',{}).items():
@@ -112,12 +119,175 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
         # Resolve relative to the config file, never the caller's cwd.
         c['preset_file'] = str(path.resolve().parent / c['preset_file'])
     for name, item in c.get('profiles',{}).items():
-        if not clean_text(name,80) or not isinstance(item,dict) or set(item)-{'preset','target'} or not clean_text(item.get('preset')) or ('target' in item and not clean_text(item['target'])):
+        if not clean_text(name,80) or not isinstance(item,dict) or set(item)-{'preset','target','rate_pps','aliases'} or not clean_text(item.get('preset')) or ('target' in item and not clean_text(item['target'])):
             raise ValueError(f'Invalid profile definition: {name!r}')
+        aliases = item.get('aliases', [])
+        if not isinstance(aliases, list) or len(aliases) > 20 or any(not clean_text(a,80) for a in aliases):
+            raise ValueError(f'Invalid profile aliases: {name!r} (aliases must be a list of up to 20 names)')
     for name, entries in c.get('presets',{}).items():
         if not clean_text(name,80): raise ValueError(f'Invalid custom preset name: {name!r}')
         validate_entries(name,entries)
     return c
+
+
+def profile_key(name):
+    # CJK/width/case-insensitive matching: NFKC folds full/half width
+    # and composed/decomposed kana, casefold folds MC/mc.
+    return unicodedata.normalize('NFKC', name).strip().casefold()
+
+
+def profile_alias_map(config):
+    """({alias: canonical_profile}, [warnings]) from config profiles.
+
+    Profile names themselves always win: an alias equal to any profile
+    name (its own or another profile's) is invalid. Otherwise the
+    first profile (config order) claiming an alias wins; a later
+    profile's duplicate alias -- only that alias -- is invalidated.
+    The profile itself and its other aliases stay usable.
+    """
+    profiles = config.get('profiles', {}) if isinstance(config, dict) else {}
+    if not isinstance(profiles, dict): profiles = {}
+    names = {profile_key(n) for n in profiles}
+    mapping, warnings = {}, []
+    for name, item in profiles.items():
+        aliases = item.get('aliases', []) if isinstance(item, dict) else []
+        if not isinstance(aliases, list): continue
+        for alias in aliases:
+            if not isinstance(alias, str) or not alias.strip(): continue
+            key = profile_key(alias)
+            if key in names:
+                warnings.append(
+                    f'profile alias {alias!r} of {name!r} is invalid: '
+                    f'profile name takes precedence')
+            elif key in mapping:
+                if mapping[key] != name:
+                    warnings.append(
+                        f'profile alias {alias!r} of {name!r} is invalid: '
+                        f'already claimed by {mapping[key]!r} (first wins)')
+            else:
+                mapping[key] = name
+    return mapping, warnings
+
+
+def resolve_profile_name(name, config):
+    """Canonical profile name for a name-or-alias; unknown names pass
+    through unchanged so existing unknown-profile errors still fire."""
+    if not isinstance(name, str) or not name:
+        return name
+    profiles = config.get('profiles', {}) if isinstance(config, dict) else {}
+    if name in profiles:
+        return name  # a profile name itself takes precedence over aliases
+    key = profile_key(name)
+    named = [n for n in profiles if profile_key(n) == key]
+    if len(named) == 1:
+        return named[0]
+    return profile_alias_map(config)[0].get(key, name.strip())
+
+
+def profile_aliases_of(config, canonical):
+    """Valid aliases pointing at canonical, in config order."""
+    mapping = profile_alias_map(config)[0]
+    item = (config.get('profiles', {}) or {}).get(canonical, {})
+    aliases = item.get('aliases', []) if isinstance(item, dict) else []
+    out = []
+    for alias in aliases if isinstance(aliases, list) else []:
+        if isinstance(alias, str) and mapping.get(profile_key(alias)) == canonical \
+                and alias.strip() not in out:
+            out.append(alias.strip())
+    return out
+
+
+def format_profile_choices(config, allowed):
+    """'Minecraft (MC, マイクラ), Palworld' for error/list messages."""
+    parts = []
+    for name in allowed:
+        aliases = profile_aliases_of(config, name)
+        parts.append(f"{name} ({', '.join(aliases)})" if aliases else name)
+    return ', '.join(parts)
+
+
+def resolve_allowed_profiles(raw, config):
+    """discord.profiles entries (names or aliases) -> canonical,
+    de-duplicated, order preserved. Unknown entries pass through."""
+    out = []
+    for entry in raw or []:
+        canonical = resolve_profile_name(entry, config)
+        if canonical not in out:
+            out.append(canonical)
+    return out
+
+
+def choose_allow_profile(requested, user, last_profiles, config, allowed):
+    """(canonical_profile, None) or (None, reason) for /allow.
+
+    requested may be a profile name or alias, or None/empty to reuse
+    the profile this account specified last time. reason is one of
+    'unknown' (requested/last not in allowed) or 'no_last' (nothing
+    requested and no history)."""
+    allowed = list(allowed or [])
+    if requested:
+        canonical = resolve_profile_name(requested, config)
+        return (canonical, None) if canonical in allowed else (None, 'unknown')
+    last = (last_profiles or {}).get(str(user))
+    if not last:
+        return None, 'no_last'
+    canonical = resolve_profile_name(last, config)
+    return (canonical, None) if canonical in allowed else (None, 'unknown')
+
+
+def record_last_profile(last_profiles, user, profile):
+    key = str(user)[:128]
+    last_profiles.pop(key, None)
+    last_profiles[key] = profile
+    while len(last_profiles) > 10000:
+        last_profiles.pop(next(iter(last_profiles)))
+    return last_profiles
+
+
+def load_last_profiles(saved):
+    raw = saved.get('last_profile') if isinstance(saved, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if clean_text(v, 80) and len(str(k)) <= 128:
+            out[str(k)] = v.strip()
+    return dict(list(out.items())[-10000:])
+
+
+def alias_config(config_path, explicit_config):
+    """Best-effort config for alias resolution. Stopping commands and
+    canonical names must keep working when the config is missing,
+    unreadable, or invalid, so failures yield {} (no aliases)."""
+    if not explicit_config and not Path(config_path).exists():
+        return {}
+    try:
+        return read_config(config_path, required=False,
+                           allow_unreadable=not explicit_config)
+    except Exception:
+        return {}
+
+
+def resolve_cli_profile_args(args, config_path, explicit_config):
+    """Resolve profile name-or-alias arguments in place, from config."""
+    fields = []
+    if args.cmd in ('allow','unallow','switch','retarget',
+                    'on','off','del','list'):
+        fields.append('profile')
+    elif args.cmd == 'profile':
+        fields.append('name')  # assigning rules to a profile
+    elif args.cmd == 'add':
+        fields.append('profile')
+    values = [(f, getattr(args, f, None)) for f in fields]
+    if not any(v for _f, v in values):
+        return args
+    config = alias_config(config_path, explicit_config)
+    if not config.get('profiles'):
+        return args
+    for field, value in values:
+        if value:
+            setattr(args, field, resolve_profile_name(value, config))
+    return args
 
 
 def resolve_target(value, config):
@@ -144,7 +314,7 @@ def resolve_target(value, config):
             raise ValueError(f'{value}: DNS lookup failed: {e}') from e
         if len(addresses)!=1: raise ValueError(f'{value}: expected exactly one IPv4 address, got {sorted(addresses)}')
         value=addresses.pop()
-    return target_ip(value)
+    return target_ip(value, bool(config.get('allow_global_targets')), config.get('mode') or 'both')
 
 
 def catalog(config, metadata=None):
@@ -162,7 +332,7 @@ def register_profile(s, name, preset, target, config, enabled=False):
     entries=catalog(config,metadata).get(preset)
     if not entries: raise ValueError(f'Unknown preset: {preset!r}; use presets')
     ip=resolve_target(target,config)
-    new=copy.deepcopy(s)
+    new=copy.deepcopy(s); new['allow_global_targets']=bool(config.get('allow_global_targets')); new['mode']=config.get('mode') or 'both'
     for proto,n,label in entries:
         mutate(new,argparse.Namespace(cmd='add',proto=proto,port=n,target=ip,target_port=n,name=label,profile=name,off=not enabled))
     for r in new['rules']:
@@ -185,7 +355,7 @@ def retarget(s, profile, target, config):
     rows=[r for r in new['rules'] if r.get('profile')==profile]
     if not rows: raise ValueError(f'Unknown profile: {profile}')
     if any(r['enabled'] for r in rows): raise ValueError('Stop profile before retargeting')
-    ip=resolve_target(target,config)
+    ip=resolve_target(target,config); new['allow_global_targets']=bool(config.get('allow_global_targets')); new['mode']=config.get('mode') or 'both'
     for r in rows: r['target']=ip; r['target_spec']=target or config.get('default_target')
     return validate(new)
 
@@ -248,6 +418,7 @@ ONESHOT_MARKER = 'game-share-expire-oneshot'
 def nearest_expiry(s, now=None):
     now=int(time.time()) if now is None else now
     future=[r['expires'] for r in s['rules'] if r['enabled'] and r.get('expires',0)>now]
+    future+=[a['expires'] for a in s.get('allows',[]) if a['expires']>now]
     return min(future) if future else None
 
 
@@ -367,11 +538,30 @@ def port(s):
     return n
 
 
-def target_ip(s):
+def require_cgnat_target(mode):
+    if mode not in ('both','public'):
+        raise ValueError('CGNAT/Tailscale target requires mode both or public'
+                         f' (current mode: {mode}); it is not selectable in mode=tailscale')
+
+
+def target_ip(s, allow_global=False, mode=None, stored=False):
     a = ipaddress.IPv4Address(s)
-    if not any(a in net for net in PRIVATE):
-        raise ValueError('target must be an RFC1918 IPv4 address')
-    return str(a)
+    if any(a in net for net in PRIVATE):
+        return str(a)
+    if a in TS_NET:
+        # CGNAT/Tailscale targets (public receive -> Tailscale host) do
+        # not need allow_global_targets, but are selectable only in
+        # mode both/public, and check_routes requires the route to go
+        # via tailscale0. Already stored rules (stored=True) stay
+        # loadable so stopping commands work; enabling re-checks route.
+        if not stored:
+            require_cgnat_target(mode or 'both')
+        return str(a)
+    if allow_global and a.is_global and not a.is_multicast:
+        return str(a)
+    raise ValueError('target must be an RFC1918 IPv4 address'
+                     ' (set allow_global_targets: true in config to allow a global IPv4 target;'
+                     ' a CGNAT/Tailscale target requires mode both/public and a tailscale0 route)')
 
 
 def keys(r):
@@ -402,6 +592,23 @@ def validate(s):
         try: last = ipaddress.IPv4Address(s['last_ts'])
         except (ValueError, TypeError): raise ValueError('invalid last_ts') from None
         if last not in TS_NET or str(last) != s['last_ts']: raise ValueError('invalid last_ts')
+    if 'allow_global_targets' in s and type(s['allow_global_targets']) is not bool:
+        raise ValueError('invalid allow_global_targets')
+    allows = s.setdefault('allows', [])
+    if not isinstance(allows, list): raise ValueError('invalid allows')
+    for a in allows:
+        if not isinstance(a, dict) or not {'profile','ip','expires'} <= set(a):
+            raise ValueError('invalid allow record')
+        if not isinstance(a['profile'], str) or not a['profile'] or len(a['profile'])>80:
+            raise ValueError('invalid allow profile')
+        try: addr = ipaddress.IPv4Address(a['ip'])
+        except (ValueError, TypeError): raise ValueError('invalid allow ip') from None
+        if not addr.is_global or str(addr) != a['ip']: raise ValueError('allow ip must be global')
+        if type(a['expires']) is not int or a['expires'] < 0: raise ValueError('invalid allow expiry')
+        if 'daddr' in a:
+            try: daddr = ipaddress.IPv4Address(a['daddr'])
+            except (ValueError, TypeError): raise ValueError('invalid allow daddr') from None
+            if not daddr.is_global or str(daddr) != a['daddr']: raise ValueError('allow daddr must be global')
     ids, active, reserved = set(), set(), set()
     for item in s['reserved']:
         if not isinstance(item, list) or len(item) != 2 or item[0] not in ('tcp','udp') or type(item[1]) is not int:
@@ -423,7 +630,7 @@ def validate(s):
             if type(r[field]) is not int: raise ValueError('invalid port type')
             try: port(r[field])
             except argparse.ArgumentTypeError: raise ValueError('invalid port value') from None
-        if not isinstance(r['target'], str) or target_ip(r['target']) != r['target']: raise ValueError('invalid target')
+        if not isinstance(r['target'], str) or target_ip(r['target'], bool(s.get('allow_global_targets')), stored=True) != r['target']: raise ValueError('invalid target')
         ks = set(keys(r))
         if not ks <= reserved: raise ValueError('missing reserved ports')
         if 'expires' in r and (type(r['expires']) is not int or r['expires'] < 0): raise ValueError('Invalid expiry')
@@ -506,6 +713,9 @@ def live_chains(live):
         elif 'table' in x:
             t = x['table']
             if not isinstance(t,dict) or t.get('name')!=TABLE or t.get('family') not in EXPECTED_CHAINS: return None
+        elif 'set' in x:
+            st = x['set']
+            if not isinstance(st,dict) or st.get('table')!=TABLE or st.get('name') not in ('connlimit','ban','blocklist','dosban') or st.get('family')!='ip': return None
         elif 'metainfo' in x:
             continue  # real nft -j output starts with a metainfo element
         else:
@@ -534,14 +744,72 @@ def fingerprint(s, ts):
     enabled = sorted((r['proto'],r['port'],r['target'],r['target_port'])
                        for r in s['rules'] if r['enabled'])
     reserved = sorted({tuple(x) for x in s['reserved']})
-    return 'rev_' + hashlib.sha256(json.dumps([4,ts,enabled,reserved],sort_keys=True).encode()).hexdigest()[:24]
+    allows = sorted((a['profile'],a['ip'],a.get('daddr','')) for a in live_allows(s))
+    extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
+             sorted(s.get('ignore_ips') or []),
+             sorted((r.get('profile',''), r.get('rate_pps')) for r in s['rules'] if r['enabled'])]
+    return 'rev_' + hashlib.sha256(json.dumps([6,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+
+
+def mode_of(s):
+    return s.get('mode') or 'both'
+def dosban_rate_pps(s):
+    # Server-side only (top-level config, synced into state); never
+    # changeable from Discord. Default 200 pps, burst is twice that.
+    v = s.get('dosban_rate_pps', 200)
+    return v if type(v) is int and 1 <= v <= 100000 else 200
+def live_allows(s, now=None):
+    if mode_of(s) == 'tailscale':
+        return []
+    now=int(time.time()) if now is None else now
+    return [a for a in s.get('allows',[]) if a['expires']>now]
+
+
+def allow_rule_count(s):
+    return sum(len(keys(r)) for a in live_allows(s) for r in s['rules']
+               if r['enabled'] and r.get('profile','') == a['profile'])
+
+
+def forward_drop_keys(s):
+    return {(p,n) for r in s['rules'] if r['enabled'] for p,n in keys(r)} | {tuple(x) for x in s['reserved']}
+
+
+def public_drop_keys(s):
+    profiles = {a['profile'] for a in live_allows(s)}
+    return {(p,n) for r in s['rules'] if r['enabled'] and r.get('profile','') in profiles
+            for p,n in keys(r)}
+
+
+def expected_rule_verdicts(s, ts, guard_only=False):
+    # Derive expected chain rule counts/verdicts from render() itself so
+    # matches() can never drift from what apply actually installs
+    # (ban/blocklist/dosban/ban-add/input checks included).
+    out = {}
+    family = chain = None
+    for line in render(s, ts, guard_only).splitlines():
+        m = re.match(r'table (ip6?) ', line)
+        if m: family = m.group(1); continue
+        m = re.match(r' chain (\S+) \{', line)
+        if m: chain = m.group(1); continue
+        if line == ' }': chain = None; continue
+        if not chain or chain.startswith('rev_') or not line.startswith('  '): continue
+        text = line.strip()
+        if text.startswith('type ') and 'hook' in text: continue
+        if text.endswith('jump gate'): verdict = 'jump'
+        elif ' dnat to ' in text: verdict = 'dnat'
+        elif text.endswith('masquerade'): verdict = 'masquerade'
+        elif text.endswith('counter drop'): verdict = 'drop'
+        elif text.endswith('counter accept'): verdict = 'accept'
+        elif text.endswith(' return'): verdict = 'return'
+        else: continue
+        out.setdefault((family, chain), []).append(verdict)
+    for key in [('ip','prerouting'),('ip','postrouting'),('ip','gate'),
+                ('ip','forward'),('ip','input'),('ip6','input')]:
+        out.setdefault(key, [])
+    return out
 
 
 def matches(live, s, ts):
-    # The revision chain alone is not proof: a flushed, extended or
-    # same-count-edited table would still carry it. Require exactly our
-    # chains, base-chain hooks/priorities/policies, rule counts and the
-    # expected terminal verdict in every rule.
     if not is_ours(live): return False
     chains = live_chains(live)
     if {fam for fam,_ in chains} != {'ip','ip6'}: return False
@@ -554,51 +822,39 @@ def matches(live, s, ts):
                 return False
         elif any(chain.get(f) is not None for f in ('type','hook','prio','policy')):
             return False
-    enabled = sum(len(keys(r)) for r in s['rules'] if r['enabled'])
-    reserved = len({tuple(x) for x in s['reserved']})
-    want_counts = {('ip','prerouting'):enabled, ('ip','postrouting'):enabled,
-                   ('ip','gate'):enabled+reserved, ('ip','forward'):2,
-                   ('ip','input'):reserved, ('ip6','input'):reserved}
-    counts, verdicts = {}, {}
+    want = expected_rule_verdicts(s, ts)
+    got = {}
     for x in live:
         if 'rule' not in x: continue
         r = x['rule']; key = (r.get('family'), r.get('chain'))
-        if key not in want_counts: return False
-        counts[key] = counts.get(key,0)+1
+        if key not in want: return False
         expr = r.get('expr')
         if not isinstance(expr,list) or not all(isinstance(e,dict) for e in expr): return False
         found = [k for e in expr for k in e
                  if k in ('dnat','masquerade','return','drop','jump','accept','reject','snat','redirect')]
-        verdicts.setdefault(key,[]).append(found)
-    if any(counts.get(k,0)!=n for k,n in want_counts.items()): return False
-    def only(key, verdict):
-        return all(v==[verdict] for v in verdicts.get(key,[]))
-    gate = verdicts.get(('ip','gate'),[])
-    return (only(('ip','prerouting'),'dnat') and only(('ip','postrouting'),'masquerade')
-            and only(('ip','forward'),'jump') and only(('ip','input'),'drop')
-            and only(('ip6','input'),'drop')
-            and sum(v==['return'] for v in gate)==enabled
-            and sum(v==['drop'] for v in gate)==reserved
-            and all(v in (['return'],['drop']) for v in gate))
+        if len(found) != 1: return False
+        got.setdefault(key, []).append(found[0])
+    return all(sorted(got.get(k, [])) == sorted(v) for k, v in want.items())
+
 
 def guard_only_matches(live, s, ts):
-    # A guard table installed by expire after reboot/manual deletion while
-    # permanent rules remain saved ON: rev matches desired state, but no
-    # DNAT/masquerade/gate-return rules are present.
     if not is_ours(live): return False
     chains=live_chains(live)
     if {fam for fam,_ in chains}!={'ip','ip6'}: return False
     rev=fingerprint(s,ts)
     if ('ip',rev) not in chains or ('ip6',rev) not in chains: return False
-    reserved=len({tuple(x) for x in s['reserved']})
-    want={('ip','prerouting'):0,('ip','postrouting'):0,('ip','gate'):reserved,
-          ('ip','forward'):2,('ip','input'):reserved,('ip6','input'):reserved}
+    want = expected_rule_verdicts(s, ts, guard_only=True)
     counts={}
     for x in live:
         if 'rule' in x:
             key=(x['rule'].get('family'),x['rule'].get('chain'))
             counts[key]=counts.get(key,0)+1
-    return all(counts.get(k,0)==n for k,n in want.items())
+    return all(counts.get(k,0)==len(v) for k,v in want.items())
+
+
+def _valid_ipv4(x):
+    try: ipaddress.IPv4Address(x); return True
+    except (ValueError, TypeError): return False
 
 
 def render(s, ts, guard_only=False):
@@ -608,13 +864,35 @@ def render(s, ts, guard_only=False):
     if ts_addr not in TS_NET or str(ts_addr)!=ts: raise ValueError(f'invalid Tailscale IPv4 address: {ts!r}')
     pre, post, guard, local, local6 = [], [], [], [], []
     for r in s['rules']:
-        if guard_only or not r['enabled']: continue
+        if guard_only or not r['enabled'] or mode_of(s) == 'public': continue
         for p,n in keys(r):
             dst, dp = r['target'], r['target_port']
             m = f'ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n}'
             pre.append(f'  iifname "{TS_IF}" ip daddr {ts} {p} dport {n} counter dnat to {dst}:{dp}')
             post.append(f'  iifname "{TS_IF}" oifname != "{TS_IF}" ct status dnat {m} ip daddr {dst} {p} dport {dp} counter masquerade')
             guard.append(f'  ct status dnat {m} ct reply ip saddr {dst} ct reply proto-src {dp} return')
+    if not guard_only:
+        for a in live_allows(s):
+            for r in s['rules']:
+                if not r['enabled'] or r.get('profile','') != a['profile']: continue
+                for p,n in keys(r):
+                    dst, dp = r['target'], r['target_port']
+                    daddr = (' ip daddr %s' % a['daddr']) if a.get('daddr') else ''
+                    # Per-allow rate limit: spoofed-source UDP floods are
+                    # capped before DNAT so they cannot swamp the target.
+                    rate = int(r.get('rate_pps') or 200)
+                    pre.append('  iifname != "%s" ip saddr %s%s %s dport %s limit rate over %d/second burst %d packets counter drop'
+                               % (TS_IF, a['ip'], daddr, p, n, rate, rate*2))
+                    pre.append('  iifname != "%s" ip saddr %s%s %s dport %s counter dnat to %s:%s'
+                               % (TS_IF, a['ip'], daddr, p, n, dst, dp))
+                    post.append('  ip saddr %s ip daddr %s %s dport %s counter masquerade'
+                                % (a['ip'], dst, p, dp))
+    if not guard_only and public_drop_keys(s):
+        local.append('  ct status dnat counter accept')
+        for p,n in sorted(public_drop_keys(s)):
+            # Non-allowed public traffic to an allow-enabled game port is
+            # dropped explicitly instead of reaching host-local listeners.
+            local.append(f'  iifname != "{TS_IF}" {p} dport {n} counter drop')
     for p,n in sorted(set(map(tuple,s['reserved']))):
         # Block stale NAT in both directions, and prevent fallback to Pi-local listeners.
         guard.append(f'  ct status dnat ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n} counter drop')
@@ -624,16 +902,304 @@ def render(s, ts, guard_only=False):
         # address either. Input chain = packets destined to this Pi.
         local6.append(f'  iifname "{TS_IF}" {p} dport {n} counter drop')
     rev = fingerprint(s,ts)
-    return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',
+    connlimit = []
+    if live_allows(s) and not guard_only:
+        connlimit = [' set connlimit {','  type ipv4_addr; size 65535; flags dynamic;',' }']
+        _ignore = sorted({str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or [])
+                          if _valid_ipv4(x)})
+        _excl = (' ip saddr != { %s }' % ', '.join(_ignore)) if _ignore else ''
+        # connlimit excess is BAN-worthy (revoke treatment): ban 1h + drop.
+        # 50 is ample for max 3 players; scoped to allow-enabled ports.
+        for _p,_n in sorted(public_drop_keys(s)):
+            pre.insert(0, f'  iifname != "{TS_IF}"{_excl} {_p} dport {_n} ct state new '
+                          'add @connlimit { ip saddr ct count over 50 } '
+                          'add @ban { ip saddr timeout 1h } counter drop')
+    if not guard_only:
+        # BAN set: unauthorised/spoofed/DoS sources to allow-enabled ports
+        # are added for 1 hour and dropped on sight meanwhile. The ban-add
+        # rules must come AFTER allow DNAT, or allowed traffic bans itself.
+        connlimit += [' set ban {','  type ipv4_addr; size 65535; flags dynamic,timeout;',' }',
+                      ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
+        ignore = sorted({str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or [])
+                         if _valid_ipv4(x)})
+        excl = (' ip saddr != { %s }' % ', '.join(ignore)) if ignore else ''
+        _dosban_rate = dosban_rate_pps(s)
+        ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
+               *[f'  iifname != "{TS_IF}"{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} add @ban {{ ip saddr timeout 1h }} counter drop'
+                 for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
+        ban_add = [f'  iifname != "{TS_IF}"{excl} {p} dport {n} add @ban {{ ip saddr timeout 1h }} counter drop'
+                   for p,n in sorted(public_drop_keys(s))]
+        pre = ban + pre + ban_add
+        local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
+                 f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop'] + local
+    return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',*connlimit,
         ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',
         ' chain postrouting {','  type nat hook postrouting priority 99; policy accept;',*post,' }',
         ' chain gate {',*guard,' }',
         ' chain forward {','  type filter hook forward priority -5; policy accept;',
-        f'  iifname "{TS_IF}" jump gate',f'  oifname "{TS_IF}" jump gate',' }',
+        f'  iifname "{TS_IF}" jump gate',f'  oifname "{TS_IF}" jump gate',
+        *([f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
+           f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop']
+          if not guard_only and public_drop_keys(s) else []),
+        *([f'  ip {d} {ip} ct status dnat counter accept'
+          for ip in sorted({a['ip'] for a in live_allows(s)}) for d in ('saddr','daddr')]
+          if not guard_only else []),
+        '  ct status dnat iifname "%s" counter accept' % TS_IF,
+        *[f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))],' }',
         ' chain input {','  type filter hook input priority -5; policy accept;',*local,' }','}',
         f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',
         ' chain input {','  type filter hook input priority -5; policy accept;',*local6,' }','}'])+'\n'
 
+
+BAN_ELEMENTS_FILE = 'ban-elements.json'
+BAN_STATE_FILE = 'ban-history.json'
+BLOCKLIST_MAX_FEED_BYTES = 5_000_000
+BLOCKLIST_MAX_ENTRIES = 200_000
+
+def _persist_set_elements(saved, now=None):
+    # Store BAN timeouts as absolute expiry so downtime does not extend
+    # a temporary ban on restore.
+    now = int(time.time()) if now is None else now
+    norm = {}
+    for name, elems in (saved or {}).items():
+        if name not in ('ban','blocklist') or not isinstance(elems, list):
+            continue
+        out = []
+        for e in elems:
+            if isinstance(e, dict) and 'elem' in e:
+                v = e['elem'].get('val'); t = e['elem'].get('timeout')
+                if v:
+                    out.append({'ip': v, 'expires_at': (now + int(t)) if t else None}
+                               if name == 'ban' else v)
+            elif isinstance(e, dict) and 'ip' in e:
+                out.append(e if name == 'ban' else e['ip'])
+            elif isinstance(e, dict) and 'prefix' in e:
+                pr = e['prefix']; out.append(f"{pr['addr']}/{pr['len']}")
+            elif isinstance(e, str):
+                out.append({'ip': e, 'expires_at': None} if name == 'ban' else e)
+        norm[name] = out
+    try:
+        DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (DIR / BAN_ELEMENTS_FILE).write_text(json.dumps(norm))
+    except OSError:
+        pass
+    return norm
+
+def _load_persisted_set_elements(now=None):
+    now = int(time.time()) if now is None else now
+    out = {}
+    try:
+        data = json.loads((DIR / BAN_ELEMENTS_FILE).read_text())
+        if isinstance(data, dict):
+            out = {k: v for k, v in data.items() if k in ('ban','blocklist') and isinstance(v, list)}
+    except (OSError, ValueError):
+        pass
+    # Drop temporary bans whose absolute expiry has passed.
+    if out.get('ban'):
+        kept = []
+        for e in out['ban']:
+            if isinstance(e, dict) and e.get('expires_at') is not None and int(e['expires_at']) <= now:
+                continue
+            kept.append(e)
+        out['ban'] = kept
+    # Permanent bans from ban history survive reboot even if the kernel
+    # set dump was never persisted.
+    hist = load_ban_state().get('history', {})
+    # Legacy bot-tokens history only counts until ban-history.json
+    # exists; afterwards it is authoritative, so a manual unban cannot
+    # be resurrected by a still-running bot rewriting bot-tokens.json.
+    if not (DIR / BAN_STATE_FILE).exists():
+        try:
+            bot_hist = json.loads((DIR / 'bot-tokens.json').read_text()).get('ban_history', {})
+            for ip, n in bot_hist.items():
+                hist[ip] = max(int(hist.get(ip, 0)), int(n))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    perm = [ip for ip, n in hist.items()
+            if int(n) >= BAN_PERMANENT_AFTER and _valid_ipv4(ip)]
+    if perm:
+        have = {(e.get('ip') if isinstance(e, dict) else e) for e in out.get('ban', [])}
+        out['ban'] = list(out.get('ban', [])) + [
+            {'ip': ip, 'expires_at': None} for ip in perm if ip not in have]
+    return out
+
+def load_ban_state():
+    try:
+        data = json.loads((DIR / BAN_STATE_FILE).read_text())
+        if isinstance(data, dict):
+            return {'history': {str(k): int(v) for k, v in (data.get('history') or {}).items()},
+                    'seen': {str(k): v for k, v in (data.get('seen') or {}).items()}}
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return {'history': {}, 'seen': {}}
+
+def save_ban_state(state):
+    try:
+        DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (DIR / BAN_STATE_FILE).write_text(json.dumps(state))
+    except OSError:
+        pass
+
+def _ban_element_parts(elems, now=None):
+    now = int(time.time()) if now is None else now
+    parts = []
+    for e in elems or []:
+        if isinstance(e, dict) and 'ip' in e:
+            exp = e.get('expires_at')
+            if exp is None:
+                parts.append(str(e['ip']))
+            elif int(exp) > now:
+                parts.append(f"{e['ip']} timeout {int(exp) - now}s")
+        elif isinstance(e, dict) and 'elem' in e:
+            v = e['elem'].get('val'); t = e['elem'].get('timeout')
+            if v: parts.append(f"{v} timeout {t}s" if t else str(v))
+        elif isinstance(e, dict) and 'prefix' in e:
+            pr = e['prefix']; parts.append(f"{pr['addr']}/{pr['len']}")
+        elif isinstance(e, str):
+            parts.append(e)
+    return parts
+
+def _ban_episodes(elems, now=None):
+    """[(ip, expires_at_or_None)] from nft dump / persisted formats."""
+    now = int(time.time()) if now is None else now
+    out = []
+    for e in elems or []:
+        if isinstance(e, dict) and 'ip' in e and _valid_ipv4(e['ip']):
+            out.append((e['ip'], e.get('expires_at')))
+        elif isinstance(e, dict) and 'elem' in e:
+            v = e['elem'].get('val'); t = e['elem'].get('timeout')
+            if v and _valid_ipv4(v):
+                out.append((v, (now + int(t)) if t else None))
+        elif isinstance(e, str) and _valid_ipv4(e):
+            out.append((e, None))
+    return out
+
+def remove_allows_for_banned(s, episodes, now=None):
+    # BAN expiry must go to CLOSED, not back to AUTHORIZED: drop allow
+    # entries that predate the ban. An allow re-done after the ban
+    # (issued after ban start, same IP) is kept; it takes effect when
+    # the ban expires.
+    now = int(time.time()) if now is None else now
+    removed = []
+    for ip, expires_at in episodes:
+        ban_start = (expires_at - 3600) if expires_at is not None else now
+        kept = []
+        for a in s.get('allows', []):
+            if a['ip'] == ip and int(a.get('issued', 0)) <= ban_start:
+                removed.append(a)
+            else:
+                kept.append(a)
+        s['allows'] = kept
+    return removed
+
+def sync_ban_history(elems=None, now=None, state_dict=None):
+    """Count nft-caused bans (unauthorised arrival / dosban) toward
+    history; promote to permanent at BAN_PERMANENT_AFTER. Each ban
+    episode (identified by absolute expiry) counts once."""
+    now = int(time.time()) if now is None else now
+    if elems is None:
+        elems = dump_set_elements().get('ban', [])
+        if not elems:
+            elems = _load_persisted_set_elements(now).get('ban', [])
+    state = load_ban_state()
+    history, seen = state['history'], state['seen']
+    # Merge bot-side counts so promotion is consistent.
+    for ip, n in list(BAN_HISTORY.items()):
+        history[ip] = max(int(history.get(ip, 0)), int(n))
+    promoted = []
+    for ip, expires_at in _ban_episodes(elems, now):
+        prev = seen.get(ip, 'absent')
+        same = (prev == expires_at or
+                (isinstance(prev, (int, float)) and isinstance(expires_at, (int, float))
+                 and abs(prev - expires_at) <= 180))
+        if same:
+            continue
+        if isinstance(prev, (int, float)) and prev > now and expires_at is not None:
+            continue  # same live episode, expiry estimate drifted
+        history[ip] = int(history.get(ip, 0)) + 1
+        seen[ip] = expires_at
+        if history[ip] >= BAN_PERMANENT_AFTER and expires_at is not None:
+            promoted.append(ip)
+            seen[ip] = None
+    # Forget episodes that ended, so a later ban counts again. Keep
+    # history itself forever (that is the point of permanent-after-N).
+    live = {ip for ip, _ in _ban_episodes(elems, now)}
+    for ip in list(seen):
+        if ip not in live and seen[ip] is not None and int(seen[ip]) <= now:
+            del seen[ip]
+    save_ban_state(state)
+    BAN_HISTORY.update(history)
+    for ip in promoted:
+        try:
+            subprocess.run(['nft', '-f', '-'],
+                           input=(f'delete element ip {TABLE} ban {{ {ip} }}\n'
+                                  f'add element ip {TABLE} ban {{ {ip} }}\n'),
+                           capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    removed = remove_allows_for_banned(state_dict, _ban_episodes(elems, now), now) \
+        if state_dict is not None else []
+    return {'history': history, 'promoted': promoted, 'removed_allows': removed}
+
+def unban_ip(ip):
+    """Manual unban: kernel set, persisted elements, and history."""
+    addr = ipaddress.IPv4Address(ip)
+    ip = str(addr)
+    try:
+        subprocess.run(['nft', 'delete', 'element', 'ip', TABLE, 'ban', '{ %s }' % ip],
+                       capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    state = load_ban_state()
+    state['history'].pop(ip, None); state['seen'].pop(ip, None)
+    save_ban_state(state)
+    BAN_HISTORY.pop(ip, None)
+    saved = _load_persisted_set_elements()
+    if saved.get('ban'):
+        saved['ban'] = [e for e in saved['ban']
+                        if (e.get('ip') if isinstance(e, dict) else e) != ip]
+        _persist_set_elements(saved)
+    try:
+        token_file = DIR / 'bot-tokens.json'
+        data = json.loads(token_file.read_text())
+        if isinstance(data.get('ban_history'), dict):
+            data['ban_history'].pop(ip, None)
+            token_file.write_text(json.dumps(data))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return ip
+
+def dump_set_elements():
+    out = {}
+    for name in ('ban','blocklist'):
+        try:
+            r = subprocess.run(['nft','-j','list','set','ip',TABLE,name],
+                               capture_output=True, text=True, timeout=30, check=False)
+            data = json.loads(r.stdout or '{}')
+            for x in data.get('nftables',[]):
+                st = x.get('set') or {}
+                if st.get('name') == name:
+                    out[name] = st.get('elem') or []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if any(out.values()):
+        _persist_set_elements(out)
+    return out
+
+def restore_set_elements(saved, now=None):
+    now = int(time.time()) if now is None else now
+    if not saved or not any(saved.values()):
+        saved = _load_persisted_set_elements(now)
+    else:
+        for name, elems in _load_persisted_set_elements(now).items():
+            if elems and not saved.get(name):
+                saved[name] = elems
+    for name, elems in saved.items():
+        parts = _ban_element_parts(elems, now) if name == 'ban' else \
+            _ban_element_parts(elems, now)
+        if parts:
+            subprocess.run(['nft','add','element','ip',TABLE,name,'{ %s }' % ', '.join(parts)],
+                           capture_output=True, timeout=60, check=False)
 
 def batch(s, ts, live, guard_only=False):
     deletes = ''
@@ -660,12 +1226,54 @@ def check_routes(s):
         if route.get('type')=='local':
             raise RuntimeError(f'{target}: target is this Pi itself')
         hops = route.get('nexthops') if isinstance(route.get('nexthops'),list) else [route]
-        if (route.get('type','unicast')!='unicast' or route.get('gateway')
-                or not hops or not all(isinstance(h,dict) and h.get('dev') not in (None,'lo',TS_IF)
-                                       and not h.get('gateway') for h in hops)):
-            raise RuntimeError(f'{target}: target must be directly reachable on a non-Tailscale LAN interface')
+        addr = ipaddress.IPv4Address(target)
+        global_target = bool(s.get('allow_global_targets')) and addr.is_global and not addr.is_multicast
+        cgnat_target = addr in TS_NET
+        if cgnat_target:
+            try:
+                require_cgnat_target(mode_of(s))
+            except ValueError as e:
+                raise RuntimeError(str(e)) from e
+        if (route.get('type','unicast')!='unicast'
+                or (route.get('gateway') and not global_target and not cgnat_target)
+                or not hops or not all(isinstance(h,dict)
+                                       and (h.get('dev')==TS_IF if cgnat_target else h.get('dev') not in (None,'lo',TS_IF))
+                                       and (global_target or cgnat_target or not h.get('gateway')) for h in hops)):
+            if cgnat_target:
+                raise RuntimeError(f'{target}: CGNAT/Tailscale target must route via {TS_IF}')
+            raise RuntimeError(f'{target}: target must be directly reachable on a non-Tailscale LAN interface'
+                               + (' (or via a gateway, for an allowed global target)' if global_target else ''))
         if not route.get('prefsrc') and not any(h.get('prefsrc') for h in hops if isinstance(h,dict)):
             raise RuntimeError(f'{target}: no source address on the direct route (masquerade would fail)')
+
+
+def flush_conntrack(s, removed_allows=None):
+    # Best effort: delete conntrack entries for managed ports that are no
+    # longer enabled/allowed, so stale UDP pseudo-sessions stop being
+    # refreshed by the client's retransmits and close promptly.
+    exe = cmd_path('conntrack')
+    if not exe: return
+    enabled = {(p,n) for r in s['rules'] if r['enabled'] for p,n in keys(r)}
+    targets = list(removed_allows) if removed_allows is not None else \
+        [a for a in s.get('allows',[]) if a['expires'] <= int(time.time())]
+    for a in targets:
+        # Scope to this profile's managed ports: deleting every conntrack
+        # entry from that IP would kill unrelated connections.
+        for r in s['rules']:
+            if r.get('profile','') != a['profile']: continue
+            for proto,port in keys(r):
+                try:
+                    subprocess.run([exe,'-D','-s',a['ip'],'-p',proto,'--dport',str(port)],
+                                   capture_output=True,timeout=10,check=False)
+                except (OSError, subprocess.SubprocessError):
+                    return
+    for p,n in sorted({tuple(x) for x in s['reserved']} - enabled):
+        for opt in ('--dport','--sport'):
+            try:
+                subprocess.run([exe,'-D','-p',p,opt,str(n)],
+                               capture_output=True, timeout=10, check=False)
+            except (OSError, subprocess.SubprocessError):
+                return
 
 
 def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_foreign=False):
@@ -684,7 +1292,10 @@ def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_fore
     run(['nft','-c','-f','-'],data)
     # Desired state is durable before kernel update; a failed update is explicitly visible.
     if persist: save(s)
-    try: run(['nft','-f','-'],data)
+    saved_sets = dump_set_elements()
+    try:
+        run(['nft','-f','-'],data)
+        restore_set_elements(saved_sets)
     except (RuntimeError,OSError,subprocess.SubprocessError) as exc:
         raise RuntimeError(f'Apply failed; OLD kernel rules may still be active. Saved desired state may differ. Run list/apply; revoke sharing if stopping urgently. {exc}') from exc
 
@@ -696,7 +1307,7 @@ def parse_ids(values):
 
 def mutate(s, args):
     if args.cmd=='add':
-        r={'id':s['next_id'],'name':args.name,'proto':args.proto,'port':args.port,'target':target_ip(args.target),'target_port':args.target_port or args.port,'enabled':not args.off,'profile':getattr(args,'profile','')}
+        r={'id':s['next_id'],'name':args.name,'proto':args.proto,'port':args.port,'target':target_ip(args.target, bool(s.get('allow_global_targets')), s.get('mode') or 'both'),'target_port':args.target_port or args.port,'enabled':not args.off,'profile':getattr(args,'profile','')}
         s['rules'].append(r); s['next_id']+=1
         s['reserved']=[list(k) for k in sorted(set(map(tuple,s['reserved'])) | set(keys(r)))]
     else:
@@ -794,10 +1405,18 @@ def apply_expiry(s, now, boot=False):
         expire_rules(s,now)
     else:
         expire_rules(s,now)
+    s['allows']=[a for a in s.get('allows',[]) if a['expires']>now]
+    if mode_of(s) not in ('both','public'):
+        for r in s['rules']:
+            if r['enabled'] and ipaddress.IPv4Address(r['target']) in TS_NET:
+                r['enabled']=False; r.pop('expires',None)
+                print(f"WARNING: disabled CGNAT/Tailscale target rule {r['id']}: "
+                      'not selectable in mode=tailscale', file=sys.stderr)
     return s
 
 
 def sync_profiles(s, config):
+    s = dict(s); s['mode'] = config.get('mode') or 'both'; s['dosban_ports'] = config.get('dosban_ports'); s['dosban_profile_ports'] = config.get('dosban_profile_ports', True); s['dosban_rate_pps'] = config.get('dosban_rate_pps', 200); s['ignore_ips'] = (config.get('discord') or {}).get('ignore_ips') or []; s['allow_global_targets'] = bool(config.get('allow_global_targets'))
     # Update declared profiles only; never delete undeclared profiles or enable new ports.
     new=copy.deepcopy(s)
     for name,item in config.get('profiles',{}).items():
@@ -812,7 +1431,7 @@ def sync_profiles(s, config):
                 # Same ports/target: refresh metadata (alias, label, preset)
                 # without touching enabled state or TTL.
                 d = fresh[signature(r)]
-                r['target_spec']=d.get('target_spec'); r['name']=d['name']; r['preset']=d['preset']
+                r['target_spec']=d.get('target_spec'); r['name']=d['name']; r['preset']=d['preset']; r['rate_pps']=item.get('rate_pps')
             continue
         by_key={}
         for r in old: by_key.setdefault(signature(r),[]).append(r)
@@ -829,7 +1448,7 @@ def sync_profiles(s, config):
 
 
 def refresh_targets(s, config):
-    new=copy.deepcopy(s)
+    new=copy.deepcopy(s); new['allow_global_targets']=bool(config.get('allow_global_targets')); new['mode']=config.get('mode') or 'both'
     for r in new['rules']:
         if not r.get('target_spec'): continue
         address=resolve_target(r['target_spec'],config)
@@ -930,6 +1549,8 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
         entries = catalog(config)
         for pname,item in config.get('profiles',{}).items():
             if item['preset'] not in entries: raise ValueError(f'{pname}: unknown preset {item["preset"]!r}')
+        for warning in profile_alias_map(config)[1]:
+            print('WARNING: '+warning)
         print(f'Config/catalog: OK ({len(entries)} presets, {len(config.get("profiles",{}))} configured profiles)')
     except ValueError as e:
         print('Config/catalog: WARNING '+clean_output(str(e))); problems.append('config/catalog')
@@ -1053,7 +1674,7 @@ def static_target(value, config, what):
         if len(name)>253 or not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*',name):
             raise ValueError(f'{what}: invalid hostname {value!r}') from None
     else:
-        target_ip(value)  # raises unless RFC1918
+        target_ip(value, bool(config.get('allow_global_targets')), config.get('mode') or 'both')  # RFC1918, global if allowed, CGNAT if mode/TS allow
     return value
 
 
@@ -1071,6 +1692,7 @@ def config_static_checks(config, entries):
     for name in config.get('presets',{}):
         if name in entries and name in preset_metadata(config):
             warnings.append(f'custom preset {name!r} shadows the catalog preset of the same name')
+    warnings.extend(profile_alias_map(config)[1])
     return warnings
 
 
@@ -1132,6 +1754,713 @@ def main():
     return main_once()
 
 
+def allow_counters(live):
+    # {(saddr, proto, dport): packets} from prerouting allow DNAT rules.
+    out = {}
+    for x in live or []:
+        r = x.get('rule') or {}
+        if r.get('chain') != 'prerouting': continue
+        saddr = proto = dport = packets = None
+        for e in r.get('expr', []):
+            m = e.get('match') or {}
+            left = m.get('left') or {}
+            payload = left.get('payload') or {}
+            if payload.get('field') == 'saddr': saddr = m.get('right')
+            if payload.get('field') == 'dport':
+                dport = m.get('right'); proto = payload.get('protocol')
+            if 'counter' in e: packets = e['counter'].get('packets')
+        if saddr and dport and packets is not None:
+            out[(saddr, proto, dport)] = packets
+    return out
+
+
+BAN_HISTORY = {}
+IGNORE_IPS = set()
+BAN_PERMANENT_AFTER = 3
+def ban_ip(ip):
+    # BAN an IP; history is kept and the Nth ban becomes permanent.
+    if ip in IGNORE_IPS:
+        return 0
+    state = load_ban_state()
+    count = max(int(state['history'].get(ip, 0)), int(BAN_HISTORY.get(ip, 0))) + 1
+    BAN_HISTORY[ip] = count
+    state['history'][ip] = count
+    state['seen'][ip] = None if count >= BAN_PERMANENT_AFTER else int(time.time()) + 3600
+    save_ban_state(state)
+    elem = '{ %s }' % ip if count >= BAN_PERMANENT_AFTER else '{ %s timeout 1h }' % ip
+    try:
+        subprocess.run(['nft','add','element','ip',TABLE,'ban', elem],
+                       capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # Allow removal is done by the caller (cli unallow) and by
+    # sync-bans, which re-renders. Saving the DB here without the CLI
+    # lock/commit would leave saved/kernel state mismatched.
+    return BAN_HISTORY[ip]
+
+BLOCKLIST_FEEDS = [
+    'https://www.spamhaus.org/drop/drop.txt',
+    'https://lists.blocklist.de/lists/all.txt',
+]
+def parse_blocklist_text(text):
+    nets = []
+    for line in text.splitlines():
+        tok = line.split(';')[0].split('#')[0].strip()
+        if not tok: continue
+        try:
+            net = ipaddress.IPv4Network(tok, strict=False)
+        except ValueError:
+            continue
+        if net.is_global:
+            nets.append(str(net))
+    return nets
+
+def update_blocklist(feeds=None):
+    import urllib.request
+    nets = []
+    for url in (feeds or BLOCKLIST_FEEDS):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                raw = r.read(BLOCKLIST_MAX_FEED_BYTES + 1)
+        except OSError as e:
+            # Keep the old list: a partial feed set would silently shrink it.
+            raise ValueError(f'blocklist feed failed ({url}): {e}') from e
+        if len(raw) > BLOCKLIST_MAX_FEED_BYTES:
+            raise ValueError(f'blocklist feed too large (>{BLOCKLIST_MAX_FEED_BYTES} bytes): {url}')
+        nets += parse_blocklist_text(raw.decode('utf-8', 'replace'))
+    uniq = sorted(set(nets))
+    if not uniq:
+        raise ValueError('blocklist feeds returned no entries')
+    if len(uniq) > BLOCKLIST_MAX_ENTRIES:
+        raise ValueError(f'blocklist too many entries ({len(uniq)} > {BLOCKLIST_MAX_ENTRIES})')
+    # Single nft transaction: flush+add commit atomically, so a failed
+    # load leaves the previous blocklist intact (never empty).
+    batch = (f'flush set ip {TABLE} blocklist\n'
+             f'add element ip {TABLE} blocklist {{ %s }}\n' % ', '.join(uniq))
+    r = subprocess.run(['nft', '-f', '-'], input=batch,
+                       capture_output=True, text=True, timeout=120, check=False)
+    if r.returncode != 0:
+        raise ValueError('nft blocklist load failed (old list kept): ' + r.stderr.strip()[:200])
+    saved = _load_persisted_set_elements(); saved['blocklist'] = uniq
+    _persist_set_elements(saved)
+    return len(uniq)
+
+def rate_limited(attempts, user, limit, window, now=None):
+    now = int(time.time()) if now is None else now
+    hist = [t for t in attempts.get(user, []) if t > now - window]
+    attempts[user] = hist
+    if len(hist) >= limit: return True
+    hist.append(now); return False
+
+
+def issue_token(tokens, user, profile, ttl, now=None):
+    """Issue a one-time allow link pair: (path_segment, query_token),
+    each 64 hex chars (256-bit), stored only as SHA-256 hashes. Both
+    must match on redeem."""
+    import hashlib, secrets
+    now = int(time.time()) if now is None else now
+    seg = secrets.token_hex(32)
+    tok = secrets.token_hex(32)
+    tokens[hashlib.sha256(tok.encode()).hexdigest()] = {
+        'user': str(user), 'profile': profile, 'expires': now + ttl,
+        'seg_hash': hashlib.sha256(seg.encode()).hexdigest()}
+    return seg, tok
+
+def clamp_token_ttl(value):
+    return max(60, min(3600, value)) if isinstance(value, int) and not isinstance(value, bool) else 300
+
+def make_allow_url(base_url, startup_seg, seg, tok):
+    return (base_url.rstrip('/') + '/' + startup_seg + '/allow/' + seg
+            + '?token=' + tok)
+
+def verify_allow_link(tokens, startup_seg, path, query_token, now=None):
+    """Return (token_hash, entry) iff startup segment, path segment and
+    query token all match a live stored entry; else (None, None)."""
+    import hashlib, hmac
+    now = int(time.time()) if now is None else now
+    parts = [x for x in path.split('/') if x]
+    if len(parts) != 3 or parts[1] != 'allow':
+        return None, None
+    if not hmac.compare_digest(parts[0].encode(), startup_seg.encode()):
+        return None, None
+    if len(parts[2]) != 64 or not query_token or len(query_token) != 64:
+        return None, None
+    h = hashlib.sha256(query_token.encode()).hexdigest()
+    entry = tokens.get(h)
+    if not isinstance(entry, dict) or entry.get('expires', 0) <= now:
+        return None, None
+    seg_hash = hashlib.sha256(parts[2].encode()).hexdigest()
+    if not hmac.compare_digest(seg_hash, entry.get('seg_hash', '')):
+        return None, None
+    return h, entry
+
+def valid_startup_seg(seg):
+    return isinstance(seg, str) and len(seg) == 32 and all(c in '0123456789abcdef' for c in seg)
+
+def load_or_create_startup_seg(saved, generate=None):
+    """Random URL path segment: generated on first startup only and
+    persisted in bot-tokens.json, so restarts keep outstanding URLs
+    valid (their own token expiry still applies)."""
+    seg = saved.get('startup_seg') if isinstance(saved, dict) else None
+    if valid_startup_seg(seg):
+        return seg, False
+    if generate is None:
+        import secrets
+        generate = lambda: secrets.token_hex(16)
+    return generate(), True
+
+def old_granted_ip(granted, user, profile, new_ip):
+    """IP to unallow when a re-allow overwrites granted[user,profile]."""
+    old = granted.get((str(user), profile))
+    ip = old.get('ip') if isinstance(old, dict) else old
+    return ip if ip and ip != new_ip else None
+
+def parse_enabled_profiles(text):
+    """Enabled profile names from `game-share profiles` output
+    ('MC: 1/1 saved ON'). A profile with any ON rule counts."""
+    out = set()
+    for line in (text or '').splitlines():
+        m = re.match(r'^(.*): (\d+)/(\d+) saved ON$', line.strip())
+        if m and int(m.group(2)) > 0:
+            out.add(m.group(1))
+    return out
+
+def should_renew_granted(profile, enabled_profiles):
+    # Profile OFF = DORMANT: keep the grant, but do not extend it.
+    # Unknown enabled set (profiles command failed) fails closed.
+    return enabled_profiles is not None and profile in enabled_profiles
+
+def run_bot(config_path):
+    """Discord bot: /allow issues a one-time URL; opening it records the
+    visitor's global IP and allows it to the profile via `allow`.
+    While the user stays logged in on Discord the allow is renewed."""
+    import asyncio, hashlib, secrets, threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+    try:
+        import discord
+        from discord import app_commands
+    except ImportError:
+        raise RuntimeError('discord.py is required for the bot: pip install discord.py') from None
+    config = read_config(config_path, required=True)
+    cfg = config.get('discord') or {}
+    IGNORE_IPS.update(cfg.get('ignore_ips') or [])
+    if not cfg.get('public_base_url'):
+        raise ValueError('config discord.public_base_url is required')
+    for warning in profile_alias_map(config)[1]:
+        print('WARNING: '+warning, file=sys.stderr)
+    def allowed_profiles(fresh=None):
+        # discord.profiles entries may be names or aliases; the bot
+        # always works with canonical profile names internally.
+        fresh = config if fresh is None else fresh
+        disc = fresh.get('discord') or {}
+        # Empty/omitted discord.profiles means all profiles; only fall
+        # back to the startup cfg when fresh config could not be read.
+        raw = (disc.get('profiles')
+               or (cfg.get('profiles') if not disc else None)
+               or list(fresh.get('profiles', {})))
+        return resolve_allowed_profiles(raw, fresh)
+    profiles = allowed_profiles()
+    token_file = DIR / 'bot-tokens.json'
+    def load_tokens():
+        try: return json.loads(token_file.read_text())
+        except (OSError, ValueError): return {}
+    def save_tokens(t=None):
+        DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = token_file.with_suffix('.tmp')
+        tmp.write_text(json.dumps(
+            {'tokens': tokens, 'granted': {f'{u}:{p}': ip for (u,p),ip in granted.items()},
+             'ban_history': BAN_HISTORY, 'startup_seg': startup_seg,
+             'last_profile': last_profiles}))
+        try: tmp.chmod(0o600)
+        except OSError: pass
+        tmp.replace(token_file)
+    saved = load_tokens()
+    if isinstance(saved, dict) and isinstance(saved.get('ban_history'), dict):
+        BAN_HISTORY.update({k:int(v) for k,v in saved['ban_history'].items() if str(v).isdigit()})
+    tokens = saved.get('tokens', saved) if isinstance(saved, dict) else {}
+    granted = {tuple(k.split(':',1)): v for k,v in saved.get('granted',{}).items()
+               if isinstance(v, dict) and ':' in k} if isinstance(saved, dict) else {}
+    # Last profile each account specified with /allow (canonical name),
+    # reused when /allow is run without a profile argument.
+    last_profiles = load_last_profiles(saved)
+    # First startup only: generate and persist; later startups reuse it.
+    startup_seg, _seg_created = load_or_create_startup_seg(saved)
+    if _seg_created: save_tokens()
+    exe = executable_path()
+    def cli(*argv):
+        return subprocess.run([exe, '--config', str(config_path), *argv], capture_output=True, text=True, timeout=60, check=False)
+    intents = discord.Intents.default(); intents.presences = True; intents.members = True
+    client = discord.Client(intents=intents)
+    tree = app_commands.CommandTree(client)
+    loop_holder = {}
+    def notify(text):
+        ch = client.get_channel(cfg.get('notify_channel_id') or 0)
+        if ch and loop_holder.get('loop'):
+            import asyncio
+            asyncio.run_coroutine_threadsafe(ch.send(text), loop_holder['loop'])
+    attempts = {}
+    http_attempts = {}
+    def http_rate_limited(ip):
+        # Per-source-IP cap on the web endpoint itself: token guessing
+        # and webhook secret guessing get 30 tries per 10 minutes.
+        return rate_limited(http_attempts, ip, 30, 600)
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if http_rate_limited(self.client_address[0]):
+                self.send_response(429); self.end_headers(); return
+            u = urlparse(self.path)
+            if u.path.startswith('/.well-known/acme-challenge/'):
+                # Let's Encrypt HTTP-01: serve the challenge file certbot
+                # (webroot mode) dropped in acme_challenge_dir.
+                name = Path(u.path).name
+                d = cfg.get('acme_challenge_dir')
+                f = Path(d) / name if d and name else None
+                if f and f.is_file():
+                    data = f.read_bytes()
+                    self.send_response(200); self.send_header('Content-Length', str(len(data)))
+                    self.end_headers(); self.wfile.write(data); return
+                self.send_response(404); self.end_headers(); return
+            h, t = verify_allow_link(
+                tokens, startup_seg, u.path,
+                (parse_qs(u.query).get('token') or [''])[0])
+            if t is None:
+                self.send_response(403); self.end_headers(); return
+            if cfg.get('trust_forwarded_for'):
+                # Behind Cloudflare, CF-Connecting-IP is the true client IP
+                # (set client_ip_header to it); X-Forwarded-For last hop
+                # is the generic proxy fallback. Either is only trustworthy
+                # if the origin cannot be reached directly, bypassing the
+                # proxy: lock the origin to the proxy's ranges, use a
+                # tunnel, or Authenticated Origin Pulls.
+                header = cfg.get('client_ip_header') or 'X-Forwarded-For'
+                client_ip = self.headers.get(header, self.client_address[0]).split(',')[-1].strip()
+            else:
+                client_ip = self.client_address[0]
+            ok = True
+            if ok:
+                argv = ['allow', t['profile'], client_ip, '--ttl', cfg.get('allow_ttl', '1h')]
+                if cfg.get('public_ip'): argv += ['--daddr', cfg['public_ip']]
+                r = cli(*argv)
+                ok = r.returncode == 0
+                if ok:
+                    tokens.pop(h, None)
+                    old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
+                    if old_ip:
+                        r_old = cli('unallow', t['profile'], old_ip)
+                        if r_old.returncode != 0:
+                            notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
+                    granted[(t['user'], t['profile'])] = {'ip': client_ip, 'issued': int(time.time()), 'expires': int(time.time()) + duration(cfg.get('allow_ttl','1h'))}
+                    save_tokens()
+                    notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました")
+            self.send_response(200 if ok else 403)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
+            self.wfile.write(('許可しました。ゲームに接続できます。\n' if ok else
+                              'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n').encode())
+        def do_POST(self):
+            if http_rate_limited(self.client_address[0]):
+                self.send_response(429); self.end_headers(); return
+            # Generic inbound webhook (Discord webhooks are send-only):
+            # POST /webhook with X-Game-Share-Secret and JSON
+            # {"user": "...", "profile": "..."} returns a one-time URL.
+            import hmac
+            refresh_cfg()
+            secret = cfg.get('webhook_secret')
+            if urlparse(self.path).path != '/webhook' or not isinstance(secret, str) or len(secret) < 16 or not hmac.compare_digest(
+                    self.headers.get('X-Game-Share-Secret', '').encode(), secret.encode()):
+                self.send_response(403); self.end_headers(); return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 0 < length <= 4096: raise ValueError
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict): raise ValueError
+                if body.get('profile') is not None and not isinstance(body.get('profile'), str): raise ValueError
+                user, profile = str(body['user']), body.get('profile')
+            except (ValueError, KeyError, TypeError):
+                self.send_response(400); self.end_headers(); return
+            allowed = [str(x) for x in (cfg.get('allowed_user_ids') or [])]
+            fresh = read_config(config_path, required=False)
+            if (fresh.get('mode') or 'both') == 'tailscale':
+                self.send_response(403); self.end_headers(); return
+            # profile may be a name or alias; omitted reuses the last
+            # profile this user specified (same rule as /allow).
+            profile, _reason = choose_allow_profile(
+                profile, user, last_profiles, fresh, allowed_profiles(fresh))
+            if profile is None or (allowed and user not in allowed):
+                self.send_response(403); self.end_headers(); return
+            rl = cfg.get('rate_limit') if isinstance(cfg.get('rate_limit'), dict) else {}
+            if rate_limited(attempts, user, max(1,int(rl.get('max',5))),
+                            max(1,int(rl.get('window_seconds',600)))):
+                self.send_response(429); self.end_headers(); return
+            seg, tok = issue_token(tokens, user, profile, clamp_token_ttl(cfg.get('token_ttl', 300)))
+            record_last_profile(last_profiles, user, profile)
+            save_tokens()
+            url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
+            data = json.dumps({'url': url, 'profile': profile}).encode()
+            self.send_response(200); self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length', str(len(data))); self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, *args): pass
+    # The URL endpoint only listens while a token is outstanding:
+    # started on /allow, closed on redeem or when the last token expires.
+    server_holder = {}
+    def ensure_server():
+        if 'server' in server_holder: return
+        bind = cfg.get('http_bind', '127.0.0.1')
+        if cfg.get('trust_forwarded_for') and bind not in ('127.0.0.1', '::1', 'localhost'):
+            raise ValueError('trust_forwarded_for with a non-loopback http_bind '
+                             'allows IP spoofing; bind loopback behind a proxy '
+                             'or disable trust_forwarded_for')
+        srv = ThreadingHTTPServer((bind, cfg.get('http_port', 8765)), Handler)
+        if cfg.get('tls_cert') and cfg.get('tls_key'):
+            import ssl
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cfg['tls_cert'], cfg['tls_key'])
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        server_holder['server'] = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def reaper():
+            while True:
+                time.sleep(10)
+                now = int(time.time())
+                live = [t for t in tokens.values() if t['expires'] > now]
+                if not live and not cfg.get('webhook_secret'):
+                    srv.shutdown(); srv.server_close()
+                    server_holder.pop('server', None)
+                    return
+        threading.Thread(target=reaper, daemon=True).start()
+    def refresh_cfg():
+        # Server-side authoritative keys are re-read so edits apply
+        # without restarting the bot.
+        try: fresh = read_config(config_path, required=True).get('discord', {})
+        except Exception: return
+        for k in ('admin_user_ids','allowed_user_ids','rate_limit','locked','config_via_discord','webhook_secret'):
+            if k in fresh: cfg[k] = fresh[k]
+    @tree.command(name='allow', description='自分のIPをゲームポートに許可するURLを発行')
+    @app_commands.describe(profile='プロファイル名またはalias（省略時は前回指定したプロファイル）')
+    async def allow_cmd(interaction, profile: str = None):
+        refresh_cfg()
+        fresh = read_config(config_path, required=False)
+        if (fresh.get('mode') or 'both') == 'tailscale':
+            await interaction.response.send_message(
+                'mode=tailscale のため公開allowは無効です', ephemeral=True); return
+        allowed_users = [str(x) for x in (cfg.get('allowed_user_ids') or [])]
+        if allowed_users and str(interaction.user.id) not in allowed_users:
+            await interaction.response.send_message('許可ユーザーではありません', ephemeral=True); return
+        if cfg.get('allowed_channel_ids') and interaction.channel_id not in cfg['allowed_channel_ids']:
+            await interaction.response.send_message('このチャンネルでは使えません', ephemeral=True); return
+        if cfg.get('allowed_role_id') and not any(
+                r.id == cfg['allowed_role_id'] for r in getattr(interaction.user, 'roles', [])):
+            await interaction.response.send_message('権限がありません', ephemeral=True); return
+        # profile may be a canonical name or an alias; omitted reuses
+        # the profile this account specified last time.
+        allowed = allowed_profiles(fresh)
+        chosen, reason = choose_allow_profile(
+            profile, str(interaction.user.id), last_profiles, fresh, allowed)
+        if chosen is None:
+            if reason == 'no_last':
+                await interaction.response.send_message(
+                    'プロファイルを指定してください（次回から省略できます）: '
+                    + format_profile_choices(fresh, allowed), ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    'プロファイル: ' + format_profile_choices(fresh, allowed),
+                    ephemeral=True)
+            return
+        rl = cfg.get('rate_limit') if isinstance(cfg.get('rate_limit'), dict) else {}
+        try:
+            limit = max(1, int(rl.get('max', 5)))
+            window = max(1, int(rl.get('window_seconds', 600)))
+        except (TypeError, ValueError):
+            limit, window = 5, 600
+        now = int(time.time())
+        if rate_limited(attempts, str(interaction.user.id), limit, window, now):
+            await interaction.response.send_message(
+                f'試行回数制限中です（{window}秒に{limit}回まで）', ephemeral=True); return
+        seg, tok = issue_token(tokens, str(interaction.user.id), chosen,
+                               clamp_token_ttl(cfg.get('token_ttl', 300)))
+        ensure_server()
+        record_last_profile(last_profiles, str(interaction.user.id), chosen)
+        save_tokens()
+        url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
+        await interaction.response.send_message(
+            f'{chosen} 用に5分以内に開いてください（開いた場所のIPが許可されます）: {url}',
+            ephemeral=True)
+    # Server-side lock: settings named in discord.locked (or all of them
+    # when discord.config_via_discord is false) cannot be changed from
+    # Discord, only by editing the server config.
+    def locked(key):
+        if key in ('profiles','rate_pps'): return True  # server-side only
+        return (cfg.get('config_via_discord', True) is False
+                or key in (cfg.get('locked') or []))
+    async def refuse_locked(interaction, key):
+        if locked(key):
+            await interaction.response.send_message(
+                f'{key} はサーバー側configで固定されています', ephemeral=True)
+            return True
+        return False
+    def save_cfg(key=None):
+        # Merge into the current on-disk config so server-side edits
+        # (admin_user_ids, locked, token) are never rolled back.
+        full = read_config(config_path, required=True)
+        disc = full.setdefault('discord', {})
+        if key is None: disc.update(cfg)
+        else: disc[key] = cfg.get(key)
+        tmp = config_path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(full, indent=2, ensure_ascii=False) + '\n')
+        try: tmp.chmod(config_path.stat().st_mode & 0o777)
+        except OSError: pass
+        tmp.replace(config_path)
+    # Admin authority comes from the server-side config, not Discord
+    # permissions alone: discord.admin_user_ids (set only on the server,
+    # never changeable from Discord) is the allowlist. When it is empty,
+    # config/ops commands refuse and tell the caller their user ID so the
+    # operator can add it during initial setup.
+    async def require_admin(interaction):
+        refresh_cfg()
+        admins = [str(x) for x in (cfg.get('admin_user_ids') or [])]
+        if str(interaction.user.id) in admins: return True
+        await interaction.response.send_message(
+            '管理者ではありません。サーバー側configの discord.admin_user_ids に '
+            f'あなたのユーザーID {interaction.user.id} を追加してください。', ephemeral=True)
+        return False
+    admin = lambda f: f  # visibility only; require_admin (server list) is the authority
+    config_group = app_commands.Group(name='gs-config', description='game-share bot設定（管理者）')
+    @config_group.command(name='voice-add', description='在席判定ボイスチャンネルを追加')
+    @admin
+    async def voice_add(interaction, channel: discord.VoiceChannel):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'voice_channel_ids'): return
+        ids = cfg.setdefault('voice_channel_ids', [])
+        if channel.id not in ids: ids.append(channel.id); save_cfg('voice_channel_ids')
+        await interaction.response.send_message(f'追加: {channel.name}', ephemeral=True)
+    @config_group.command(name='voice-remove', description='在席判定ボイスチャンネルを削除')
+    @admin
+    async def voice_remove(interaction, channel: discord.VoiceChannel):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'voice_channel_ids'): return
+        ids = cfg.setdefault('voice_channel_ids', [])
+        if channel.id in ids: ids.remove(channel.id); save_cfg('voice_channel_ids')
+        await interaction.response.send_message(f'削除: {channel.name}', ephemeral=True)
+    @config_group.command(name='ttl', description='allow TTLを設定（例 1h, 30m）')
+    @admin
+    async def ttl_cmd(interaction, value: str):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'allow_ttl'): return
+        try: duration(value)
+        except Exception:
+            await interaction.response.send_message('形式は 30m / 1h / 1d', ephemeral=True); return
+        cfg['allow_ttl'] = value; save_cfg('allow_ttl')
+        await interaction.response.send_message(f'allow_ttl = {value}', ephemeral=True)
+    @config_group.command(name='profile-toggle', description='botで使えるプロファイルを切替')
+    @admin
+    async def profile_toggle(interaction, profile: str):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'profiles'): return
+        profile = resolve_profile_name(
+            profile, read_config(config_path, required=False))
+        current = cfg.setdefault('profiles', list(profiles))
+        current[:] = [resolve_profile_name(x, read_config(config_path, required=False))
+                      for x in current]
+        if profile in current: current.remove(profile)
+        else: current.append(profile)
+        profiles[:] = current; save_cfg('profiles')
+        await interaction.response.send_message('有効: ' + ', '.join(current), ephemeral=True)
+    @config_group.command(name='show', description='現在のbot設定を表示')
+    @admin
+    async def show_cmd(interaction):
+        if not await require_admin(interaction): return
+        shown = {k: v for k, v in cfg.items() if k != 'token'}
+        await interaction.response.send_message(
+            '```json\n' + json.dumps(shown, indent=2, ensure_ascii=False) + '\n```', ephemeral=True)
+    @config_group.command(name='role', description='許可ロールを設定（解除は clear=True）')
+    @admin
+    async def role_cmd(interaction, role: discord.Role = None, clear: bool = False):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'allowed_role_id'): return
+        cfg['allowed_role_id'] = None if clear else (role.id if role else cfg.get('allowed_role_id'))
+        save_cfg('allowed_role_id')
+        await interaction.response.send_message(f"allowed_role_id = {cfg['allowed_role_id']}", ephemeral=True)
+    @config_group.command(name='notify-channel', description='許可通知チャンネルを設定')
+    @admin
+    async def notify_cmd(interaction, channel: discord.TextChannel):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'notify_channel_id'): return
+        cfg['notify_channel_id'] = channel.id; save_cfg('notify_channel_id')
+        await interaction.response.send_message(f'通知先: {channel.name}', ephemeral=True)
+    @config_group.command(name='public-ip', description='公開DNATの宛先制限IPを設定')
+    @admin
+    async def public_ip_cmd(interaction, ip: str):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'public_ip'): return
+        try:
+            addr = ipaddress.IPv4Address(ip)
+            if not addr.is_global: raise ValueError
+        except ValueError:
+            await interaction.response.send_message('グローバルIPv4を指定してください', ephemeral=True); return
+        cfg['public_ip'] = str(addr); save_cfg('public_ip')
+        await interaction.response.send_message(f"public_ip = {addr}", ephemeral=True)
+    @config_group.command(name='token-ttl', description='ワンタイムURLの有効秒数')
+    @admin
+    async def token_ttl_cmd(interaction, seconds: int):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'token_ttl'): return
+        if not 60 <= seconds <= 3600:
+            await interaction.response.send_message('60〜3600秒', ephemeral=True); return
+        cfg['token_ttl'] = seconds; save_cfg('token_ttl')
+        await interaction.response.send_message(f'token_ttl = {seconds}s', ephemeral=True)
+    tree.add_command(config_group)
+    gs_group = app_commands.Group(name='gs', description='game-share運用（管理者）')
+    @gs_group.command(name='status', description='doctorと許可一覧')
+    @admin
+    async def status_cmd(interaction):
+        if not await require_admin(interaction): return
+        await interaction.response.defer(ephemeral=True)
+        out = []
+        for argv in (['doctor'], ['allows'], ['list']):
+            r = await asyncio.to_thread(cli, *argv)
+            out.append((r.stdout + r.stderr).strip()[-600:])
+        await interaction.followup.send('```\n' + '\n---\n'.join(out) + '\n```', ephemeral=True)
+    @gs_group.command(name='profile-on', description='プロファイルをON')
+    @admin
+    async def profile_on(interaction, profile: str):
+        if not await require_admin(interaction): return
+        profile = resolve_profile_name(profile, read_config(config_path, required=False))
+        r = await asyncio.to_thread(cli, 'on', '--profile', profile)
+        await interaction.response.send_message(
+            'ON' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
+    @gs_group.command(name='profile-off', description='プロファイルをOFF')
+    @admin
+    async def profile_off(interaction, profile: str):
+        if not await require_admin(interaction): return
+        profile = resolve_profile_name(profile, read_config(config_path, required=False))
+        r = await asyncio.to_thread(cli, 'off', '--profile', profile)
+        await interaction.response.send_message(
+            'OFF' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
+    @gs_group.command(name='revoke', description='指定ユーザーの許可を取り消す')
+    @admin
+    async def revoke_cmd(interaction, user: discord.User):
+        if not await require_admin(interaction): return
+        n = 0
+        for (u, profile), g in list(granted.items()):
+            ip = g['ip'] if isinstance(g, dict) else g
+            if u == str(user.id):
+                await asyncio.to_thread(cli, 'unallow', profile, ip)
+                await asyncio.to_thread(ban_ip, ip)
+                await asyncio.to_thread(cli, 'sync-bans')
+                del granted[(u, profile)]; n += 1
+        save_tokens()
+        await interaction.response.send_message(f'{n}件取り消しました', ephemeral=True)
+    tree.add_command(gs_group)
+    @tree.command(name='profiles', description='プロファイル一覧と接続先を表示')
+    async def profiles_cmd(interaction):
+        out = await asyncio.to_thread(cli, 'list')
+        addr = cfg.get('public_ip') or '(公開IP未設定)'
+        rows = []
+        for l in out.stdout.splitlines():
+            parts = l.split()
+            # list columns: id state proto port -> target:port profile / label
+            if len(parts) >= 6 and parts[1] in ('ON','OFF'):
+                rows.append(f"{parts[6] if len(parts)>6 else parts[5]}: {addr}:{parts[3]} ({parts[2]}) {parts[1]}")
+        fresh = read_config(config_path, required=False)
+        alias_lines = [f"{', '.join(profile_aliases_of(fresh, name))} -> {name}"
+                       for name in allowed_profiles(fresh)
+                       if profile_aliases_of(fresh, name)]
+        if alias_lines:
+            rows.append('alias: ' + '; '.join(alias_lines))
+        body = '\n'.join(rows) or 'プロファイルなし'
+        await interaction.response.send_message(f'接続先（global）:\n```\n{body}\n```', ephemeral=True)
+    @tree.command(name='unallow', description='自分の許可を取り消す')
+    async def unallow_cmd(interaction):
+        for (user, profile), g in list(granted.items()):
+            ip = g['ip'] if isinstance(g, dict) else g
+            if user == str(interaction.user.id):
+                cli('unallow', profile, ip); ban_ip(ip); cli('sync-bans'); del granted[(user, profile)]; save_tokens()
+        await interaction.response.send_message('取り消しました', ephemeral=True)
+    async def setup_hook():
+        if cfg.get('guild_id'):
+            guild = discord.Object(id=cfg['guild_id'])
+            tree.copy_global_to(guild=guild)
+            await tree.sync(guild=guild)
+        else:
+            await tree.sync()
+    client.setup_hook = setup_hook
+    @client.event
+    async def on_ready():
+        import asyncio
+        loop_holder['loop'] = asyncio.get_running_loop()
+        if cfg.get('webhook_secret') or any(t['expires'] > int(time.time()) for t in tokens.values()):
+            ensure_server()
+        prev_counters = {}
+        if loop_holder.get('ticker'): return
+        loop_holder['ticker'] = True
+        async def ticker():
+            while True:
+                # Renewal sources, any of: Discord presence, being in a
+                # configured voice channel, or actual game traffic
+                # (nft counter growth on the allow DNAT rules).
+                online = {str(m.id) for g in client.guilds for m in g.members
+                          if m.status != discord.Status.offline}
+                voice_ids = set(cfg.get('voice_channel_ids') or [])
+                in_voice = {str(m.id) for g in client.guilds for m in g.members
+                            if m.voice and m.voice.channel and m.voice.channel.id in voice_ids}
+                active_ips = set()
+                try:
+                    out = await asyncio.to_thread(
+                        subprocess.run, ['nft','-j','list','table','ip',TABLE],
+                        capture_output=True, text=True, timeout=30, check=False)
+                    counters = allow_counters(json.loads(out.stdout)['nftables'])
+                    for (saddr, _proto, _dport), packets in counters.items():
+                        if packets > prev_counters.get((saddr,_proto,_dport), packets):
+                            active_ips.add(saddr)
+                    prev_counters.clear(); prev_counters.update(counters)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    pass
+                await asyncio.to_thread(cli, 'sync-bans')
+                # Pick up manual unban / nft-ban history from disk so a
+                # stale in-memory count cannot re-permanent-ban an IP.
+                BAN_HISTORY.clear(); BAN_HISTORY.update(load_ban_state()['history'])
+                live_allow_pairs = None
+                try:
+                    res = await asyncio.to_thread(cli, 'allows')
+                    live_allow_pairs = {(ln.split()[0], ln.split()[1])
+                                        for ln in res.stdout.splitlines() if len(ln.split()) >= 2}
+                except (OSError, subprocess.SubprocessError):
+                    live_allow_pairs = None
+                enabled_profiles = None
+                try:
+                    res = await asyncio.to_thread(cli, 'profiles')
+                    if res.returncode == 0:
+                        enabled_profiles = parse_enabled_profiles(res.stdout)
+                except (OSError, subprocess.SubprocessError):
+                    enabled_profiles = None
+                for (user, profile), g in list(granted.items()):
+                    ip = g['ip'] if isinstance(g, dict) else g
+                    if live_allow_pairs is not None and (profile, ip) not in live_allow_pairs:
+                        # suspend/CLI unallow removed it: do not resurrect.
+                        del granted[(user, profile)]; save_tokens(); continue
+                    if isinstance(g, dict) and g.get('expires', 0) <= int(time.time()):
+                        del granted[(user, profile)]; save_tokens(); continue
+                    issued = g.get('issued', 0) if isinstance(g, dict) else 0
+                    max_life = duration(cfg.get('max_allow_lifetime', '24h'))
+                    if issued and int(time.time()) - issued >= max_life:
+                        continue  # hard cap: re-knock required after max lifetime
+                    if not should_renew_granted(profile, enabled_profiles):
+                        continue  # profile OFF (DORMANT): do not extend
+                    if user in online or user in in_voice or ip in active_ips:
+                        argv = ['allow', profile, ip, '--ttl', cfg.get('allow_ttl', '1h')]
+                        if cfg.get('public_ip'): argv += ['--daddr', cfg['public_ip']]
+                        await asyncio.to_thread(cli, *argv)
+                        if isinstance(g, dict):
+                            g['expires'] = int(time.time()) + duration(cfg.get('allow_ttl','1h'))
+                            save_tokens()
+                await asyncio.sleep(300)
+        asyncio.create_task(ticker())
+    token = os.environ.get('DISCORD_TOKEN') or cfg.get('token')
+    if not token: raise ValueError('DISCORD_TOKEN env or config discord.token is required')
+    client.run(token)
+
+
 def main_once():
     a=argparse.ArgumentParser(description=__doc__, epilog='Examples: add both 7777 192.168.1.10 --profile ARK --off; on --profile ARK; switch ARK; list')
     a.add_argument('--version',action='version',version='game-share '+VERSION)
@@ -1150,7 +2479,16 @@ def main_once():
     p=sub.add_parser('profile',help='Assign a profile to existing IDs'); p.add_argument('name'); p.add_argument('ids',nargs='+')
     p=sub.add_parser('unreserve',help='Release a guard-only reserved port (no rule may use it)')
     p.add_argument('proto',choices=['tcp','udp','both']); p.add_argument('port',type=port); p.add_argument('--yes','-y',action='store_true')
-    for cmd in ('apply','preview','suspend','profiles','import-config','export','doctor','tui','sync-config','refresh'): sub.add_parser(cmd)
+    for cmd in ('apply','preview','suspend','profiles','import-config','export','doctor','tui','sync-config','refresh','update-blocklist'): sub.add_parser(cmd)
+    p=sub.add_parser('allow',help='Allow a global source IP to a profile (public host)')
+    p.add_argument('profile'); p.add_argument('ip'); p.add_argument('--ttl',type=duration,default=3600); p.add_argument('--daddr',help='restrict to this public destination IP')
+    p=sub.add_parser('unallow',help='Remove source-IP allows')
+    p.add_argument('profile',nargs='?'); p.add_argument('ip',nargs='?')
+    sub.add_parser('allows',help='List source-IP allows')
+    p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
+    p.add_argument('ip')
+    sub.add_parser('sync-bans',help='Count nft-caused bans toward history/permanent BAN')
+    sub.add_parser('bot',help='Run the Discord allow bot (config: discord section)')
     p=sub.add_parser('expire',help='Stop due TTL rules (one-shot timer / boot hook)')
     p.add_argument('--boot',action='store_true',help='boot check: delete due rules that never fired, install guard only')
     p=sub.add_parser('presets',help='Search external game catalog'); p.add_argument('query',nargs='?',default=''); p.add_argument('--json',action='store_true')
@@ -1161,6 +2499,7 @@ def main_once():
     args=a.parse_args()
     explicit_config = args.config is not None
     config_path = args.config if explicit_config else CONFIG
+    resolve_cli_profile_args(args, config_path, explicit_config)
     if args.cmd=='tui':
         if explicit_config and not config_path.exists():
             raise ValueError(f'Config file not found: {config_path}')
@@ -1173,6 +2512,9 @@ def main_once():
         for warning in config_static_checks(config,entries):
             print('WARNING: '+warning,file=sys.stderr)
         print(f'OK: {len(entries)} presets; {len(config.get("profiles",{}))} configured profiles (DNS and kernel not checked)'); return
+    if args.cmd=='bot':
+        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        return run_bot(config_path)
     if args.cmd in ('presets','preset'):
         config=read_config(config_path, required=explicit_config, allow_unreadable=not explicit_config)
         meta=preset_metadata(config); entries=catalog(config,meta)
@@ -1192,12 +2534,12 @@ def main_once():
         if args.cmd=='presets': print(f'{len(result)} preset(s)')
         return
     if os.geteuid()!=0: raise RuntimeError('Run with sudo')
-    stopping = args.cmd in ('off','del','suspend','expire','unreserve')
+    stopping = args.cmd in ('off','del','suspend','expire','unreserve','unallow','sync-bans')
     if explicit_config and not config_path.exists() and not (stopping or args.cmd in ('list','preview','doctor')):
         raise ValueError(f'Config file not found: {config_path}')
     # Resolve DNS before taking the lock where the target is already known,
     # so a slow resolver does not block expiry.
-    if args.cmd in ('add','create','retarget','import-config','sync-config','refresh'):
+    if args.cmd in ('add','create','retarget','import-config','sync-config','refresh','update-blocklist'):
         pre_config=read_config(config_path, required=explicit_config)
         if args.cmd in ('add','create','retarget'):
             resolve_target(getattr(args,'target',None),pre_config)
@@ -1257,6 +2599,8 @@ def main_once():
             raise RuntimeError('State changed while confirming; nothing was done. Re-run the command.')
         if args.cmd=='list' and args.profile is not None and not any(r.get('profile','')==args.profile for r in s['rules']):
             raise ValueError(f'Unknown profile: {args.profile!r}')
+        if args.cmd=='update-blocklist': print('OK: blocklist %d entries' % update_blocklist()); return
+        if args.cmd=='unban': print('OK: unbanned', unban_ip(args.ip)); return
         if args.cmd=='doctor': return doctor(s, config_path, explicit_config)
         if args.cmd=='export': print(json.dumps(s,indent=2,ensure_ascii=False)); return
         if args.cmd=='profiles':
@@ -1322,45 +2666,81 @@ def main_once():
             if shown!=s: print('NOTE: preview applies pending TTL expiry, as apply would',file=sys.stderr)
             print(batch(shown,ts,live),end=''); return
         reserved_before={tuple(x) for x in s['reserved']}
-        if args.cmd=='suspend':
+        allows_before=[dict(a) for a in s.get('allows',[])]
+        if args.cmd=='sync-bans':
+            result = sync_ban_history(state_dict=s)
+            print('sync-bans promoted', ','.join(result['promoted']) or '-')
+            if not result['removed_allows']:
+                return  # nothing to re-render; avoid a needless redraw
+            # Removed allows must be re-rendered below, or the kernel
+            # table keeps their DNAT and saved/kernel state mismatches.
+        elif args.cmd=='suspend':
             for r in s['rules']:
                 r['enabled']=False; r.pop('expires',None)
+            s['allows']=[]
         elif args.cmd=='expire':
             now=int(time.time())
-            due=any(r.get('expires',2**63)<=now for r in s['rules'])
+            due=any(r.get('expires',2**63)<=now for r in s['rules']) or any(a['expires']<=now for a in s.get('allows',[]))
             if live is None:
                 if not due and not s['reserved']:
                     return 0 if schedule_expiry(s) else 1  # boot check: (re)install one-shot
-                # Table missing (reboot/manual deletion) with reserved ports:
-                # install the guard table so stale DNAT conntrack / Pi-local
-                # listeners stay blocked, whether or not a TTL is due and
-                # whether or not permanent rules are saved ON. Permanent
-                # rules are never reopened here (guard_only); apply does that.
+                # Table missing (reboot/manual deletion): check expiries
+                # first, then restore all still-valid rules and allows.
                 apply_expiry(s,now,boot=args.boot)
-                expire_guard_only=any(r['enabled'] for r in s['rules'])
+                expire_guard_only=False
             elif synced and not due:
-                s['last_expire']=now
-                if s.get('last_ts')!=ts: s['last_ts']=ts
-                save(s); return 0 if schedule_expiry(s) else 1
+                if not sync_ban_history(state_dict=s)['removed_allows']:
+                    s['last_expire']=now
+                    if s.get('last_ts')!=ts: s['last_ts']=ts
+                    save(s); return 0 if schedule_expiry(s) else 1
+                expire_guard_only=False  # banned allow removed: re-render below
             elif not is_ours(live):
                 apply_expiry(s,now,boot=args.boot)  # commit() records state, then refuses the foreign table
             elif not due and not any(r['enabled'] for r in s['rules']):
                 # Saved state is all OFF but kernel still forwards (a stop
                 # saved then failed/killed): reconcile to guard-only.
-                apply_expiry(s,now,boot=args.boot); expire_guard_only=True
+                apply_expiry(s,now,boot=args.boot); expire_guard_only=False
             elif not due:
                 if guard_only_matches(live,s,ts):
-                    s['last_expire']=now; save(s); return 0 if schedule_expiry(s) else 1  # guard installed, ON rules deliberately not reopened
-                # Mismatch with no TTL due: do not kill permanent forwards
-                # from the timer; list/doctor show the mismatch for apply/suspend.
-                print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
-                schedule_expiry(s); return 1
+                    apply_expiry(s,now,boot=args.boot); expire_guard_only=False  # restore after expiry check
+                else:
+                    print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
+                    schedule_expiry(s); return 1
             else:
                 if not synced:
                     print('WARNING: saved/kernel state mismatch; expiring due rules and re-rendering desired state',file=sys.stderr)
                 was_guard_only=guard_only_matches(live,s,ts)
                 apply_expiry(s,now,boot=args.boot)
-                expire_guard_only=was_guard_only and any(r['enabled'] for r in s['rules'])
+                expire_guard_only=False  # expiry checked: restore remaining valid rules/allows
+        elif args.cmd=='allows':
+            now=int(time.time())
+            for a in s.get('allows',[]):
+                print(f"{a['profile']} {a['ip']} until {a['expires']} ({max(0,a['expires']-now)}s left)")
+            return
+        elif args.cmd in ('allow','unallow'):
+            if args.cmd=='allow':
+                if mode_of(s) == 'tailscale':
+                    raise ValueError('mode=tailscale: public allow is disabled; '
+                                     'set mode to public or both (sync-config) first')
+                if not any(r.get('profile','')==args.profile for r in s['rules']):
+                    raise ValueError(f'Unknown profile: {args.profile}')
+                addr=ipaddress.IPv4Address(args.ip)
+                if not addr.is_global: raise ValueError('allow ip must be a global IPv4 address')
+                s['allows']=[a for a in s.get('allows',[])
+                             if not (a['profile']==args.profile and a['ip']==str(addr))]
+                entry={'profile':args.profile,'ip':str(addr),
+                       'issued':int(time.time()),
+                       'expires':int(time.time())+args.ttl}
+                if args.daddr:
+                    d=ipaddress.IPv4Address(args.daddr)
+                    if not d.is_global: raise ValueError('--daddr must be a global IPv4 address')
+                    entry['daddr']=str(d)
+                s['allows'].append(entry)
+            else:
+                s['allows']=[a for a in s.get('allows',[])
+                             if not ((args.profile is None or a['profile']==args.profile)
+                                     and (args.ip is None or a['ip']==args.ip))]
+            validate(s)
         elif args.cmd!='apply':
             initial = live is None and not s['rules'] and not s['reserved']
             if not synced and not initial and (DB.exists() or live is not None) and args.cmd not in ('off','del','unreserve'):
@@ -1417,7 +2797,7 @@ def main_once():
             else:
                 if getattr(args,'profile',None) is not None and getattr(args,'ids',[]): raise ValueError('Use IDs or --profile, not both')
                 if args.cmd=='add':
-                    config=read_config(config_path, required=explicit_config); spec=args.target or config.get('default_target'); args.target=resolve_target(spec,config)
+                    config=read_config(config_path, required=explicit_config); spec=args.target or config.get('default_target'); args.target=resolve_target(spec,config); s['allow_global_targets']=bool(config.get('allow_global_targets')); s['mode']=config.get('mode') or 'both'
                 mutate(s,args)
                 if args.cmd=='on':
                     chosen=selection(s,args)
@@ -1444,7 +2824,9 @@ def main_once():
                 print('WARNING: guard-reserving management port(s) '+', '.join(f'{p}/{n}' for p,n in new_management)
                       +'; Pi-local services there become unreachable via Tailscale even while OFF, until unreserve',file=sys.stderr)
         expire_rules(s)
-        if args.cmd in ('add','create','on','switch','apply','sync-config','refresh'):
+        if args.cmd=='expire':
+            sync_ban_history(state_dict=s)
+        if args.cmd in ('add','create','on','switch','apply','sync-config','refresh','update-blocklist'):
             for warning in external_warnings(s,ts): print('WARNING: '+warning,file=sys.stderr)
         if pending_ttl:
             chosen,ttl=pending_ttl
@@ -1463,11 +2845,14 @@ def main_once():
                 raise RuntimeError(f'Kernel updated but saving state failed ({e}); run expire again') from e
         else:
             try:
-                commit(s,ts,live,check=args.cmd not in ('off','del','suspend','expire','unreserve'),
+                commit(s,ts,live,check=args.cmd not in ('off','del','suspend','expire','unreserve','sync-bans'),
                        persist_foreign=stopping)
             except (RuntimeError,OSError):
                 schedule_expiry(s)  # DB may hold a nearer expiry than armed
                 raise
+        if stopping or args.cmd=='expire':
+            removed=[a for a in allows_before if a not in s.get('allows',[])]
+            flush_conntrack(s, removed_allows=removed)
         print('OK:',args.cmd)
         display(s,not expire_guard_only)
         if not schedule_expiry(s):

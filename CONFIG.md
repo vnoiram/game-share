@@ -1,0 +1,462 @@
+# game-share 設定リファレンス（6.34）
+
+`config.json` の全キーの説明です。見本は `game-share-config.example.json` です。
+
+既定の配置先は `/etc/game-share/config.json` で、権限は 600 にしてください。
+`--config` で別のファイルも指定できます。
+
+未知のトップレベルキーはエラーになります。
+変更後は `game-share validate-config` で確認してください。
+
+プロファイルや mode、DoS BAN 対象ポートなどの反映には、原則として次が必要です。
+
+```sh
+sudo game-share sync-config
+```
+
+Discord bot の設定変更コマンドで変えた値は、config へ自動で書き戻されます。
+
+## トップレベル
+
+| キー | 型 | 必須 | 既定 | 意味 |
+|---|---|---|---|---|
+| `mode` | 文字列 | 任意 | `"both"` | 転送経路の切替。下記参照 |
+| `default_target` | 文字列 | 任意 | なし | 転送先の既定値。ホスト名、IP、`hosts` のエイリアスのいずれか |
+| `hosts` | オブジェクト | 任意 | `{}` | 転送先エイリアス表 |
+| `presets` | オブジェクト | 任意 | `{}` | カスタムプリセット（ポート定義） |
+| `profiles` | オブジェクト | 任意 | `{}` | プロファイル定義 |
+| `preset_file` | 文字列 | 任意 | 下記 | ゲームカタログ JSON のパス |
+| `discord` | オブジェクト | bot 使用時のみ | `{}` | Discord bot と公開 allow の設定 |
+| `dosban_ports` | 整数の配列 | 任意 | 管理ポート一式 | DoS BAN 対象に追加する TCP ポート |
+| `dosban_profile_ports` | 真偽値 | 任意 | `true` | プロファイルのポートを DoS BAN 対象にするか |
+| `dosban_rate_pps` | 整数 | 任意 | `200` | DoS BAN 判定レート（pps、burst は 2 倍） |
+| `allow_global_targets` | 真偽値 | 任意 | `false` | グローバル IP を転送先に許可するか（CGNAT は別条件、下記参照） |
+
+トップレベルのキーは Discord から変更できません。すべてサーバー側設定です。
+
+### `mode`
+
+| 値 | 意味 |
+|---|---|
+| `"tailscale"` | Tailscale 経由の転送のみ。公開 allow は無効で、CLI `allow`、Discord `/allow`、webhook は拒否されます |
+| `"public"` | 公開 allow のみ。Tailscale 向け DNAT は出ません |
+| `"both"` | 両方有効。省略時もこの扱いです |
+
+例:
+
+```json
+"mode": "both"
+```
+
+config を書き換えただけでは反映されません。`sync-config` が必要です。
+
+### `default_target`
+
+プロファイルや `create` / `add` で転送先を省略したときに使う値です。
+
+IP リテラル、ホスト名、`hosts` のエイリアスのいずれかを書けます。
+転送先は既定では RFC1918 の LAN アドレスに限定されます。グローバル IP は `allow_global_targets: true` の場合のみ指定できます。CGNAT（100.64.0.0/10、Tailscale IP）は `allow_global_targets` 不要ですが、`mode` が `both`／`public` の場合のみ選択でき、経路が tailscale0 経由でなければ拒否します。
+
+```json
+"default_target": "games"
+```
+
+転送先がどこにも書かれていない場合はエラーになります。
+
+### `allow_global_targets`
+
+既定 `false` では、転送先（`default_target`、`hosts`、プロファイルの `target`、`add` / `create` / `retarget` の転送先）は RFC1918 の LAN アドレスのみです（CGNAT は下記の別条件で可）。
+
+`true` にすると、グローバル IPv4 アドレスも転送先にできます。CGNAT（100.64.0.0/10、Tailscale IP）はこの設定によらず、`mode: both`／`public` かつ経路が tailscale0 経由の場合のみ転送先にできます。ループバック等は `true` でも転送先にできません。
+
+```json
+"allow_global_targets": true
+```
+
+真偽値以外はエラーです。Discord からは変更できません。
+グローバル転送先のルールがある状態で `false` に戻すと、`sync-config` はエラーになります。先に該当ルールを削除してください。
+
+### `hosts`
+
+名前から転送先への対応表です。値は IP リテラルかホスト名です。
+エイリアスは連鎖できます（`a` → `b` → IP）。循環はエラーです。
+
+```json
+"hosts": {
+  "games": "192.168.1.100",
+  "second": "gamebox.local"
+}
+```
+
+IP リテラルと同じ名前のエイリアスは無効です。リテラルが優先され、`validate-config` が警告します。
+ホスト名は IPv4 アドレスがちょうど 1 つに解決される必要があります。
+
+### `presets`
+
+カタログにないゲームのポート定義です。キーがプリセット名、値がポート項目の配列です。
+カタログと同名の場合はカスタム側が優先され、`validate-config` が警告します。
+
+ポート項目のキー:
+
+| キー | 型 | 必須 | 意味 |
+|---|---|---|---|
+| `proto` | 文字列 | 必須 | `"tcp"`、`"udp"`、`"both"` のいずれか |
+| `port` | 整数 | 必須 | ポート番号 |
+| `name` | 文字列 | 任意 | 表示名。省略時は `"Game"` |
+
+```json
+"presets": {
+  "custom-game": [
+    { "proto": "both", "port": 7777, "name": "Game" }
+  ],
+  "my-valheim": [
+    { "proto": "udp", "port": 2456, "name": "Valheim" },
+    { "proto": "udp", "port": 2457, "name": "Valheim query" }
+  ]
+}
+```
+
+同じプロトコルとポートの重複はエラーです。未知のキーもエラーです。
+
+### `profiles`
+
+プロファイル名をキーにした定義です。`on --profile 名前` や Discord `/allow 名前` の単位になります。
+
+| キー | 型 | 必須 | 意味 |
+|---|---|---|---|
+| `preset` | 文字列 | 必須 | 使うプリセット名。カタログか `presets` の名前 |
+| `aliases` | 文字列の配列 | 任意 | プロファイル名の代わりに使える別名。複数可、最大 20 個、各 80 文字まで |
+| `target` | 文字列 | 任意 | 転送先。省略時は `default_target` |
+| `rate_pps` | 整数 | 任意 | allow ごとのレート制限（pps）。省略時は 200 |
+
+```json
+"profiles": {
+  "Minecraft": { "preset": "minecraft-java", "aliases": ["MC", "マイクラ"], "rate_pps": 200 },
+  "Palworld": { "preset": "palworld", "aliases": ["パルワールド"], "target": "second", "rate_pps": 300 }
+}
+```
+
+`aliases` を書くと、`/allow MC`、`game-share allow MC <IP>`、`on --profile MC` のように、正規プロファイル名の代わりに alias で指定できます。対象は Discord `/allow`、webhook の `profile`、`discord.profiles` の要素、CLI の `allow` / `unallow`、`on` / `off` / `del` / `list` の `--profile`、`switch`、`retarget`、`add --profile`、`profile`（割り当て）です。内部では常に正規名に解決して保存されます。
+
+重複の扱いは次のとおりです。
+
+- 同じ alias を複数のプロファイルが主張した場合、先に読み込んだ（config に先に書かれた）方が有効です。後から読み込んだプロファイルの、その alias だけが無効になります。プロファイル自体と他の alias は使えます。
+- alias がいずれかのプロファイル名と一致する場合は、プロファイル名が優先され、その alias は無効です。書かれた順序によります。
+alias の照合は大文字小文字・全角半角・濁点の合成/分解を区別しません（例: `mc`、`ＭＣ`、`ﾏｲｸﾗ`）。正規化後に重複する alias も後読み込み側だけ無効になります。
+
+- 無効になった alias は `validate-config` と `doctor` が警告し、bot 起動時にもログへ警告します。エラーにはなりません。
+
+alias は config から毎回解決されます。alias の追加・変更に `sync-config` は不要で、bot も `/allow` のたびに config を読み直すため再起動不要です。プロファイル定義そのもの（alias 含む）はサーバー側設定のみで、Discord からは変更できません。
+
+`rate_pps` の burst は値の 2 倍です。
+目安は、通常のゲームは数十 pps、64 tick シューターは 300〜500 程度です。
+
+注意点が 2 つあります。
+
+- `rate_pps` はサーバー側設定のみです。Discord からは変更できません。
+- DoS BAN の判定は `dosban_rate_pps`（既定 200 pps）で、`rate_pps` には追随しません。`rate_pps` を 500 にする場合は、`dosban_rate_pps` も合わせて上げてください。
+
+プロファイル定義そのものも Discord から変更できません。
+
+### `preset_file`
+
+ゲームカタログ JSON のパスです。見本 config には含まれていません。
+
+省略時の探索順は次のとおりです。
+
+1. `/etc/game-share/game-presets.json`
+2. 本体と同じディレクトリの `game-presets.json`
+
+相対パスは config ファイルのあるディレクトリ基準で解決されます。
+カレントディレクトリ基準ではありません。
+
+```json
+"preset_file": "my-presets.json"
+```
+
+### `dosban_ports`
+
+DoS BAN（`dosban_rate_pps`、既定 200 pps 超で 1 時間 BAN）の対象に追加する TCP ポートです。
+管理ポートや web ポートを守るための設定です。
+
+```json
+"dosban_ports": [22, 80, 443, 8765]
+```
+
+省略時、または空配列のときは、管理ポート一式が既定になります。
+
+```text
+22, 53, 80, 443, 3389, 5900, 8080, 8443
+```
+
+対象は TCP のみです。既存の他テーブルのルールを乗っ取るものではありません。
+game-share 管理テーブル内の判定にだけ使います。
+
+### `dosban_profile_ports`
+
+各プロファイルのポートへの DoS BAN を一律で有効・無効にする設定です。
+
+- `true`（既定）: プロファイルのポートも DoS BAN 対象
+- `false`: プロファイルのポートは対象外。`dosban_ports` 側は有効なまま
+
+```json
+"dosban_profile_ports": true
+```
+
+### `dosban_rate_pps`
+
+DoS BAN の判定レートです。送信元 IP ごとに、この pps を超えると 1 時間 BAN します。
+burst は設定値の 2 倍です。
+
+```json
+"dosban_rate_pps": 200
+```
+
+- 既定: `200`
+- 範囲: 1〜100000 の整数
+- サーバー側設定のみ。Discord からは変更できません
+- 変更後は `sync-config` で反映します
+
+## `discord`
+
+Discord bot と、ワンタイム URL 受け口の設定です。
+bot を使わない場合（Tailscale のみ、CLI allow のみ）は省略できます。
+
+### Discord から変更できるもの
+
+管理者（`admin_user_ids` 登録者）が `/gs-config` で変更できます。
+変更は config へ永続化されます。
+
+ただし次の場合は変更できません。
+
+- `locked` にそのキー名が列挙されている
+- `config_via_discord` が `false`
+
+| キー | コマンド |
+|---|---|
+| `voice_channel_ids` | `/gs-config voice-add` / `voice-remove` |
+| `allow_ttl` | `/gs-config ttl` |
+| `allowed_role_id` | `/gs-config role` |
+| `notify_channel_id` | `/gs-config notify-channel` |
+| `public_ip` | `/gs-config public-ip` |
+| `token_ttl` | `/gs-config token-ttl` |
+
+上記以外はすべてサーバー側設定のみです。
+`profiles` と `rate_pps` は、`locked` の指定がなくても常に Discord から変更できません。
+
+### 接続先と受け口
+
+| キー | 型 | 必須 | 既定 | 意味 |
+|---|---|---|---|---|
+| `public_base_url` | 文字列 | bot 使用時は必須 | なし | ワンタイム URL の基底。友人が開く公開 URL |
+| `public_ip` | 文字列または `null` | 任意 | `null` | 公開 DNAT の宛先制限 IP |
+| `http_bind` | 文字列 | 任意 | `"127.0.0.1"` | 受け口の bind アドレス |
+| `http_port` | 整数 | 任意 | `8765` | 受け口のポート |
+| `trust_forwarded_for` | 真偽値 | 任意 | `false` | プロキシ経由の実 IP 取得を信頼するか |
+| `client_ip_header` | 文字列 | 任意 | `"X-Forwarded-For"` | 実 IP を読むヘッダ名 |
+| `tls_cert` | 文字列または `null` | 任意 | `null` | HTTPS 直接待ち受け用の証明書パス |
+| `tls_key` | 文字列または `null` | 任意 | `null` | HTTPS 直接待ち受け用の秘密鍵パス |
+| `acme_challenge_dir` | 文字列または `null` | 任意 | `null` | Let's Encrypt HTTP-01 チャレンジ配信ディレクトリ |
+
+`public_base_url` の例:
+
+```json
+"public_base_url": "https://games.example.com"
+```
+
+発行される URL は次の形式です。
+
+```text
+https://games.example.com/<起動時ランダム値>/allow/<64文字ランダム>?token=<64文字ランダム>
+```
+
+パス prefix 付きの基底（`https://example.com/game` 等）は未対応です。
+ドメイン直下を前提にしてください。
+
+`public_ip` を設定すると、公開 DNAT はその IP 宛のパケットだけに制限されます。
+設定を推奨します。`/profiles` の接続先表示にも使われます。
+グローバル IPv4 を指定してください。見本の `203.0.113.10` は文書用アドレスなので、実 IP に変えてください。
+
+`http_bind` は既定でループバックのみです。リバースプロキシの背後に置く想定です。
+単体で待ち受ける場合は `"0.0.0.0"` にします。
+
+`trust_forwarded_for` が `true` のとき、実 IP は `client_ip_header` のヘッダから読みます。
+Cloudflare 経由なら `"CF-Connecting-IP"` を指定してください。
+汎用プロキシでは `X-Forwarded-For` の末尾ホップを使います。
+
+前提として、オリジンへ直接到達できるとヘッダ詐称が可能になります。
+オリジンはプロキシの IP レンジに制限するか、トンネル等で迂回を塞いでください。
+
+`trust_forwarded_for: true` のまま非ループバックに bind すると、起動時にエラーになります。
+
+`tls_cert` と `tls_key` の両方を設定すると、受け口が HTTPS で直接待ち受けます。
+片方だけでは有効になりません。証明書の更新後は bot の再起動が必要です。
+
+`acme_challenge_dir` を設定すると、`/.well-known/acme-challenge/` を配信します。
+certbot の webroot モードと組み合わせるための設定です。
+
+受け口は通常、発行済みトークンがある間だけ待ち受けます。
+`webhook_secret` を設定した場合は常駐します。
+
+### 期限
+
+| キー | 型 | 必須 | 既定 | 意味 |
+|---|---|---|---|---|
+| `token_ttl` | 整数（秒） | 任意 | `300` | ワンタイム URL の有効期間 |
+| `allow_ttl` | 文字列 | 任意 | `"1h"` | allow の有効期間と延長の単位 |
+| `max_allow_lifetime` | 文字列 | 任意 | `"24h"` | 延長の最大寿命 |
+
+`token_ttl` は 60〜3600 秒に丸められます。整数でない場合は 300 秒として扱われます。
+URL は 1 回限りで、償還に失敗した場合は消費されません。
+
+`allow_ttl` と `max_allow_lifetime` は期間文字列です。
+形式は数字と単位（`s`、`m`、`h`、`d`）で、範囲は 1 分から 30 日です。
+例: `"30m"`、`"1h"`、`"1d"`。
+
+allow は、在席・ボイス参加・実通信のいずれかがある間、5 分ごとに `allow_ttl` 分延長されます。
+ただし初回許可から `max_allow_lifetime` を過ぎると延長は止まります。再度 `/allow` が必要です。
+
+### 利用者と管理者の制限
+
+| キー | 型 | 必須 | 既定 | 意味 |
+|---|---|---|---|---|
+| `admin_user_ids` | 配列 | 任意 | `[]` | 管理者の Discord ユーザー ID |
+| `allowed_user_ids` | 配列 | 任意 | `[]` | `/allow` と webhook の利用許可ユーザー ID |
+| `allowed_role_id` | 整数または `null` | 任意 | `null` | `/allow` に必要なロール ID |
+| `allowed_channel_ids` | 配列 | 任意 | `[]` | `/allow` を使えるチャンネル ID |
+| `rate_limit` | オブジェクト | 任意 | 下記 | `/allow` と webhook の試行回数制限 |
+| `ignore_ips` | 文字列の配列 | 任意 | `[]` | BAN しない IP の一覧 |
+
+`admin_user_ids` が管理者判定の正です。Discord の管理者権限では判定しません。
+空の間は誰も管理者になれません。未登録者が設定コマンドを使うと、自分のユーザー ID が表示されるので、運用者がサーバー側で追加してください。
+このリストは Discord から変更できません。
+
+`allowed_user_ids` が空なら全員が `/allow` を使えます。
+ロール制限やチャンネル制限と併用できます。Discord から変更できません。
+
+`allowed_role_id` を設定すると、そのロールを持つユーザーだけが `/allow` を使えます。
+`null` で制限なしです。
+
+`allowed_channel_ids` にチャンネル ID を入れると、そのチャンネルでのみ `/allow` が使えます。
+空なら制限なしです。初期設定時にサーバー側で入れてください。Discord から変更できません。
+
+`rate_limit` の中身:
+
+| キー | 型 | 既定 | 意味 |
+|---|---|---|---|
+| `max` | 整数 | `5` | 窓内の最大試行回数 |
+| `window_seconds` | 整数 | `600` | 窓の長さ（秒） |
+
+```json
+"rate_limit": { "max": 5, "window_seconds": 600 }
+```
+
+ユーザー単位の制限です。Discord から変更できません。
+
+`ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
+bot 経由の BAN だけでなく、nft 側の未許可到達 BAN、DoS BAN、connlimit BAN からも除外されます。
+反映には bot 起動と `sync-config` が必要です。Discord から変更できません。
+
+```json
+"ignore_ips": ["198.51.100.20"]
+```
+
+### bot の動作
+
+| キー | 型 | 必須 | 既定 | 意味 |
+|---|---|---|---|---|
+| `profiles` | 文字列の配列 | 任意 | 全プロファイル | bot で `/allow` できるプロファイル名（alias も可、正規名に解決されます） |
+| `voice_channel_ids` | 整数の配列 | 任意 | `[]` | 在席判定に使うボイスチャンネル ID |
+| `notify_channel_id` | 整数または `null` | 任意 | `null` | 許可通知の送信先チャンネル ID |
+| `guild_id` | 整数または `null` | 任意 | `null` | コマンドを即時同期するサーバー ID |
+| `config_via_discord` | 真偽値 | 任意 | `true` | Discord からの設定変更を許可するか |
+| `locked` | 文字列の配列 | 任意 | `[]` | Discord から変更できないキー名の一覧 |
+| `webhook_secret` | 文字列または `null` | 任意 | `null` | 汎用 webhook の共有シークレット |
+| `token` | 文字列 | 任意 | なし | Discord bot トークン。環境変数が優先 |
+
+`profiles` を省略、または空にすると、トップレベルの `profiles` 全件が対象になります。
+プロファイル定義そのものではなく、bot で使える範囲の絞り込みです。
+要素には alias も書けます。内部では正規名に解決され、重複は取り除かれます。
+Discord から変更できません（`/gs-config profile-toggle` は常に拒否されます）。
+
+`/allow` でプロファイルを省略すると、そのアカウントが前回指定したプロファイルが自動で選ばれます。これは config ではなく bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存されます。成功した `/allow`（URL 発行）のたびに正規名で更新されます。webhook で `profile` を省略した場合も同じ前回プロファイルを使い、指定した場合は前回プロファイルを更新します。
+
+`voice_channel_ids` のボイスチャンネルに参加している間も、allow が延長されます。
+
+`notify_channel_id` を設定すると、許可されたユーザーと IP がそのチャンネルへ通知されます。
+
+`guild_id` を設定すると、スラッシュコマンドはそのサーバーへ即時同期されます。
+省略時はグローバル同期で、反映まで数分かかる場合があります。
+
+`config_via_discord: false` で、Discord からの設定変更をすべて禁止できます。
+日常設定もサーバー側のみになります。
+
+`locked` には変更を禁止したいキー名を列挙します。
+
+```json
+"locked": ["public_ip"]
+```
+
+`webhook_secret` を設定すると、汎用 webhook が有効になります。
+`POST /webhook` にヘッダ `X-Game-Share-Secret` と JSON `{"user":"...","profile":"..."}` を送ると、ワンタイム URL が返ります。`profile` は alias でもよく、省略時はその `user` の前回プロファイルを使います。応答には解決後の正規名 `profile` も含まれます。
+16 文字以上が必須です。シークレット保持者は任意の許可ユーザー名義で発行できる前提です。
+Discord から変更できません。
+
+`token` は見本 config には含まれていません。
+通常は環境変数 `DISCORD_TOKEN` で渡してください。両方ある場合は環境変数が優先されます。
+config に書く場合は権限 600 を厳守してください。
+
+## 反映タイミング
+
+設定によって反映のされ方が違います。
+
+| 対象 | 反映方法 |
+|---|---|
+| `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
+| `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時に再読込。bot 再起動不要 |
+| `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
+| `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
+| 上記以外の `discord.*` | bot 再起動 |
+| Discord コマンドで変更した値 | 即時反映され、config へ保存 |
+
+## 最小構成の例
+
+Tailscale のみで使う場合:
+
+```json
+{
+  "mode": "tailscale",
+  "default_target": "192.168.1.100",
+  "profiles": {
+    "Minecraft": { "preset": "minecraft-java" }
+  }
+}
+```
+
+公開ホストで Discord bot も使う場合:
+
+```json
+{
+  "mode": "both",
+  "default_target": "192.168.1.100",
+  "profiles": {
+    "Minecraft": { "preset": "minecraft-java", "rate_pps": 200 }
+  },
+  "discord": {
+    "public_base_url": "https://games.example.com",
+    "public_ip": "198.51.100.10",
+    "admin_user_ids": [123456789012345678],
+    "allowed_user_ids": [123456789012345678],
+    "locked": ["public_ip"]
+  },
+  "dosban_ports": [22, 80, 443, 8765],
+  "dosban_profile_ports": true,
+  "dosban_rate_pps": 200
+}
+```
+
+bot トークンは環境変数で渡します。
+
+```sh
+sudo DISCORD_TOKEN=... game-share bot
+```
