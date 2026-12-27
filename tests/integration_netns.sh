@@ -83,6 +83,7 @@ g.CONFIG = work / 'etc' / 'config.json'
 g.TS_IF = os.environ.get('GSIT_TS_IF', g.TS_IF)
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
 real = g.cmd_path
+g.self_command = lambda: [sys.executable, '-I', __file__, gs_path, str(work)]
 g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') else real(n)
 g.init_system = lambda: 'systemd'  # the systemctl stub above stands in for the timer
 try:
@@ -363,7 +364,11 @@ run_fail "A: mode=tailscale refuses a Tailscale target" "requires mode both or p
 echo '{"mode":"public"}' > "$WORK/etc/config.json"
 run_ok "A: add tcp/25565 -> B" gs add tcp 25565 100.64.0.2 --profile relay
 run_ok "A: add udp/30001 -> B" gs add udp 30001 100.64.0.2 --profile relay
-run_ok "A: allow the visitor" gs allow relay 9.9.9.10 --ttl 1h
+echo '{"mode":"public","profiles":{"relay":{"preset":"minecraft-java"}},"discord":{"allow_ttl":"1h","public_ip":"9.9.9.1"}}' > "$WORK/etc/config.json"
+helper() { echo "$1" | gs bot-helper; }
+run_ok "A: bot-helper allows the visitor" helper '{"op":"allow","profile":"relay","ip":"9.9.9.10"}'
+run_ok "A: bot-helper renews" helper '{"op":"renew","profile":"relay","ip":"9.9.9.10"}'
+run_fail "A: bot-helper refuses other commands" "unknown operation" helper '{"op":"suspend"}'
 expect "B not forwarding yet" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 0)" "TIMEOUT"
 run_ok "B: add tcp/25565 -> game server" gsb add tcp 25565 192.168.88.10 --profile relay
 run_ok "B: add udp/30001 -> game server udp/2456" gsb add udp 30001 192.168.88.10 2456 --profile relay
@@ -371,6 +376,7 @@ expect "TCP crosses both hosts" "$(wprobe tcp 9.9.9.1 25565 9.9.9.10 0)" "gameb:
 expect "UDP crosses both hosts" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "gameb:192.168.88.1"
 expect "UDP with equal source and game port" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 30001)" "gameb:192.168.88.1"
 expect "bulk TCP across MTU 1280" "$(ip netns exec "$W" timeout 20 python3 -I "$WORK/net.py" bulk 9.9.9.1 25565 9.9.9.10)" "bulk=200000"
+expect "A: bot-helper reports game traffic" "$(helper '{"op":"counters"}')" '*"9.9.9.10", "tcp", 25565*'
 expect "A: kernel matches" "$(kernel_line)" "*matching revision*"
 expect "B: kernel matches" "$(gsb list 2>&1 | grep '^Kernel')" "*matching revision*"
 expect "visitor without allow is stopped at A" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
@@ -379,8 +385,9 @@ run_ok "B: off" gsb off --profile relay
 expect "B off cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
 run_ok "B: on" gsb on --profile relay
 expect "B on restores it" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "gameb:*"
-run_ok "A: unallow" gs unallow relay 9.9.9.10
-expect "A unallow cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
+run_ok "A: bot-helper revokes" helper '{"op":"revoke","profile":"relay","ip":"9.9.9.10"}'
+expect "revoked visitor is banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.10*"
+expect "A revoke cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
 run_ok "A: del relay" gs del --profile relay --yes
 run_ok "A: unreserve tcp 25565" gs unreserve tcp 25565 --yes
 run_ok "A: unreserve udp 30001" gs unreserve udp 30001 --yes

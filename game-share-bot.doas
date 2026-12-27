@@ -1,0 +1,2 @@
+# Append to /etc/doas.conf (or /etc/doas.d/game-share-bot.conf) if sudo is not used.
+permit nopass game-share-bot as root cmd /usr/local/sbin/game-share args bot-helper

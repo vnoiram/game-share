@@ -1287,8 +1287,10 @@ class BotHttpTests(unittest.TestCase):
   d.Intents=MagicMock()
   calls=[]
   def fake_run(argv,**kw):
-   calls.append(argv[3:]); time.sleep(0.2 if 'allow' in argv else 0)
-   return types.SimpleNamespace(returncode=allow_rc if 'allow' in argv else 0,stdout='',stderr='')
+   # The bot may start nothing but its helper.
+   self.assertEqual(argv,['HELPER']); req=json.loads(kw['input']); calls.append(req)
+   time.sleep(0.2 if req['op']=='allow' else 0)
+   return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout='',stderr='')
   def invoke(name,**kw):
    sent=[]
    async def send(text,**_): sent.append(text)
@@ -1302,8 +1304,11 @@ class BotHttpTests(unittest.TestCase):
     {'public_base_url':f'http://127.0.0.1:{port}','http_port':port,'token':'t','admin_user_ids':[7]},**disc)}))
    client=MagicMock(); d.Client=lambda **k: client
    client.run.side_effect=lambda token: body(invoke,calls,cfg)
-   with patch.dict(sys.modules,{'discord':d}),patch.object(g,'DIR',Path(tmp)/'state'),patch.object(g.subprocess,'run',fake_run):
+   with patch.dict(sys.modules,{'discord':d}),patch.object(g,'DIR',Path(tmp)/'root-only'),patch.object(g,'BOT_DIR',Path(tmp)),\
+        patch.object(g,'helper_command',lambda: ['HELPER']),patch.object(g.subprocess,'run',fake_run):
     g.run_bot(cfg)
+   self.assertFalse((Path(tmp)/'root-only').exists())  # never touches root's state
+   self.assertEqual((Path(tmp)/'bot-tokens.json').stat().st_mode&0o777,0o600)
    client.run.assert_called_once()
  @staticmethod
  def get(url,ip='8.8.8.8'):
@@ -1316,15 +1321,14 @@ class BotHttpTests(unittest.TestCase):
    url=invoke('allow',profile='MC').split(': ',1)[1]
    with ThreadPoolExecutor(4) as pool: codes=sorted(pool.map(self.get,[url]*4))
    self.assertEqual(codes,[200,403,403,403])
-   self.assertEqual(sum(c[0]=='allow' for c in calls),1)
-   self.assertIn('8.8.8.8',calls[0])
-   self.assertIn('1件',invoke('unallow')); self.assertIn(['unallow','MC','8.8.8.8'],calls)
+   self.assertEqual([c for c in calls if c['op']=='allow'],[{'op':'allow','profile':'MC','ip':'8.8.8.8'}])
+   self.assertIn('1件',invoke('unallow')); self.assertIn({'op':'revoke','profile':'MC','ip':'8.8.8.8'},calls)
   self.run_bot(body,trust_forwarded_for=True)
  def test_failed_redeem_keeps_link(self):
   def body(invoke,calls,cfg):
    url=invoke('allow',profile='MC').split(': ',1)[1]
    self.assertEqual([self.get(url),self.get(url)],[403,403])
-   self.assertEqual(sum(c[0]=='allow' for c in calls),2)
+   self.assertEqual(sum(c['op']=='allow' for c in calls),2)
   self.run_bot(body,allow_rc=1)
  def test_rate_limit_is_per_visitor_behind_proxy(self):
   def body(invoke,calls,cfg):
@@ -1339,6 +1343,69 @@ class BotHttpTests(unittest.TestCase):
    data=json.loads(cfg.read_text()); del data['discord']['admin_user_ids']; cfg.write_text(json.dumps(data))
    self.assertIn('管理者ではありません',invoke('show'))
   self.run_bot(body,webhook_secret='s'*16)
+ def test_settings_are_saved_through_helper(self):
+  def body(invoke,calls,cfg):
+   before=cfg.read_text()
+   self.assertEqual(invoke('ttl',value='30m'),'allow_ttl = 30m')
+   self.assertEqual(calls,[{'op':'config-set','key':'allow_ttl','value':'30m'}])
+   self.assertEqual(cfg.read_text(),before)
+   self.assertIn('固定',invoke('token-ttl',seconds=60)); self.assertEqual(len(calls),1)
+  self.run_bot(body,locked=['token_ttl'])
+
+
+class BotHelperTests(unittest.TestCase):
+ """Root side: whatever a compromised bot sends, the config decides."""
+ def call(self,req,disc=None,state=None,**top):
+  calls=[]
+  def fake(argv,**kw):
+   calls.append(argv[1:] if argv[0]=='SELF' else argv)
+   return subprocess.CompletedProcess(argv,0,'','')
+  with tempfile.TemporaryDirectory() as d:
+   d=Path(d); cfg=d/'config.json'
+   cfg.write_text(json.dumps(dict({'preset_file':'x.json','profiles':{'MC':{'preset':'p'},'Other':{'preset':'p'}},
+    'discord':dict({'profiles':['MC'],'allow_ttl':'30m','public_ip':'9.9.9.9'},**(disc or {}))},**top)))
+   cfg.chmod(0o640)
+   (d/'rules.json').write_text(json.dumps(state or {'next_id':1,'rules':[],'reserved':[]}))
+   g.BAN_HISTORY.clear(); g.IGNORE_IPS.clear()
+   try:
+    with patch.object(g,'DIR',d),patch.object(g,'DB',d/'rules.json'),patch.object(g,'self_command',lambda:['SELF']),\
+         patch.object(g.subprocess,'run',fake):
+     rc=g.bot_helper(cfg,(req if isinstance(req,str) else json.dumps(req)).encode())
+   finally: g.BAN_HISTORY.clear(); g.IGNORE_IPS.clear()
+   self.mode=cfg.stat().st_mode&0o777
+   return rc,calls,json.loads(cfg.read_text())
+ def allowed(self,issued):
+  return {'next_id':1,'rules':[],'reserved':[],'allows':[{'profile':'MC','ip':'8.8.8.8','issued':issued,'expires':9999999999}]}
+ def test_allow_policy_comes_from_config(self):
+  _,calls,_=self.call({'op':'allow','profile':'MC','ip':'8.8.8.8','ttl':'30d','daddr':'1.1.1.1'})
+  self.assertEqual(calls,[['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9']])
+ def test_rejects_everything_else(self):
+  for req in ('','[]','{','null','['*4000,{'op':'suspend'},{'op':['on']},{'op':'del','profile':'MC'},{'op':'allow','profile':'Other','ip':'8.8.8.8'},
+              {'op':'allow','profile':'MC','ip':'--renew'},{'op':'allow','profile':'MC'},{'op':'on','profile':'--help'},{'op':'off','profile':['MC']},
+              {'op':'renew','profile':'MC','ip':'8.8.8.8'},{'op':'config-set','key':'admin_user_ids','value':[1]},
+              {'op':'config-set','key':'webhook_secret','value':'x'*16},{'op':'config-set','key':['a'],'value':1},
+              {'op':'config-set','key':'allow_ttl','value':'99d'},{'op':'config-set','key':'public_ip','value':'10.0.0.1'},
+              {'op':'config-set','key':'voice_channel_ids','value':['x']},{'op':'config-set','key':'token_ttl','value':True}):
+   with self.subTest(req), self.assertRaises(ValueError): self.call(req)
+  for disc in ({'locked':['allow_ttl']},{'config_via_discord':False}):
+   with self.assertRaisesRegex(ValueError,'locked'): self.call({'op':'config-set','key':'allow_ttl','value':'1h'},disc)
+  with self.assertRaises(ValueError): self.call({'op':'allow','profile':'MC','ip':'8.8.8.8'},mode='tailscale')
+ def test_renewal_lifetime_enforced(self):
+  now=int(time.time()); req={'op':'renew','profile':'MC','ip':'8.8.8.8'}
+  self.assertEqual(self.call(req,state=self.allowed(now-60))[1][0][-1],'--renew')
+  with self.assertRaisesRegex(ValueError,'lifetime'): self.call(req,state=self.allowed(now-90000))
+ def test_revoke_bans_only_current_allow_holders(self):
+  req={'op':'revoke','profile':'MC','ip':'8.8.8.8'}
+  self.assertEqual(self.call(req)[1],[])
+  _,calls,_=self.call(req,state=self.allowed(1))
+  self.assertEqual(calls[0],['unallow','MC','8.8.8.8']); self.assertEqual(calls[-1],['sync-bans']); self.assertEqual(len(calls),3)
+  self.assertEqual(len(self.call(req,{'ignore_ips':['8.8.8.8']},self.allowed(1))[1]),2)
+ def test_config_set_preserves_file(self):
+  _,_,saved=self.call({'op':'config-set','key':'allow_ttl','value':'2h'})
+  self.assertEqual(saved['discord']['allow_ttl'],'2h'); self.assertEqual(saved['preset_file'],'x.json'); self.assertEqual(self.mode,0o640)
+ def test_bot_refuses_root_and_helper_requires_it(self):
+  with patch.object(sys,'argv',['game-share','bot']), self.assertRaisesRegex(RuntimeError,'must not run as root'): g.main()
+  with patch.object(sys,'argv',['game-share','bot-helper']),patch.object(g.os,'geteuid',lambda:1000), self.assertRaisesRegex(RuntimeError,'sudo'): g.main()
 
 
 if __name__=='__main__': unittest.main()

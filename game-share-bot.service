@@ -1,0 +1,28 @@
+[Unit]
+Description=game-share Discord bot (unprivileged)
+After=network-online.target game-share-expire.service
+Wants=network-online.target
+
+[Service]
+User=game-share-bot
+Group=game-share-bot
+# DISCORD_TOKEN=... ; root-owned, mode 600 (systemd reads it, not the bot)
+EnvironmentFile=/etc/game-share/bot.env
+# With discord.py in a virtualenv, prefix this with its python:
+#   ExecStart=/opt/game-share-bot/bin/python /usr/local/sbin/game-share bot
+ExecStart=/usr/local/sbin/game-share bot
+Restart=on-failure
+RestartSec=10
+StateDirectory=game-share-bot
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+# The root helper started via sudo inherits this sandbox. Do not set
+# NoNewPrivileges, or options implying it: sudo would stop working. A
+# CapabilityBoundingSet would likewise strip the helper.
+ProtectSystem=full
+ReadWritePaths=/etc/game-share
+
+[Install]
+WantedBy=multi-user.target

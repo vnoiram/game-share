@@ -22,6 +22,8 @@ from pathlib import Path
 
 DIR = Path('/var/lib/game-share')
 DB = DIR / 'rules.json'
+# The bot runs unprivileged and keeps its own state apart from root's.
+BOT_DIR = Path('/var/lib/game-share-bot')
 TABLE = 'game_share_managed'
 TS_IF = 'tailscale0'
 CONFIG = Path('/etc/game-share/config.json')
@@ -2037,13 +2039,127 @@ def http_client_ip(headers, peer, trust_proxy, header=None):
     return (headers.get(header or 'X-Forwarded-For') or '').split(',')[-1].strip() or peer
 
 
-def write_private(path, text, mode=0o600):
-    # Atomic replace; the temporary file is never readable by others.
+def write_private(path, text, like=None):
+    # Atomic replace; the temporary file is never readable by others. With
+    # `like` (a stat result) the owner, group and mode are carried over.
     tmp = path.with_suffix('.tmp')
     with os.fdopen(os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o600), 'w') as f:
-        os.fchmod(f.fileno(), mode)
+        if like is not None:
+            os.fchown(f.fileno(), like.st_uid, like.st_gid)
+            os.fchmod(f.fileno(), like.st_mode & 0o777)
         f.write(text)
     tmp.replace(path)
+
+
+def discord_profiles(config):
+    """Profiles usable from Discord; an empty list means all of them."""
+    return resolve_allowed_profiles((config.get('discord') or {}).get('profiles')
+                                    or list(config.get('profiles', {})), config)
+
+
+def _snowflake(v):
+    return type(v) is int and 0 < v < 2**64
+
+def _is_duration(v):
+    try: return bool(isinstance(v, str) and duration(v))
+    except argparse.ArgumentTypeError: return False
+
+# The only config keys the bot can change, with the values it may write.
+DISCORD_SETTABLE = {
+    'voice_channel_ids': lambda v: isinstance(v, list) and len(v) <= 100 and all(map(_snowflake, v)),
+    'allow_ttl': _is_duration,
+    'allowed_role_id': lambda v: v is None or _snowflake(v),
+    'notify_channel_id': lambda v: v is None or _snowflake(v),
+    'public_ip': lambda v: isinstance(v, str) and _valid_ipv4(v) and ipaddress.IPv4Address(v).is_global,
+    'token_ttl': lambda v: type(v) is int and 60 <= v <= 3600,
+}
+
+
+def discord_locked(disc, key):
+    return (key not in DISCORD_SETTABLE or disc.get('config_via_discord', True) is False
+            or key in (disc.get('locked') or []))
+
+
+def helper_command():
+    # sudoers/doas permit exactly this command line; the request goes via
+    # stdin, so no argument wildcards are needed.
+    tool = 'sudo' if cmd_exists('sudo') else 'doas'
+    return [cmd_path(tool), '-n', executable_path(), 'bot-helper']
+
+
+def self_command():
+    return [sys.executable, '-I', str(Path(__file__).resolve())]
+
+
+def bot_helper(config_path, raw):
+    """Root side of the bot. The caller is untrusted: it picks an operation,
+    while TTLs, destination IP, lifetime and permissions come from the config."""
+    try: req = json.loads(raw)
+    except (ValueError, RecursionError): raise ValueError('bot-helper: invalid request') from None
+    if not isinstance(req, dict): raise ValueError('bot-helper: invalid request')
+    op = req.get('op')
+    config = read_config(config_path, required=True)
+    disc = config.get('discord') or {}
+
+    def cli(*argv):
+        r = subprocess.run(self_command()+list(argv), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=60, check=False)
+        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
+        return r.returncode
+    def profile_arg():
+        name = req.get('profile')
+        # A leading dash would be read as an option by the CLI.
+        if not clean_text(name, 80) or name.startswith('-'): raise ValueError('bot-helper: invalid profile')
+        return name
+    def ip_arg():
+        if not isinstance(req.get('ip'), str) or not _valid_ipv4(req['ip']): raise ValueError('bot-helper: invalid ip')
+        return req['ip']
+    def live_allow(name, ip):
+        return next((a for a in live_allows(load()) if a['profile']==name and a['ip']==ip), None)
+
+    if op in ('allows','profiles','list','doctor','sync-bans'):
+        return cli(op)
+    if op == 'counters':
+        print(json.dumps([[*k, n] for k, n in allow_counters(inspect()).items()])); return 0
+    if op in ('on','off'):
+        return cli(op, '--profile', profile_arg())
+    if op in ('allow','renew'):
+        name, ip = profile_arg(), ip_arg()
+        if (config.get('mode') or 'both') == 'tailscale': raise ValueError('mode=tailscale: public allow is disabled')
+        if name not in discord_profiles(config): raise ValueError('bot-helper: profile is not enabled for Discord')
+        argv = ['allow', name, ip, '--ttl', disc.get('allow_ttl') or '1h']
+        if disc.get('public_ip'): argv += ['--daddr', disc['public_ip']]
+        if op == 'renew':
+            current = live_allow(name, ip)
+            if current is None: raise ValueError('No live allow to renew')
+            if int(time.time()) - current.get('issued', 0) >= duration(disc.get('max_allow_lifetime') or '24h'):
+                raise ValueError('Maximum allow lifetime reached')
+            argv.append('--renew')
+        return cli(*argv)
+    if op == 'unallow':
+        return cli('unallow', profile_arg(), ip_arg())
+    if op == 'revoke':
+        # Only an address holding an allow can be banned this way, so the
+        # bot cannot be used to ban arbitrary hosts.
+        name, ip = profile_arg(), ip_arg()
+        if live_allow(name, ip) is None: return 0
+        rc = cli('unallow', name, ip)
+        IGNORE_IPS.update(disc.get('ignore_ips') or [])
+        with (DIR/'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX); ban_ip(ip)
+        return cli('sync-bans') or rc
+    if op == 'config-set':
+        key, value = req.get('key'), req.get('value')
+        if not isinstance(key, str) or discord_locked(disc, key): raise ValueError('bot-helper: this setting is locked')
+        if not DISCORD_SETTABLE[key](value): raise ValueError(f'bot-helper: invalid value for {key}')
+        DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (DIR/'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            full = read_json(config_path)  # raw: keep a relative preset_file as written
+            full.setdefault('discord', {})[key] = value
+            write_private(config_path, json.dumps(full, indent=2, ensure_ascii=False)+'\n', config_path.stat())
+        return 0
+    raise ValueError('bot-helper: unknown operation')
 
 
 def run_bot(config_path):
@@ -2060,42 +2176,29 @@ def run_bot(config_path):
         raise RuntimeError('discord.py is required for the bot: pip install discord.py') from None
     config = read_config(config_path, required=True)
     cfg = config.get('discord') or {}
-    IGNORE_IPS.update(cfg.get('ignore_ips') or [])
     if not cfg.get('public_base_url'):
         raise ValueError('config discord.public_base_url is required')
     for warning in profile_alias_map(config)[1]:
         print('WARNING: '+warning, file=sys.stderr)
-    def allowed_profiles(fresh=None):
-        # discord.profiles entries may be names or aliases; the bot
-        # always works with canonical profile names internally.
-        fresh = config if fresh is None else fresh
-        disc = fresh.get('discord') or {}
-        # Empty/omitted discord.profiles means all profiles; only fall
-        # back to the startup cfg when fresh config could not be read.
-        raw = (disc.get('profiles')
-               or (cfg.get('profiles') if not disc else None)
-               or list(fresh.get('profiles', {})))
-        return resolve_allowed_profiles(raw, fresh)
-    profiles = allowed_profiles()
-    token_file = DIR / 'bot-tokens.json'
+    def allowed_profiles(fresh):
+        # Fall back to the startup config when the fresh one was unreadable.
+        return discord_profiles(fresh or config)
+    token_file = BOT_DIR / 'bot-tokens.json'
     state_lock = threading.RLock()
     server_lock = threading.RLock()
     def load_tokens():
         try: return json.loads(token_file.read_text())
         except (OSError, ValueError): return {}
-    def save_tokens(t=None):
-        DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def save_tokens():
         # Called from HTTP threads and the Discord loop alike.
         with state_lock:
             for h, entry in list(tokens.items()):
                 if entry['expires'] <= int(time.time()): tokens.pop(h, None)
             write_private(token_file, json.dumps(
                 {'tokens': dict(tokens), 'granted': {f'{u}:{p}': ip for (u,p),ip in dict(granted).items()},
-                 'ban_history': dict(BAN_HISTORY), 'startup_seg': startup_seg,
+                 'startup_seg': startup_seg,
                  'last_profile': dict(last_profiles)}))
     saved = load_tokens()
-    if isinstance(saved, dict) and isinstance(saved.get('ban_history'), dict):
-        BAN_HISTORY.update({k:int(v) for k,v in saved['ban_history'].items() if str(v).isdigit()})
     tokens = saved.get('tokens', saved) if isinstance(saved, dict) else {}
     granted = {tuple(k.split(':',1)): v for k,v in saved.get('granted',{}).items()
                if isinstance(v, dict) and ':' in k} if isinstance(saved, dict) else {}
@@ -2105,12 +2208,16 @@ def run_bot(config_path):
     # First startup only: generate and persist; later startups reuse it.
     startup_seg, _seg_created = load_or_create_startup_seg(saved)
     if _seg_created: save_tokens()
-    exe = executable_path()
-    def cli(*argv):
-        return subprocess.run([exe, '--config', str(config_path), *argv], capture_output=True, text=True, timeout=60, check=False)
-    def try_cli(*argv):
-        try: return cli(*argv).returncode == 0
-        except (OSError, subprocess.SubprocessError): return False
+    def helper(op, **req):
+        # Everything privileged goes through bot-helper.
+        return subprocess.run(helper_command(), input=json.dumps(dict(req, op=op)),
+                              capture_output=True, text=True, timeout=200, check=False)
+    def try_helper(op, **req):
+        try: r = helper(op, **req)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f'WARNING: bot-helper {op}: {e}', file=sys.stderr); return False
+        if r.returncode: print(f'WARNING: bot-helper {op}: {r.stderr.strip()[-300:]}', file=sys.stderr)
+        return r.returncode == 0
     intents = discord.Intents.default(); intents.presences = True; intents.members = True
     client = discord.Client(intents=intents)
     tree = app_commands.CommandTree(client)
@@ -2156,15 +2263,12 @@ def run_bot(config_path):
             if t is None:
                 self.send_response(403); self.end_headers(); return
             client_ip = self.client_ip()
-            argv = ['allow', t['profile'], client_ip, '--ttl', cfg.get('allow_ttl', '1h')]
-            if cfg.get('public_ip'): argv += ['--daddr', cfg['public_ip']]
-            try: ok = cli(*argv).returncode == 0
-            except (OSError, subprocess.SubprocessError): ok = False
+            ok = try_helper('allow', profile=t['profile'], ip=client_ip)
             if ok:
                 old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
                 granted[(t['user'], t['profile'])] = {'ip': client_ip, 'issued': int(time.time()), 'expires': int(time.time()) + duration(cfg.get('allow_ttl','1h'))}
                 save_tokens()
-                if old_ip and not try_cli('unallow', t['profile'], old_ip):
+                if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
                     notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
                 notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました")
             else:
@@ -2311,26 +2415,18 @@ def run_bot(config_path):
     # Server-side lock: settings named in discord.locked (or all of them
     # when discord.config_via_discord is false) cannot be changed from
     # Discord, only by editing the server config.
-    def locked(key):
-        if key in ('profiles','rate_pps'): return True  # server-side only
-        return (cfg.get('config_via_discord', True) is False
-                or key in (cfg.get('locked') or []))
+    def locked(key): return discord_locked(cfg, key)
     async def refuse_locked(interaction, key):
         if locked(key):
             await interaction.response.send_message(
                 f'{key} はサーバー側configで固定されています', ephemeral=True)
             return True
         return False
-    def save_cfg(key=None):
-        # Merge into the current on-disk config so server-side edits
-        # (admin_user_ids, locked, token) are never rolled back.
-        read_config(config_path, required=True)  # validate first
-        full = read_json(config_path)  # raw: keep a relative preset_file as written
-        disc = full.setdefault('discord', {})
-        if key is None: disc.update(cfg)
-        else: disc[key] = cfg.get(key)
-        write_private(config_path, json.dumps(full, indent=2, ensure_ascii=False) + '\n',
-                      config_path.stat().st_mode & 0o777)
+    async def set_cfg(interaction, key, value, message):
+        await interaction.response.defer(ephemeral=True)
+        if await asyncio.to_thread(try_helper, 'config-set', key=key, value=value): cfg[key] = value
+        else: message = f'{key} を保存できませんでした（サーバー側のログを確認してください）'
+        await interaction.followup.send(message, ephemeral=True)
     # Admin authority comes from the server-side config, not Discord
     # permissions alone: discord.admin_user_ids (set only on the server,
     # never changeable from Discord) is the allowlist. When it is empty,
@@ -2351,17 +2447,15 @@ def run_bot(config_path):
     async def voice_add(interaction, channel: discord.VoiceChannel):
         if not await require_admin(interaction): return
         if await refuse_locked(interaction, 'voice_channel_ids'): return
-        ids = cfg.setdefault('voice_channel_ids', [])
-        if channel.id not in ids: ids.append(channel.id); save_cfg('voice_channel_ids')
-        await interaction.response.send_message(f'追加: {channel.name}', ephemeral=True)
+        ids = [x for x in cfg.get('voice_channel_ids') or [] if x != channel.id]
+        await set_cfg(interaction, 'voice_channel_ids', ids + [channel.id], f'追加: {channel.name}')
     @config_group.command(name='voice-remove', description='在席判定ボイスチャンネルを削除')
     @admin
     async def voice_remove(interaction, channel: discord.VoiceChannel):
         if not await require_admin(interaction): return
         if await refuse_locked(interaction, 'voice_channel_ids'): return
-        ids = cfg.setdefault('voice_channel_ids', [])
-        if channel.id in ids: ids.remove(channel.id); save_cfg('voice_channel_ids')
-        await interaction.response.send_message(f'削除: {channel.name}', ephemeral=True)
+        ids = [x for x in cfg.get('voice_channel_ids') or [] if x != channel.id]
+        await set_cfg(interaction, 'voice_channel_ids', ids, f'削除: {channel.name}')
     @config_group.command(name='ttl', description='allow TTLを設定（例 1h, 30m）')
     @admin
     async def ttl_cmd(interaction, value: str):
@@ -2370,22 +2464,12 @@ def run_bot(config_path):
         try: duration(value)
         except Exception:
             await interaction.response.send_message('形式は 30m / 1h / 1d', ephemeral=True); return
-        cfg['allow_ttl'] = value; save_cfg('allow_ttl')
-        await interaction.response.send_message(f'allow_ttl = {value}', ephemeral=True)
+        await set_cfg(interaction, 'allow_ttl', value, f'allow_ttl = {value}')
     @config_group.command(name='profile-toggle', description='botで使えるプロファイルを切替')
     @admin
     async def profile_toggle(interaction, profile: str):
         if not await require_admin(interaction): return
-        if await refuse_locked(interaction, 'profiles'): return
-        profile = resolve_profile_name(
-            profile, read_config(config_path, required=False))
-        current = cfg.setdefault('profiles', list(profiles))
-        current[:] = [resolve_profile_name(x, read_config(config_path, required=False))
-                      for x in current]
-        if profile in current: current.remove(profile)
-        else: current.append(profile)
-        profiles[:] = current; save_cfg('profiles')
-        await interaction.response.send_message('有効: ' + ', '.join(current), ephemeral=True)
+        await refuse_locked(interaction, 'profiles')  # server-side only, always
     @config_group.command(name='show', description='現在のbot設定を表示')
     @admin
     async def show_cmd(interaction):
@@ -2398,16 +2482,14 @@ def run_bot(config_path):
     async def role_cmd(interaction, role: discord.Role = None, clear: bool = False):
         if not await require_admin(interaction): return
         if await refuse_locked(interaction, 'allowed_role_id'): return
-        cfg['allowed_role_id'] = None if clear else (role.id if role else cfg.get('allowed_role_id'))
-        save_cfg('allowed_role_id')
-        await interaction.response.send_message(f"allowed_role_id = {cfg['allowed_role_id']}", ephemeral=True)
+        value = None if clear else (role.id if role else cfg.get('allowed_role_id'))
+        await set_cfg(interaction, 'allowed_role_id', value, f'allowed_role_id = {value}')
     @config_group.command(name='notify-channel', description='許可通知チャンネルを設定')
     @admin
     async def notify_cmd(interaction, channel: discord.TextChannel):
         if not await require_admin(interaction): return
         if await refuse_locked(interaction, 'notify_channel_id'): return
-        cfg['notify_channel_id'] = channel.id; save_cfg('notify_channel_id')
-        await interaction.response.send_message(f'通知先: {channel.name}', ephemeral=True)
+        await set_cfg(interaction, 'notify_channel_id', channel.id, f'通知先: {channel.name}')
     @config_group.command(name='public-ip', description='公開DNATの宛先制限IPを設定')
     @admin
     async def public_ip_cmd(interaction, ip: str):
@@ -2418,8 +2500,7 @@ def run_bot(config_path):
             if not addr.is_global: raise ValueError
         except ValueError:
             await interaction.response.send_message('グローバルIPv4を指定してください', ephemeral=True); return
-        cfg['public_ip'] = str(addr); save_cfg('public_ip')
-        await interaction.response.send_message(f"public_ip = {addr}", ephemeral=True)
+        await set_cfg(interaction, 'public_ip', str(addr), f'public_ip = {addr}')
     @config_group.command(name='token-ttl', description='ワンタイムURLの有効秒数')
     @admin
     async def token_ttl_cmd(interaction, seconds: int):
@@ -2427,18 +2508,14 @@ def run_bot(config_path):
         if await refuse_locked(interaction, 'token_ttl'): return
         if not 60 <= seconds <= 3600:
             await interaction.response.send_message('60〜3600秒', ephemeral=True); return
-        cfg['token_ttl'] = seconds; save_cfg('token_ttl')
-        await interaction.response.send_message(f'token_ttl = {seconds}s', ephemeral=True)
+        await set_cfg(interaction, 'token_ttl', seconds, f'token_ttl = {seconds}s')
     tree.add_command(config_group)
     async def revoke_user(uid):
         done = failed = 0
         for (user, profile), g in list(granted.items()):
             if user != uid: continue
             ip = g['ip'] if isinstance(g, dict) else g
-            ok = await asyncio.to_thread(try_cli, 'unallow', profile, ip)
-            await asyncio.to_thread(ban_ip, ip)
-            await asyncio.to_thread(try_cli, 'sync-bans')
-            if ok: granted.pop((user, profile), None); done += 1
+            if await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip): granted.pop((user, profile), None); done += 1
             else: failed += 1
         save_tokens()
         return f'{done}件取り消しました' + (f'（{failed}件は失敗。サーバー側で確認してください）' if failed else '')
@@ -2449,8 +2526,8 @@ def run_bot(config_path):
         if not await require_admin(interaction): return
         await interaction.response.defer(ephemeral=True)
         out = []
-        for argv in (['doctor'], ['allows'], ['list']):
-            r = await asyncio.to_thread(cli, *argv)
+        for op in ('doctor', 'allows', 'list'):
+            r = await asyncio.to_thread(helper, op)
             out.append((r.stdout + r.stderr).strip()[-600:])
         await interaction.followup.send('```\n' + '\n---\n'.join(out) + '\n```', ephemeral=True)
     @gs_group.command(name='profile-on', description='プロファイルをON')
@@ -2459,7 +2536,7 @@ def run_bot(config_path):
         if not await require_admin(interaction): return
         profile = resolve_profile_name(profile, read_config(config_path, required=False))
         await interaction.response.defer(ephemeral=True)
-        r = await asyncio.to_thread(cli, 'on', '--profile', profile)
+        r = await asyncio.to_thread(helper, 'on', profile=profile)
         await interaction.followup.send(
             'ON' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
     @gs_group.command(name='profile-off', description='プロファイルをOFF')
@@ -2468,7 +2545,7 @@ def run_bot(config_path):
         if not await require_admin(interaction): return
         profile = resolve_profile_name(profile, read_config(config_path, required=False))
         await interaction.response.defer(ephemeral=True)
-        r = await asyncio.to_thread(cli, 'off', '--profile', profile)
+        r = await asyncio.to_thread(helper, 'off', profile=profile)
         await interaction.followup.send(
             'OFF' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
     @gs_group.command(name='revoke', description='指定ユーザーの許可を取り消す')
@@ -2481,7 +2558,7 @@ def run_bot(config_path):
     @tree.command(name='profiles', description='プロファイル一覧と接続先を表示')
     async def profiles_cmd(interaction):
         await interaction.response.defer(ephemeral=True)
-        out = await asyncio.to_thread(cli, 'list')
+        out = await asyncio.to_thread(helper, 'list')
         addr = cfg.get('public_ip') or '(公開IP未設定)'
         rows = []
         for l in out.stdout.splitlines():
@@ -2528,29 +2605,24 @@ def run_bot(config_path):
                         if m.voice and m.voice.channel and m.voice.channel.id in voice_ids}
             active_ips = set()
             try:
-                out = await asyncio.to_thread(
-                    subprocess.run, ['nft','-j','list','table','ip',TABLE],
-                    capture_output=True, text=True, timeout=30, check=False)
-                counters = allow_counters(json.loads(out.stdout)['nftables'])
+                out = await asyncio.to_thread(helper, 'counters')
+                counters = {tuple(row[:3]): row[3] for row in json.loads(out.stdout)}
                 active_ips = active_sources(prev_counters, counters)
                 prev_counters.clear(); prev_counters.update(counters)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
-            await asyncio.to_thread(cli, 'sync-bans')
-            # Pick up manual unban / nft-ban history from disk so a
-            # stale in-memory count cannot re-permanent-ban an IP.
-            BAN_HISTORY.clear(); BAN_HISTORY.update(load_ban_state()['history'])
+            await asyncio.to_thread(try_helper, 'sync-bans')
             live_allow_pairs = None
             # Snapshot first: a link redeemed after "allows" ran is not stale.
             grants = list(granted.items())
             try:
-                res = await asyncio.to_thread(cli, 'allows')
+                res = await asyncio.to_thread(helper, 'allows')
                 if res.returncode == 0: live_allow_pairs = parse_allow_pairs(res.stdout)
             except (OSError, subprocess.SubprocessError):
                 live_allow_pairs = None
             enabled_profiles = None
             try:
-                res = await asyncio.to_thread(cli, 'profiles')
+                res = await asyncio.to_thread(helper, 'profiles')
                 if res.returncode == 0:
                     enabled_profiles = parse_enabled_profiles(res.stdout)
             except (OSError, subprocess.SubprocessError):
@@ -2570,9 +2642,7 @@ def run_bot(config_path):
                 if not should_renew_granted(profile, enabled_profiles):
                     continue  # profile OFF (DORMANT): do not extend
                 if user in online or user in in_voice or ip in active_ips:
-                    argv = ['allow', profile, ip, '--renew', '--ttl', cfg.get('allow_ttl', '1h')]
-                    if cfg.get('public_ip'): argv += ['--daddr', cfg['public_ip']]
-                    if await asyncio.to_thread(try_cli, *argv) and isinstance(g, dict):
+                    if await asyncio.to_thread(try_helper, 'renew', profile=profile, ip=ip) and isinstance(g, dict):
                         g['expires'] = int(time.time()) + duration(cfg.get('allow_ttl','1h'))
                         save_tokens()
         async def ticker():
@@ -2615,7 +2685,8 @@ def main_once():
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
     sub.add_parser('sync-bans',help='Count nft-caused bans toward history/permanent BAN')
-    sub.add_parser('bot',help='Run the Discord allow bot (config: discord section)')
+    sub.add_parser('bot',help='Run the Discord allow bot as its own unprivileged user')
+    sub.add_parser('bot-helper',help='Root side of the bot: one JSON request on stdin (via sudo/doas)')
     p=sub.add_parser('expire',help='Stop due TTL rules (one-shot timer / boot hook)')
     p.add_argument('--boot',action='store_true',help='boot check: delete due rules that never fired, install guard only')
     p=sub.add_parser('presets',help='Search external game catalog'); p.add_argument('query',nargs='?',default=''); p.add_argument('--json',action='store_true')
@@ -2640,8 +2711,15 @@ def main_once():
             print('WARNING: '+warning,file=sys.stderr)
         print(f'OK: {len(entries)} presets; {len(config.get("profiles",{}))} configured profiles (DNS and kernel not checked)'); return
     if args.cmd=='bot':
-        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        if os.geteuid()==0:
+            raise RuntimeError('The bot must not run as root; use its own user (see README: game-share-bot)')
+        if config_path.resolve()!=CONFIG.resolve():
+            raise ValueError(f'The bot only supports {CONFIG}, the file its root helper reads')
         return run_bot(config_path)
+    if args.cmd=='bot-helper':
+        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        if explicit_config: raise ValueError('bot-helper does not accept --config')
+        return bot_helper(CONFIG, sys.stdin.buffer.read(4096))
     if args.cmd in ('presets','preset'):
         config=read_config(config_path, required=explicit_config, allow_unreadable=not explicit_config)
         meta=preset_metadata(config); entries=catalog(config,meta)

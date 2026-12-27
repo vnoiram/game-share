@@ -1,0 +1,4 @@
+# Install as /etc/sudoers.d/game-share-bot (mode 0440).
+# Exactly this command line and no other arguments: the request is JSON on
+# stdin and is validated by game-share itself. Do not add wildcards.
+game-share-bot ALL=(root) NOPASSWD: /usr/local/sbin/game-share bot-helper

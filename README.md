@@ -81,7 +81,7 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
 
 `validate-config` は既定パスでも `config.json` の存在を必須とします。
 
-`config.json` は権限 600 です。通常ユーザーで `presets` を実行すると、カスタムプリセットは表示されず警告が出ます。カタログ検索自体は可能です。
+`config.json` は権限 600 です。bot を使う場合だけ `root:game-share-bot` の 640 にします。通常ユーザーで `presets` を実行すると、カスタムプリセットは表示されず警告が出ます。カタログ検索自体は可能です。
 
 ## 操作例
 
@@ -192,7 +192,9 @@ sudo game-share unreserve tcp 25565
 
 ```sh
 sudo game-share suspend
+sudo systemctl disable --now game-share-bot.service || true
 sudo systemctl disable game-share-expire.service || true
+# Alpine: rc-service game-share-bot stop; rc-update del game-share-bot default
 sudo systemctl stop 'game-share-expire-oneshot-*.timer' || true
 # Alpine: kill $(cat /var/lib/game-share/expire-oneshot.pid) 2>/dev/null || true
 # Alpine: rc-update del game-share-expire default
@@ -201,6 +203,10 @@ sudo nft delete table ip game_share_managed || true
 sudo nft delete table ip6 game_share_managed || true
 sudo rm -rf /var/lib/game-share /etc/game-share /usr/local/sbin/game-share
 sudo rm -f /etc/systemd/system/game-share-expire.service /etc/systemd/system/game-share-expire.timer /etc/init.d/game-share-expire
+# bot を使っていた場合
+sudo rm -rf /var/lib/game-share-bot /opt/game-share-bot
+sudo rm -f /etc/sudoers.d/game-share-bot /etc/systemd/system/game-share-bot.service /etc/init.d/game-share-bot /etc/conf.d/game-share-bot
+sudo userdel game-share-bot || true
 sudo systemctl daemon-reload || true
 ```
 
@@ -298,11 +304,70 @@ sudo game-share allow Minecraft <友人のグローバル IP> --ttl 6h
 
 ## Discord bot
 
-Discord bot も内蔵しています。config の `discord` 節を設定し、`pip install discord.py` のうえで起動します。
+Discord bot も内蔵しています。bot は専用ユーザー `game-share-bot` で動き、root では起動できません。
+
+### bot の導入
+
+root で実行します。先に config の `discord` 節を設定してください。
 
 ```sh
-sudo DISCORD_TOKEN=... game-share bot
+# 専用ユーザー（Alpine: addgroup -S game-share-bot; adduser -S -D -H -s /sbin/nologin -G game-share-bot game-share-bot）
+useradd --system --user-group --no-create-home --shell /usr/sbin/nologin game-share-bot
+
+# bot は config を読むだけです。書き込み権限は与えません
+chown root:game-share-bot /etc/game-share/config.json
+chmod 640 /etc/game-share/config.json
+
+# discord.py（venv の例）
+python3 -m venv /opt/game-share-bot
+/opt/game-share-bot/bin/pip install discord.py
+
+# root 操作の入口を 1 つだけ許可（sudo が無い Alpine では game-share-bot.doas を使う）
+install -m 440 game-share-bot.sudoers /etc/sudoers.d/game-share-bot
+visudo -c
 ```
+
+systemd の場合:
+
+```sh
+install -m 600 /dev/null /etc/game-share/bot.env
+vi /etc/game-share/bot.env          # DISCORD_TOKEN=... を 1 行書く
+install -m 644 game-share-bot.service /etc/systemd/system/
+systemctl edit --full game-share-bot.service   # venv を使う場合は ExecStart を変更
+systemctl enable --now game-share-bot.service
+```
+
+OpenRC の場合:
+
+```sh
+install -m 755 game-share-bot.openrc /etc/init.d/game-share-bot
+install -m 600 /dev/null /etc/conf.d/game-share-bot
+vi /etc/conf.d/game-share-bot       # export DISCORD_TOKEN=... と、venv を使う場合は command / command_args
+rc-update add game-share-bot default
+rc-service game-share-bot start
+```
+
+以前 root で bot を動かしていた場合は、停止してから状態ファイルを移すと、発行済みの許可の延長と前回プロファイルを引き継げます。
+
+```sh
+install -d -m 700 -o game-share-bot -g game-share-bot /var/lib/game-share-bot
+install -m 600 -o game-share-bot -g game-share-bot /var/lib/game-share/bot-tokens.json /var/lib/game-share-bot/
+```
+
+### bot の権限
+
+bot が root で実行できるのは `game-share bot-helper` だけです。引数は取らず、標準入力の JSON で次の操作だけを受け付けます。
+
+- 公開 allow の追加、延長、取り消し
+- プロファイルの ON／OFF
+- 状態の表示と BAN 履歴の同期
+- `/gs-config` で変更できる項目の保存
+
+allow の期限、宛先 IP、最大寿命、使えるプロファイル、`locked` は、helper が config を読んで判定します。bot が乗っ取られても、ルールの追加や転送先の変更、管理者や webhook シークレットの変更はできません。一方で、上の操作自体と、config に書かれた秘密値の読み取りは可能です。bot トークンは config ではなく環境変数で渡してください。
+
+bot は既定の `/etc/game-share/config.json` だけに対応します。
+
+### bot の使い方
 
 友人が `/allow Minecraft` と打つと、ワンタイム URL が発行されます。有効期限は 5 分、1 回限りです。プロファイル alias でも指定できます（例: `/allow MC`）。
 
@@ -330,7 +395,7 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent と Server Members Intent を ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。
 3. 左メニュー「OAuth2」→「URL Generator」で、スコープ `bot` と `applications.commands` にチェックします。Bot Permissions は最小限（Send Messages 程度）でよいです。生成された URL を開き、参加させたい Discord サーバーを選んで「認証」します。サーバー管理権限が必要です。
 4. bot がサーバーに参加し、オンライン表示になれば参加完了です。スラッシュコマンド `/allow` が候補に出ることを確認してください。グローバル同期は反映まで数分かかる場合があります。`discord.guild_id` を設定すると、そのサーバーへ即時同期されます。
-5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。`DISCORD_TOKEN` を渡して `sudo game-share bot` を起動してください。systemd / OpenRC での常駐を推奨します。
+5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。上の「bot の導入」の手順で起動してください。
 6. 以後の日常設定と運用は Discord コマンドで実施します。
 
 ### 利用者と管理者の制限
@@ -372,7 +437,7 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 
 プロファイル定義とレート制限（`rate_pps`）はサーバー側設定のみです。Discord 側では変更できません。
 
-bot は nft と `/var/lib/game-share` を直接扱うため、root での実行が必要です。HTTP 受け口も同じプロセスなので、ループバックに bind し、リバースプロキシの背後に置いてください。
+HTTP 受け口は、ループバックに bind してリバースプロキシの背後に置くことを推奨します。
 
 ワンタイム URL の形式は次のとおりです。
 
@@ -414,7 +479,7 @@ certbot の webroot モードと組み合わせます。
 certbot certonly --webroot -w <dir> -d games.example.com
 ```
 
-取得後は `tls_cert` に `/etc/letsencrypt/live/<domain>/fullchain.pem` を、`tls_key` に `privkey.pem` を指定してください。
+bot は非 root なので、`/etc/letsencrypt` の秘密鍵を直接は読めません。certbot の deploy hook で `fullchain.pem` と `privkey.pem` を bot だけが読める場所へコピーし、`tls_cert` と `tls_key` に指定してください。1024 未満のポートでも待ち受けられません。どちらもリバースプロキシを使えば不要です。
 
 証明書の更新後は、bot を再起動して新しい証明書を読み直してください。
 

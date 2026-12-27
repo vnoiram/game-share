@@ -3,6 +3,7 @@
 `config.json` の全キーの説明です。見本は `game-share-config.example.json` です。
 
 既定の配置先は `/etc/game-share/config.json` で、権限は 600 にしてください。
+bot を使う場合だけ、所有者 `root:game-share-bot`、権限 640 にします。
 `--config` で別のファイルも指定できます。
 
 未知のトップレベルキーはエラーになります。
@@ -408,7 +409,7 @@ Discord から変更できません。
 
 `token` は見本 config には含まれていません。
 通常は環境変数 `DISCORD_TOKEN` で渡してください。両方ある場合は環境変数が優先されます。
-config に書く場合は権限 600 を厳守してください。
+config に書くと bot のグループからも読めるため、環境変数を推奨します。
 
 ## 反映タイミング
 
@@ -459,8 +460,4 @@ Tailscale のみで使う場合:
 }
 ```
 
-bot トークンは環境変数で渡します。
-
-```sh
-sudo DISCORD_TOKEN=... game-share bot
-```
+bot トークンは環境変数で渡します。起動方法は README の「bot の導入」を参照してください。

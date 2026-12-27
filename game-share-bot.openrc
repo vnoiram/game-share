@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Discord bot for OpenRC (Alpine). Install as /etc/init.d/game-share-bot.
+# Put  export DISCORD_TOKEN=...  in /etc/conf.d/game-share-bot (root, mode 600).
+description="game-share Discord bot (unprivileged)"
+supervisor=supervise-daemon
+# With discord.py in a virtualenv, set these in conf.d instead:
+#   command=/opt/game-share-bot/bin/python
+#   command_args="/usr/local/sbin/game-share bot"
+: "${command:=/usr/local/sbin/game-share}"
+: "${command_args:=bot}"
+command_user="game-share-bot:game-share-bot"
+respawn_delay=10
+
+depend() {
+	need net
+	after tailscale game-share-expire
+}
+
+start_pre() {
+	checkpath --directory --owner game-share-bot:game-share-bot --mode 0700 /var/lib/game-share-bot
+}
