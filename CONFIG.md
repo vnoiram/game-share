@@ -360,10 +360,10 @@ allow は、在席・ボイス参加・実通信のいずれかがある間、5 
 ユーザー単位の制限です。Discord から変更できません。
 
 `ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
-bot 経由の BAN だけでなく、nft 側の未許可到達 BAN、DoS BAN、connlimit BAN からも除外されます。
+bot 経由の BAN だけでなく、nft 側の DoS BAN、connlimit BAN からも除外されます。LAN（プライベート IP）は、書かなくても自動 BAN の対象外です。
 反映には `sync-config` が必要です。bot 使用時は bot も再起動してください。Discord から変更できません。
 
-公開ホストでは、管理用の接続元 IP と DNS リゾルバを必ず入れてください。UDP の送信元詐称により、第三者が任意の IP を BAN させられるためです。
+公開ホストでは、管理用の接続元 IP と DNS リゾルバを必ず入れてください。送信元を詐称した大量のパケットにより、第三者が任意の IP を BAN させられるためです。
 
 ```json
 "ignore_ips": ["198.51.100.20"]

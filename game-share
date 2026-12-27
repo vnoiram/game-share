@@ -396,6 +396,7 @@ def retarget(s, profile, target, config):
     return validate(new)
 
 PRIVATE = tuple(ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+LAN_NETS = (*PRIVATE, ipaddress.ip_network('169.254.0.0/16'))
 TS_NET = ipaddress.ip_network('100.64.0.0/10')
 
 
@@ -795,11 +796,10 @@ def fingerprint(s, ts):
                        for r in s['rules'] if r['enabled'])
     reserved = sorted({tuple(x) for x in s['reserved']})
     allows = sorted((a['profile'],a['ip'],a.get('daddr','')) for a in live_allows(s))
-    stopped = sorted((r['proto'],r['port'],r['target'],r['target_port']) for r in s['rules'] if not r['enabled'])
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([17,ts,enabled,reserved,allows,extra,stopped],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([19,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -983,9 +983,11 @@ def render(s, ts, guard_only=False):
                                % (TS_IF, a['ip'], daddr, p, n, rate, rate*2))
                     pre.append('  iifname != "%s" ip saddr %s%s %s dport %s ip saddr @allowed counter dnat to %s:%s'
                                % (TS_IF, a['ip'], daddr, p, n, dst, dp))
-                    # Not bound to the target: another tool may have translated
-                    # the packet first, and an allowed source still passes.
-                    orig = f'ct status dnat meta l4proto {p} ct original proto-dst {n}'
+                    # Bound to the current target, like the gate chain: a running
+                    # flow to an earlier target (retarget, or a switch between
+                    # profiles on one port) or to another tool's target ends.
+                    orig = (f'ct status dnat meta l4proto {p} ct original proto-dst {n} '
+                            f'ct reply ip saddr {dst} ct reply proto-src {dp}')
                     # Scoped to this allow's own ports, so an allow for one
                     # profile never keeps another profile's flow alive.
                     allow_fwd += [f'  ip saddr {a["ip"]} {orig} limit rate over {rate}/second burst {rate*2} packets counter drop',
@@ -993,14 +995,6 @@ def render(s, ts, guard_only=False):
                                   f'  ip daddr {a["ip"]} {orig} ip daddr @allowed counter accept']
                     post.append(f'  ip saddr {a["ip"]} ct status dnat meta l4proto {p} ct original proto-dst {n} '
                                 f'ip daddr {dst} {p} dport {dp} counter masquerade')
-    # Profiles may share a port. After switching, an allowed source's running
-    # flow to the server of the stopped one ends (the gate chain does the same
-    # for the Tailscale route).
-    current = {(k, r['target'], r['target_port']) for r in s['rules'] if r['enabled'] for k in keys(r)}
-    stopped = {(k, r['target'], r['target_port']) for r in s['rules'] for k in keys(r)
-               if not guard_only and k in public_drop_keys(s)} - current
-    allow_fwd = [f'  ct status dnat meta l4proto {p} ct original proto-dst {n} ct reply ip saddr {dst} ct reply proto-src {dp} counter drop'
-                 for (p,n),dst,dp in sorted(stopped)] + allow_fwd
     for p,n in reserved:
         # Block stale NAT in both directions, and prevent fallback to Pi-local listeners.
         guard.append(f'  ct status dnat ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n} counter drop')
@@ -1030,37 +1024,32 @@ def render(s, ts, guard_only=False):
         if reserved and mode_of(s) != 'tailscale' else []
     local = [replies, *closed]
     rev = fingerprint(s,ts)
+    # Automatic bans judge only traffic addressed to this host and never the
+    # LAN: its addresses are no internet attackers, but may be forged by one.
+    ignore = [str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or []) if _valid_ipv4(x)]
+    excl = ' ip saddr != { %s }' % ', '.join([str(net) for net in LAN_NETS] + sorted(
+        {x for x in ignore if not any(ipaddress.IPv4Address(x) in net for net in LAN_NETS)}))
     connlimit = []
     if live_allows(s) and not guard_only:
         connlimit = [' set connlimit {','  type ipv4_addr; size 65535; flags dynamic;',' }']
-        _ignore = sorted({str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or [])
-                          if _valid_ipv4(x)})
-        _excl = (' ip saddr != { %s }' % ', '.join(_ignore)) if _ignore else ''
         # connlimit excess is BAN-worthy (revoke treatment): ban 1h + drop.
         # 50 is ample for max 3 players; scoped to allow-enabled ports.
         for _p,_n in sorted(public_drop_keys(s)):
-            pre.insert(0, f'  iifname != "{TS_IF}" fib daddr type local{_excl} {_p} dport {_n} ct state new '
+            pre.insert(0, f'  iifname != "{TS_IF}" fib daddr type local{excl} {_p} dport {_n} ct state new '
                           'add @connlimit { ip saddr ct count over 50 } '
                           + ban_action(s))
     if not guard_only:
-        # BAN set: unauthorised/spoofed/DoS sources to allow-enabled ports
-        # are added for 1 hour and dropped on sight meanwhile. The ban-add
-        # rules must come AFTER allow DNAT, or allowed traffic bans itself.
+        # BAN set: sources of a flood of new connections are added for 1 hour
+        # and dropped on sight meanwhile. A single unauthorised packet is only
+        # dropped: its source may be forged, so a ban would hit a bystander.
         connlimit += [' set ban {','  type ipv4_addr; size 65535; flags dynamic,timeout;',' }',
                       ' set allowed {','  type ipv4_addr; size 65535; flags dynamic,timeout;',*allowed_elements(s),' }',
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
-        ignore = sorted({str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or [])
-                         if _valid_ipv4(x)})
-        excl = (' ip saddr != { %s }' % ', '.join(ignore)) if ignore else ''
         _dosban_rate = dosban_rate_pps(s)
         ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
                *[f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
-        # Only traffic addressed to this host (as above): a LAN client routed through it
-        # to a game server elsewhere is not an intruder.
-        ban_add = [f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} {ban_action(s)}'
-                   for p,n in sorted(public_drop_keys(s))]
-        pre = ban + pre + ban_add
+        pre = ban + pre
         local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
                  f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop'] + local
     pre += pre_closed  # last: after the allow DNAT and the ban rules
@@ -1262,7 +1251,7 @@ def ban_permanently(ip):
     return nft_script('add '+elem+'delete '+elem+'add '+elem)
 
 def sync_ban_history(elems=None, now=None, state_dict=None):
-    """Count nft-caused bans (unauthorised arrival / dosban) toward
+    """Count nft-caused bans (floods of new connections) toward
     history; promote to permanent at BAN_PERMANENT_AFTER. Each ban
     episode (identified by absolute expiry) counts once."""
     now = int(time.time()) if now is None else now
@@ -1383,6 +1372,9 @@ def restore_set_elements(saved, now=None):
             if elems and not saved.get(name):
                 saved[name] = elems
     for name, elems in saved.items():
+        if name == 'ban':  # earlier versions also banned LAN addresses
+            lan = {ip for ip,_ in _ban_episodes(elems, now) if any(ipaddress.IPv4Address(ip) in net for net in LAN_NETS)}
+            elems = [e for e in elems if (e.get('ip') or (e.get('elem') or {}).get('val') if isinstance(e, dict) else e) not in lan]
         parts = _ban_element_parts(elems, now)
         if parts:
             err = nft_script(f'add element ip {TABLE} {name} {{ {", ".join(parts)} }}\n')
@@ -1441,7 +1433,22 @@ def is_local_address(ip):
 
 
 NOT_LOCAL_HINT = ('is not an address of this host, so allows restricted to it never match and allowed players '
-                  'would be banned. Behind a cloud 1:1 NAT, set discord.public_ip to null')
+                  'would be locked out. Behind a cloud 1:1 NAT, set discord.public_ip to null')
+
+
+def public_targets(s):
+    return {k: (r['target'], r['target_port']) for r in s['rules'] if r['enabled'] for k in keys(r)}
+
+
+def flush_moved(before, s):
+    """Forget flows of ports that now lead elsewhere. The rules already drop
+    them, but a client that keeps sending would stay stuck on the old entry."""
+    exe = cmd_path('conntrack')
+    if not exe: return
+    after = public_targets(s)
+    for p,n in sorted(k for k in before if k in after and before[k] != after[k]):
+        try: subprocess.run([exe,'-D','-p',p,'--dport',str(n)],capture_output=True,timeout=10,check=False)
+        except (OSError, subprocess.SubprocessError): return
 
 
 def flush_conntrack(s, removed_allows=None):
@@ -3136,6 +3143,7 @@ def main_once():
             raise
         synced=matches(live,s,ts)
         allows_before=[dict(a) for a in s.get('allows',[])]
+        targets_before=public_targets(s)
         dropped=reconcile_allows(s,live) if synced else []
         if args.cmd=='list':
             initial = live is None and not s['rules'] and not s['reserved']
@@ -3359,6 +3367,7 @@ def main_once():
                   +(' or the ban ends' if args.link else ''),file=sys.stderr)
         if unallow_ban:
             ban_ip(unallow_ban,args.revoke); dump_set_elements()  # the latter also saves the ban
+        flush_moved(targets_before,s)
         if stopping or args.cmd=='expire':
             removed=[a for a in allows_before if a not in s.get('allows',[])]
             flush_conntrack(s, removed_allows=removed)

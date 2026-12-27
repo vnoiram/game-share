@@ -780,7 +780,7 @@ class StateTransitionTests(unittest.TestCase):
    'allows':[{'profile':'mc','ip':'8.8.8.8','expires':allow_expires}]}
  def test_live_allow_forward_accept(self):
   out=g.render(self.base(int(time.time())+3600),'100.100.10.20')
-  flow='ct status dnat meta l4proto udp ct original proto-dst 7777'
+  flow='ct status dnat meta l4proto udp ct original proto-dst 7777 ct reply ip saddr 192.168.1.100 ct reply proto-src 7777'
   self.assertIn(f'ip saddr 8.8.8.8 {flow} ip saddr @allowed counter accept',out)
   self.assertIn(f'ip daddr 8.8.8.8 {flow} ip daddr @allowed counter accept',out)
   self.assertIn(f'ip saddr 8.8.8.8 {flow} limit rate over 200/second burst 400 packets counter drop',out)
@@ -794,12 +794,17 @@ class StateTransitionTests(unittest.TestCase):
   for s in (off,ts_only):
    rules=[l for l in g.render(s,'100.100.10.20').splitlines() if '8.8.8.8' in l and 'elements =' not in l]
    self.assertEqual(rules,[])
- def test_switch_between_profiles_on_one_port_cuts_the_old_server(self):
+ def test_accept_is_bound_to_the_current_target(self):
   s=self.base(int(time.time())+3600); s['next_id']=3
   s['rules'].append({**s['rules'][0],'id':2,'profile':'other','target':'192.168.1.101','enabled':False})
-  out=g.render(s,'100.100.10.20'); drop='ct reply ip saddr 192.168.1.101 ct reply proto-src 7777 counter drop'
-  self.assertIn(drop,out); self.assertLess(out.index(drop),out.index('ip saddr @allowed counter accept'))
-  self.assertNotIn('ct reply ip saddr 192.168.1.100 ct reply proto-src 7777 counter drop',out)
+  for l in g.render(s,'100.100.10.20').splitlines():
+   if '8.8.8.8' in l and l.endswith('accept'): self.assertIn('ct reply ip saddr 192.168.1.100 ct reply proto-src 7777',l)
+ def test_moved_ports_are_flushed(self):
+  s=self.base(0); before=g.public_targets(s)
+  with patch.object(g,'cmd_path',return_value='conntrack'),patch.object(g.subprocess,'run') as run:
+   g.flush_moved(before,s); run.assert_not_called()
+   s['rules'][0]['target']='192.168.1.101'; g.flush_moved(before,s)
+  self.assertEqual(run.call_args[0][0],['conntrack','-D','-p','udp','--dport','7777'])
  def test_flush_skips_enabled_ports(self):
   s=self.base(int(time.time())+3600); calls=[]
   orig=g.subprocess.run
@@ -855,7 +860,7 @@ class LeakFixTests(unittest.TestCase):
     def test_ignore_ips_excluded_from_ban_rules(self):
         s=self.state(); s['ignore_ips']=['1.2.3.4']
         r=g.render(s,'100.100.10.20')
-        self.assertIn('ip saddr != { 1.2.3.4 }',r)
+        self.assertIn('169.254.0.0/16, 1.2.3.4 }',r)
         self.assertIn('meter dosban',r)
     def test_flush_removed_allow(self):
         s=self.state()
@@ -1324,6 +1329,16 @@ class ProfileRemovalTests(unittest.TestCase):
     for name in ('input','forward'): self.assertEqual(self.chain(r,'ip6',name).count(rule),n)
   s=self.state(); s['rules']=[]; s['reserved']=[]; s['allows']=[]
   self.assertNotIn('ip6 saddr',g.render(s,'100.100.10.20'))  # nothing registered: hands off
+ def test_one_unauthorised_packet_does_not_ban(self):
+  for l in g.render(self.state(),'100.100.10.20').splitlines():
+   if 'add @ban' in l: self.assertRegex(l,r'limit rate over|ct count over')
+ def test_lan_is_never_banned(self):
+  s=self.state(); s['ignore_ips']=['192.168.1.5','8.8.4.4']
+  for l in g.render(s,'100.100.10.20').splitlines():
+   if 'add @ban' in l: self.assertIn('ip saddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 8.8.4.4 }',l)
+  with patch.object(g,'_load_persisted_set_elements',return_value={}),patch.object(g,'nft_script',return_value='') as nft:
+   g.restore_set_elements({'ban':[{'ip':'192.168.1.5','expires_at':None},{'elem':{'val':'10.0.0.9','timeout':9}},{'ip':'8.8.8.8','expires_at':None}]})
+  self.assertEqual(nft.call_args[0][0].count('8.8.8.8'),1); self.assertNotIn('192.168',nft.call_args[0][0]); self.assertNotIn('10.0.0.9',nft.call_args[0][0])
  def test_bans_only_judge_traffic_to_this_host(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertIn('fib daddr type local',l)
@@ -1436,7 +1451,7 @@ class BanEndsAllowTests(unittest.TestCase):
  def live(self,s,ips): return live_for(s,self.TS)+[{'set':{'family':'ip','table':g.TABLE,'name':'allowed','elem':[{'elem':{'val':i,'timeout':9,'expires':5}} for i in ips]}}]
  def test_every_ban_rule_removes_the_allow_first(self):
   lines=[l for l in g.render(self.state(),self.TS).splitlines() if 'add @ban' in l]
-  self.assertGreater(len(lines),3)
+  self.assertGreater(len(lines),2)
   for l in lines: self.assertLess(l.index('delete @allowed'),l.index('add @ban'))
  def test_kernel_removal_reaches_the_saved_state(self):
   s=self.state(); self.assertEqual(g.reconcile_allows(s,self.live(s,['8.8.8.8'])),[]); self.assertEqual(len(s['allows']),1)
@@ -1523,7 +1538,7 @@ class RuleOrderTests(unittest.TestCase):
   s=DosbanRateTests('test_default_200_burst_400').state()
   pre=g.render(s,'100.100.10.20').split('chain prerouting')[1].split('chain postrouting')[0]
   order=[pre.index(x) for x in ('@ban counter drop','ct count over 50','ip saddr 8.8.8.8 tcp dport 25565 ip saddr @allowed counter dnat',
-         'fib daddr type local tcp dport 25565 delete @allowed','fib daddr type local tcp dport 25565 counter drop')]
+         'fib daddr type local tcp dport 25565 counter drop')]
   self.assertEqual(order,sorted(order))
 
 

@@ -134,7 +134,7 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
    WantedBy=multi-user.target
    ```
 
-**他のルールとの順番**: game-share は専用テーブルを使い、他ツールの標準的な位置より先に評価されます（DNAT は -101、フィルタは -5）。他ツールの accept では、game-share の drop は覆りません。登録済みポートを Docker などが同時に公開していても、allow の無い送信元は drop します。この動作は設定で変えられません。
+**他のルールとの順番**: game-share は専用テーブルを使い、他ツールの標準的な位置より先に評価されます（DNAT は -101、フィルタは -5）。他ツールの accept では、game-share の drop は覆りません。登録済みポートを Docker などが同時に公開していても、allow の無い送信元は drop します。この動作は設定で変えられません。allow のある送信元も、届くのは game-share の転送先だけです（他ツールが -101 より先に別の宛先へ変換した通信は drop します）。
 
 重複を見つけると、`Port conflict` としてポート番号と相手のルールを警告します（OFF のルールも対象）。警告だけで、動作や終了コードは変わりません。
 
@@ -613,7 +613,7 @@ mode は render に効きます。
 
 allow ルールには送信元ごとのレート制限が付きます。200pps 超（burst 400）は drop です。
 
-許可されていない公開トラフィックは、登録済みポート宛なら常に明示 drop されます。allow が 1 つも無い間は drop だけで、有効な allow がある間は送信元を BAN もします。
+許可されていない公開トラフィックは、登録済みポート宛なら常に明示 drop されます。drop するだけで、未許可というだけでは BAN しません。送信元は詐称できるため、1 発で BAN すると無関係な人を締め出すためです。
 
 forward 方向も明示 deny です。管理対象ポートへの転送は、Tailscale 経路（gate 通過）と DNAT 済み公開経路以外は drop されます。
 
@@ -623,7 +623,13 @@ OFF や期限切れ時は conntrack エントリも削除します。`conntrack`
 
 ### BAN
 
-allow 有効ポートへの未許可、詐称、DoS 送信元は、即時 `ban` セットに入ります。
+次の送信元は `ban` セットに入ります。未許可のアクセスは drop だけで、BAN しません。
+
+- 新規接続が毎秒 `dosban_rate_pps`（既定 200）件を超えた（allow が有効なゲームポートと `dosban_ports`）
+- allow が有効なゲームポートへの同時接続が 50 を超えた
+- `unallow`、`revoke`
+
+前の 2 つ（自動 BAN）は、LAN（プライベート IP）と `ignore_ips` には行いません。
 
 BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。
 
@@ -635,7 +641,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 
 | BAN の理由 | 友人が `/allow` の URL を開く | 管理者が CLI で `allow` |
 |---|---|---|
-| 自動 BAN（許可が切れた後の再接続など） | 解除 | 解除 |
+| 自動 BAN（大量の新規接続） | 解除 | 解除 |
 | Discord の `/unallow`、CLI の `unallow` | 解除 | 解除 |
 | 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
 | 永久 BAN | 解除されない（`unban` が必要） | 解除されない（`unban` が必要） |
@@ -656,11 +662,11 @@ BAN と blocklist の判定は forward フックでも、allow の有無によ�
 - 同時接続 `ct count` 50 超は BAN 追加（1 時間）＋drop。BAN は revoke 扱いで allow も失効します
 - 条件付き BAN（既定で毎秒 200 件超の新規接続で BAN 追加）は許可済みでも発火。確立済み通信のパケット数は数えません
 
-明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。こちら側から始めた通信への応答は、送信元ポートが登録済みポートと同じ番号でも通します。自動 BAN の判定は、このホスト宛の通信だけが対象です。
+明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。こちら側から始めた通信への応答は、送信元ポートが登録済みポートと同じ番号でも通します。自動 BAN の判定は、LAN 以外からこのホスト宛に届いた通信だけが対象です。
 
 ### 公開ホストでの注意
 
-UDP の送信元 IP は詐称できます。allow が有効なゲームポートへ詐称パケットを 1 つ送るだけで、無関係な IP を BAN させられます。3 回で永久 BAN です。
+送信元 IP は詐称できます。未許可の 1 発では BAN しませんが、詐称したパケットを大量に送られると、無関係な IP が自動 BAN されることはあります。3 回で永久 BAN です。詐称による BAN を完全に避けたい場合は、`dosban_profile_ports: false` でゲームポートの判定を減らせます（同時接続 50 超の判定は残ります）。
 
 締め出しを防ぐため、次の IP は必ず `discord.ignore_ips` に入れ、`sync-config` で反映してください。bot を使わない場合も同じキーです。
 
@@ -693,7 +699,7 @@ fail2ban の既定は、10 分に 5 回失敗で 10 分 BAN です。
 
 CrowdSec の既定 BAN は 4 時間です。
 
-本実装は、ゲームポートへの未許可到達自体を異常とみなして即時 BAN します。その分、厳しめです。
+本実装は、未許可のアクセスは drop だけにし、大量の新規接続だけを自動 BAN します。
 
 再犯で BAN を延ばす fail2ban の `bantime.increment` 相当は、3 回で永久 BAN として実装しています。
 
@@ -787,11 +793,11 @@ stateDiagram-v2
     PERMANENT: PERMANENT 永久BAN
     BLOCKLISTED: BLOCKLISTED 公開リストに掲載
     [*] --> NORMAL
-    NORMAL --> BANNED: allow が有効なポートへの未許可アクセス（詐称を含む）
+    NORMAL --> NORMAL: 未許可アクセス（詐称を含む）は drop だけ
     NORMAL --> BANNED: 同時接続 50 超
     NORMAL --> BANNED: 新規接続が毎秒 dosban_rate_pps 超
     NORMAL --> BANNED: unallow・revoke（Discord と CLI で共通）
-    NORMAL --> NORMAL: ignore_ips は BAN しない（未許可の通信は drop）
+    NORMAL --> NORMAL: ignore_ips と LAN は自動 BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
     BANNED --> NORMAL: 1時間経過 / unban
     BANNED --> NORMAL: 再度 allow（URL は revoke による BAN を除く。BAN の回数も消去）
@@ -921,6 +927,5 @@ python external_check.py games.example.com --game tcp/25565 --game udp/19132 --u
 
 - 自分が管理しているサーバーだけに使ってください。
 - ドメインが Cloudflare などのプロキシを通る場合は、ドメインの代わりにサーバーのグローバル IP を指定してください。
-- ほかの誰かが許可中だと、許可前の確認でこの IP が自動 BAN されます。続けて URL を開けば解除されます。
 - UDP は、ゲームが問い合わせに応答しない場合「?」になります。実際のゲームで確認してください。
 

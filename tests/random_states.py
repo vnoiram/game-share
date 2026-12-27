@@ -44,6 +44,17 @@ def client():
     """stdin: [[src, sport, proto, dst, dport], ...] per line; stdout: answers."""
     for line in sys.stdin:
         jobs, out, socks = json.loads(line), {}, {}
+        if isinstance(jobs, dict):  # flood: many new connections at once
+            for sport in range(2000, 2900):
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if jobs['proto'] == 'tcp' else socket.SOCK_DGRAM)
+                s.setblocking(False)
+                try:
+                    s.bind((jobs['src'], sport)); s.connect_ex((jobs['dst'], jobs['port']))
+                    if jobs['proto'] == 'udp': s.send(b'x')
+                except OSError: pass
+                s.close()
+                if sport % 50 == 0: time.sleep(0.005)
+            time.sleep(0.3); print('[]', flush=True); continue
         for i, (src, sport, proto, dst, dport) in enumerate(jobs):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.setblocking(False)
@@ -81,12 +92,12 @@ class Model:
         self.allows = {a for a in self.allows if a[1] != ip}
 
     def public(self, ip, key):
-        """(answer, does this packet get its sender banned?)"""
+        """(answer, would a flood of these get its sender banned?)"""
         if ip in self.banned or ip in self.listed: return None, False
         if key in self.reserved:
             p = self.on(key)
-            if p and (p, ip) in self.live(): return PROFILES[p][4], False
-            return None, bool(p and any(a[0] == p for a in self.live()) and ip != IGNORED)
+            flood = bool(p and any(a[0] == p for a in self.live()) and ip not in (IGNORED, LANCLIENT))
+            return PROFILES[p][4] if p and (p, ip) in self.live() else None, flood
         if key == FOREIGN: return 'foreign', False  # DNATed by another tool; the host firewall permits DNAT
         return (None if self.fw else 'pi'), False
 
@@ -151,11 +162,15 @@ class Run:
                 for k in keys:
                     want, bans = m.public(ip, k)
                     if bans: trigger.append((who, dst, ip, k))
-                    else: cases.append((ip, dst, k, want))
+                    cases.append((ip, dst, k, want))
             self.check(who, cases)
-        if trigger and self.r.random() < 0.35:  # overstep once: closed, then banned everywhere
+        if self.r.random() < 0.05 and m.reserved:  # the LAN and ignore_ips are never banned
+            for who, dst, ip in (('lan', LAN, LANCLIENT), ('wan', PUB, IGNORED)):
+                k = self.r.choice(sorted(m.reserved)); self.ask(who, {'src': ip, 'proto': k[0], 'dst': dst, 'port': k[1]})
+                self.log.append(f'[{ip} floods {k[0]}/{k[1]}]'); self.check(who, [(ip, dst, UNREG, m.public(ip, UNREG)[0])])
+        if trigger and self.r.random() < 0.25:  # flood: banned everywhere
             who, dst, ip, k = self.r.choice(trigger)
-            self.check(who, [(ip, dst, k, None)]); m.ban(ip); self.log.append(f'[{ip} oversteps on {k[0]}/{k[1]}]')
+            self.ask(who, {'src': ip, 'proto': k[0], 'dst': dst, 'port': k[1]}); m.ban(ip); self.log.append(f'[{ip} floods {k[0]}/{k[1]}]')
             self.check(who, [(ip, dst, x, None) for x in keys])
             self.gs('sync-bans')
 

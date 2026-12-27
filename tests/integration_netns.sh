@@ -183,7 +183,7 @@ elif cmd == 'flood':  # one UDP flow, many packets: count the replies
         while True: s.recv(2048); n += 1
     except socket.timeout: print('LIMITED' if 100 <= n < 1200 else f'replies={n}')
 elif cmd == 'push':  # UDP server that keeps sending to everyone who ever wrote to it
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('0.0.0.0', int(sys.argv[2]))); s.settimeout(0.05); peers = set()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[3] if len(sys.argv) > 3 else '0.0.0.0', int(sys.argv[2]))); s.settimeout(0.05); peers = set()
     while True:
         try: peers.add(s.recvfrom(2048)[1])
         except socket.timeout: pass
@@ -204,6 +204,30 @@ elif cmd == 'follow':  # write once, then only listen: does the return path stop
         s.settimeout(1); s.recv(2048); result = 'STILL-SENDING'
     except socket.timeout: result = 'CUT' if os.path.exists(sys.argv[5]) else 'NEVER'
     open(sys.argv[6], 'w').write(result)
+elif cmd == 'scan6':  # every TCP port: how many answer at all (open or refused)?
+    import errno, selectors
+    n = 0
+    for lo in range(1, 65536, 800):
+        sel = selectors.DefaultSelector()
+        for port in range(lo, min(lo + 800, 65536)):
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM); s.setblocking(False)
+            s.connect_ex((sys.argv[2], port)); sel.register(s, selectors.EVENT_WRITE)
+        end = time.time() + 0.15
+        while (left := end - time.time()) > 0:
+            for k, _ in sel.select(left):
+                n += k.fileobj.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (0, errno.ECONNREFUSED)
+                sel.unregister(k.fileobj); k.fileobj.close()
+        for k in list(sel.get_map().values()): k.fileobj.close()
+    print(f'answered={n}')
+elif cmd == 'storm':  # a flood of new connections from many source ports
+    for port in range(2000, 2900):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if sys.argv[2] == 'udp' else socket.SOCK_STREAM)
+        s.setblocking(False); s.bind((sys.argv[5], port))
+        try: s.connect_ex((sys.argv[3], int(sys.argv[4]))); sys.argv[2] == 'udp' and s.send(b'x')
+        except OSError: pass
+        s.close()
+        if port % 50 == 0: time.sleep(0.005)
+    time.sleep(0.3)
 elif cmd == 'hold':
     host, port, flag, out = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
     s = socket.create_connection((host, port), timeout=1.5); s.sendall(b'1')
@@ -218,6 +242,7 @@ EOF
 inp() { ip netns exec "$P" "$@"; }
 gs() { ip netns exec "$P" "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK" "$@"; }
 wprobe() { ip netns exec "$W" python3 -I "$WORK/net.py" probe "$@"; }
+storm() { ip netns exec "$W" python3 -I "$WORK/net.py" storm "$@"; }
 probe() { ip netns exec "$F" python3 -I "$WORK/net.py" probe "$@"; }
 ok() { PASS=$((PASS+1)); echo "  ok   $1"; }
 ng() { FAIL=$((FAIL+1)); echo "  FAIL $1 (got: $2)"; }
@@ -432,7 +457,9 @@ expect "allowed source is forwarded" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)"
 expect "list: kernel matches with an allow" "$(kernel_line)" "*matching revision*"
 expect "per-packet rate limit applies within one flow" "$(ip netns exec "$W" python3 -I "$WORK/net.py" flood 9.9.9.1 30000 9.9.9.10)" "LIMITED"
 expect "other source gets nothing" "$(wprobe udp 9.9.9.1 30000 9.9.9.11 0)" "TIMEOUT"
-expect "and is banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
+expect "one stray packet does not ban" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "pi:*"
+storm udp 9.9.9.1 30000 9.9.9.11
+expect "a flood does" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
 expect "banned source cannot reach other ports" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
 expect "unrelated source can" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
 python3 -I -c 'import json,sys
@@ -453,7 +480,9 @@ expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 run_ok "add tcp/30002 for someone else" gs add tcp 30002 "$LANIP" 25565 --profile other
 run_ok "allow only 9.9.9.12 there" gs allow other 9.9.9.12 --ttl 1h
 expect "9.9.9.10 is in the kernel allow set" "$(inp nft list set ip game_share_managed allowed)" "*9.9.9.10*"
-expect "9.9.9.10 oversteps" "$(wprobe tcp 9.9.9.1 30002 9.9.9.10 0)" "TIMEOUT"
+expect "9.9.9.10 is not allowed there" "$(wprobe tcp 9.9.9.1 30002 9.9.9.10 0)" "TIMEOUT"
+expect "but keeps its own allow" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
+storm tcp 9.9.9.1 30002 9.9.9.10
 expect "its allow leaves the kernel at once" "$(inp nft list set ip game_share_managed allowed | grep -c 9.9.9.10 || true)" "0"
 expect "the other player's allow stays" "$(wprobe tcp 9.9.9.1 30002 9.9.9.12 0)" "lan:*"
 inp nft flush set ip game_share_managed ban
@@ -530,7 +559,8 @@ expect "A: kernel matches" "$(kernel_line)" "*matching revision*"
 expect "B: kernel matches" "$(gsb list 2>&1 | grep '^Kernel')" "*matching revision*"
 expect "visitor without allow is stopped at A" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
 expect "tailnet peers cannot use A as a relay (mode=public)" "$(probe tcp $TS4 25565)" "TIMEOUT"
-expect "and banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.12*"
+storm tcp 9.9.9.1 25565 9.9.9.12
+expect "a flood is banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.12*"
 run_ok "A: that visitor redeems a link" helper '{"op":"allow","profile":"relay","ip":"9.9.9.12"}'
 expect "redeeming lifts the automatic ban" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "gameb:*"
 run_ok "A: revoke that visitor" helper '{"op":"revoke","profile":"relay","ip":"9.9.9.12"}'
@@ -587,7 +617,9 @@ echo '{}' > "$WORK/etc/config.json"
 expect "[$prio] boot hook warns too" "$(gs expire --boot 2>&1)" "*Port conflict: udp/30000*"
 run_ok "[$prio] on" gs on --profile x
 run_ok "[$prio] allow" gs allow x 9.9.9.10 --ttl 1h
-expect "[$prio] allowed source passes" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
+# Translated by the other tool first (-150), it would reach that tool's target: closed.
+[ "$prio" = -150 ] && pass=TIMEOUT || pass="lan:*"
+expect "[$prio] allowed source reaches only our target" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "$pass"
 expect "[$prio] others closed" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0)" "TIMEOUT"
 gs unban 9.9.9.12 >/dev/null 2>&1
 run_ok "[$prio] del" gs del --profile x --yes
@@ -611,9 +643,10 @@ cut() {
   expect "$name" "$(cat "$WORK/fl.out")" "CUT"
 }
 elem() { inp nft "$1" element ip game_share_managed "$2" "{ 9.9.9.10 }"; }
+ip -n "$L" addr add 192.168.77.11/24 dev eth0
 ip -n "$L" route add default via "$PILAN"; ip -n "$W" route add 192.168.77.0/24 via 9.9.9.1
 ip -n "$F" route add "$PILAN/32" via "$TS4" dev ts-peer
-spawn "$L" push 3000; spawn "$F" push 3000; spawn "$W" serve udp 3001 wan; spawn "$F" serve udp 3001 peer
+spawn "$L" push 3000 "$LANIP"; spawn "$L" push 3000 192.168.77.11; spawn "$F" push 3000; spawn "$W" serve udp 3001 wan; spawn "$F" serve udp 3001 peer
 spawn "$P" serve udp 30005 pi
 sleep 0.4
 echo '{"mode":"both"}' > "$WORK/etc/config.json"
@@ -641,6 +674,19 @@ expect "dormant: closed, though another profile is live" "$(wprobe udp 9.9.9.1 3
 expect "dormant: no accept for that port" "$(inp nft list chain ip game_share_managed forward | grep -c '9.9.9.10.*proto-dst 30000.*accept' || true)" "0"
 run_ok "wake it up" gs on --profile lan
 expect "awake: forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+retarget() { gs off --profile lan && gs retarget lan "$1" && gs on --profile lan; }
+cut "retarget cuts the flow to the old server" 30000 retarget 192.168.77.11
+expect "a new flow reaches the new one" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+retarget "$LANIP" >/dev/null 2>&1
+storm udp 9.9.9.1 30000 9.9.9.10
+expect "banned after a flood" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
+expect "allowed again: back in at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+gs unallow lan 9.9.9.10 --no-ban >/dev/null 2>&1
+sleep 0.2
+expect "the allow ends, one retry" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
+expect "and it is back after a new allow" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
 gs unallow lan 9.9.9.10 --no-ban >/dev/null 2>&1; gs unallow rel 9.9.9.10 --no-ban >/dev/null 2>&1
 
 inp nft -f - <<N
@@ -716,11 +762,13 @@ spawn "$L" serve tcp 3005 lan v6; spawn "$W" serve tcp 3006 wan v6; sleep 0.3
 gs del --profile rel --yes >/dev/null 2>&1; echo '{"mode":"tailscale"}' > "$WORK/etc/config.json"
 run_ok "mode=tailscale" gs sync-config
 expect "IPv6: unregistered ports are not touched" "$(wprobe tcp 2001:db8:1::1 2222)" "pi:*"
+expect "IPv6: the scan itself works" "$(ip netns exec "$W" python3 -I "$WORK/net.py" scan6 2001:db8:1::1)" "answered=[1-9]*"
 expect "IPv6: nor forwarded ones" "$(wprobe tcp 2001:db8:2::10 3005)" "lan:*"
 for m in both public; do
 echo "{\"mode\":\"$m\"}" > "$WORK/etc/config.json"
 run_ok "mode=$m" gs sync-config
 expect "IPv6: [$m] every port of this host is closed to the internet" "$(wprobe tcp 2001:db8:1::1 2222)" "TIMEOUT"
+expect "IPv6: [$m] a scan of all 65535 ports gets no answer" "$(ip netns exec "$W" python3 -I "$WORK/net.py" scan6 2001:db8:1::1)" "answered=0"
 expect "IPv6: [$m] and nothing is forwarded from there" "$(wprobe tcp 2001:db8:2::10 3005)" "TIMEOUT"
 expect "IPv6: [$m] own outgoing connections work" "$(inp python3 -I "$WORK/net.py" probe tcp 2001:db8:1::2 3006)" "wan:*"
 expect "IPv6: [$m] Tailscale still reaches unregistered ports" "$(probe tcp $TS6 2222)" "pi:*"
@@ -744,8 +792,8 @@ run_ok "allow someone else elsewhere" gs allow other 9.9.9.12 --ttl 1h
 expect "forwards" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 expect "list: kernel matches" "$(kernel_line)" "*matching revision*"
 expect "doctor mentions the mode" "$(gs doctor 2>&1 || true)" "*compatibility mode*"
-expect "overstepping" "$(wprobe tcp 9.9.9.1 30002 9.9.9.10 0)" "TIMEOUT"
-expect "is dropped at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+storm tcp 9.9.9.1 30002 9.9.9.10
+expect "a flooding source is dropped at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
 run_ok "expire tick" gs expire
 expect "which removes the allow" "$(gs allows | grep -c 9.9.9.10 || true)" "0"
 rm "$WORK/old_nft"
