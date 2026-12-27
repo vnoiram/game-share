@@ -2380,7 +2380,7 @@ def run_bot(config_path):
                 # Forwarding is IPv4 only; the link stays valid for a retry.
                 self.send_response(400)
                 self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
-                self.wfile.write('IPv6で接続されています。IPv4の回線で同じリンクを開き直してください。\n'.encode()); return
+                self.wfile.write('IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'.encode()); return
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
             if ok:
                 old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
@@ -2528,7 +2528,7 @@ def run_bot(config_path):
         save_tokens()
         url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
         await interaction.response.send_message(
-            f'{chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に開いてください（開いた場所のIPが許可されます）: {url}',
+            f'{chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に、ゲームをする端末で、VPNを切って開いてください（開いたときのIPだけが許可されます）: {url}',
             ephemeral=True)
     # Server-side lock: settings named in discord.locked (or all of them
     # when discord.config_via_discord is false) cannot be changed from
