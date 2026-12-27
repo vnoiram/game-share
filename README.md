@@ -60,6 +60,67 @@ TTL はポーリングしません。期限にワンショット（sleep プロ�
 
 TUI は python3 同梱の curses を使います。表示が崩れる場合は `apk add ncurses-terminfo-base` を入れてください。
 
+## 既定 drop のファイアウォール（公開ホストでは必須）
+
+**使っていないポートは、既定ですべて drop にしてください。** game-share が閉じるのは登録済みポートだけです。それ以外のポートは管理外なので、ホスト側で閉じる必要があります。クラウドのファイアウォールがある場合も、両方で閉じることを推奨します。
+
+| 担当 | テーブル | 優先度 | 役割 |
+|---|---|---|---|
+| game-share | `ip` / `ip6` `game_share_managed` | -5（先） | 登録済みポートの drop、allow、BAN |
+| ホスト | `inet host_firewall` | 100（最後） | 許可していない通信をすべて drop |
+
+見本は `host-firewall.example.nft` です。テーブルを分けてあるため、game-share がルールを再描画しても影響しません。nftables では、どこかで drop された通信は確定で、別テーブルの accept では復活しません。そのため、最後の既定 drop を通るには両方の許可が必要です。
+
+1. 見本をコピーし、`SSH_ADMIN`（管理元 IP）と `SSH_PORT` を必ず書き換えます。bot を使う場合は、リバースプロキシの 80／443 の行も有効にします。
+
+   ```sh
+   sudo install -d -m 755 /etc/nftables.d
+   sudo install -m 600 host-firewall.example.nft /etc/nftables.d/host-firewall.nft
+   sudo vi /etc/nftables.d/host-firewall.nft
+   sudo nft -c -f /etc/nftables.d/host-firewall.nft
+   ```
+
+2. 締め出しに備え、2 分後に自動で取り消す予約をしてから適用します。
+
+   ```sh
+   sudo systemd-run --unit=host-firewall-rollback --on-active=2m "$(command -v nft)" delete table inet host_firewall
+   sudo nft -f /etc/nftables.d/host-firewall.nft
+   ```
+
+3. **今の SSH は閉じずに**、別の端末から新しく SSH 接続できることを確認します。確認できたら予約を取り消します。
+
+   ```sh
+   sudo systemctl stop host-firewall-rollback.timer
+   ```
+
+4. 起動時に読み込むようにします。`/etc/systemd/system/host-firewall.service` を作り、`sudo systemctl enable host-firewall.service` を実行します。
+
+   ```ini
+   [Unit]
+   Description=Default-drop host firewall
+   DefaultDependencies=no
+   After=local-fs.target
+   Before=network-pre.target
+   Wants=network-pre.target
+
+   [Service]
+   Type=oneshot
+   RemainAfterExit=yes
+   ExecStart=/usr/sbin/nft -f /etc/nftables.d/host-firewall.nft
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+**他のルールとの順番**: game-share は専用テーブルを使い、他ツールの標準的な位置より先に評価されます（DNAT は -101、フィルタは -5）。他ツールの accept では、game-share の drop は覆りません。登録済みポートを Docker などが同時に公開していても、allow の無い送信元は drop します。
+
+逆に、他ツールの drop も game-share の許可では覆りません。Docker や ufw が転送を既定 drop にしている環境では、allow しても通らないことがあります。その場合は、そのツール側でも転送を許可してください（Docker の例: `iptables -I DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT`）。
+
+- Alpine に `systemd-run` はありません。手順 2 は `(sleep 120; nft delete table inet host_firewall) &` で代用し、確認後にそのプロセスを止めます。起動時の読み込みは OpenRC のサービスで行ってください。
+- ディストリビューション標準の `nftables` サービスは、設定の先頭に `flush ruleset` があることが多く、再起動すると game-share と Tailscale のルールまで消えます。消えた場合は、Tailscale を再起動してから `sudo game-share apply` で戻してください。
+- ufw や firewalld を使っている場合は、それを既定 drop にし、転送側で `ct status dnat` を許可してください。この見本との併用は不要です。
+- Subnet Router を兼ねるホストでは、見本の forward にある `tailscale0` の行を有効にしてください。
+
 ## 既存版からの更新
 
 1. `sudo game-share validate-config` で既存 config を確認する
@@ -552,7 +613,7 @@ UDP の送信元 IP は詐称できます。allow が有効なゲームポート
 
 誤って BAN された場合は `sudo game-share unban <IP>` で解除します。Tailscale 経由の接続は BAN の対象外なので、復旧経路として確保しておくと安全です。
 
-game-share は管理対象のゲームポート以外を閉じません。SSH などは、ホストやクラウド側のファイアウォールで別途制限してください。
+game-share は登録済みポート以外を閉じません。使わないポートは「既定 drop のファイアウォール」の設定ですべて drop にしてください。
 
 ### blocklist
 
@@ -656,7 +717,7 @@ stateDiagram-v2
 ```
 
 - 登録済みポートには、`mode`、ON／OFF、allow の有無によらず、公開側にも常に明示 drop の規則があります（IPv6 も同じ）。allow が付いて初めて、その IP だけを通す規則が加わります。CLOSED は常に drop です。
-- 例外は、未登録のポートと `unreserve` したポートです。game-share は関与せず、ホスト自身のサービスに届きます。
+- 例外は、未登録のポートと `unreserve` したポートです。game-share は関与しません。ホスト側の既定 drop で閉じてください。
 - 再起動時は、期限を確認してから許可を復旧します。停止中に期限が切れたルールは削除し、ルールが無くなったプロファイルの allow も削除します。
 
 ### ② BAN と blocklist（送信元 IP ごと）
@@ -779,7 +840,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 

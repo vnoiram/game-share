@@ -1,0 +1,48 @@
+#!/usr/sbin/nft -f
+# Default-drop host firewall to run next to game-share. EDIT BEFORE USE.
+#
+# It has its own table, so game-share never touches it when it re-renders
+# (and vice versa). Priority 100 places both chains after game-share (-5) and
+# the usual filter chains (0): whatever nobody dropped or accepted here ends
+# at "policy drop". A drop in any table is final; an accept elsewhere does not
+# bypass this one.
+
+# Reload only this table. Never use "flush ruleset": it also removes the
+# tables of game-share and Tailscale.
+table inet host_firewall
+delete table inet host_firewall
+
+define SSH_PORT = 22
+define SSH_ADMIN = { 198.51.100.20 }
+
+table inet host_firewall {
+	chain input {
+		type filter hook input priority 100; policy drop;
+		ct state { established, related } accept
+		ct state invalid drop
+		iifname "lo" accept
+		# SSH and everything else over Tailscale (restrict with ACLs/Grants)
+		iifname "tailscale0" accept
+		# ICMP is needed for path MTU discovery and IPv6 itself
+		meta l4proto { icmp, ipv6-icmp } accept
+		# DHCP client
+		udp sport 67 udp dport 68 accept
+		udp sport 547 udp dport 546 accept
+		# Direct Tailscale connections (without this it falls back to relays)
+		udp dport 41641 accept
+		# SSH from the admin address only
+		ip saddr $SSH_ADMIN tcp dport $SSH_PORT accept
+		# Reverse proxy for the bot's one-time links
+		# tcp dport { 80, 443 } accept
+	}
+	chain forward {
+		type filter hook forward priority 100; policy drop;
+		ct state { established, related } accept
+		ct state invalid drop
+		# Port forwards. game-share has already dropped everyone without an
+		# allow; note that ports published by Docker match here as well.
+		ct status dnat accept
+		# Only on a Tailscale subnet router or exit node:
+		# iifname "tailscale0" accept
+	}
+}

@@ -835,7 +835,7 @@ class LeakFixTests(unittest.TestCase):
     def test_guard_matches_render(self):
         s=self.state()
         want=g.expected_rule_verdicts(s,'100.100.10.20',guard_only=True)
-        self.assertEqual(want[('ip','prerouting')],[])
+        self.assertEqual(want[('ip','prerouting')],['drop'])  # registered port stays closed
         self.assertTrue(want[('ip','forward')])
     def test_ignore_ips_excluded_from_ban_rules(self):
         s=self.state(); s['ignore_ips']=['1.2.3.4']
@@ -1224,7 +1224,7 @@ class PublicHostTests(unittest.TestCase):
    self.assertIn('5.5.5.0-5.5.7.255, 6.6.6.0/24',run.call_args[1]['input'])
  def test_revoked_flow_with_different_target_port_is_dropped(self):
   s=self.state(); s['rules'][0]['target_port']=7000; s['allows']=[]
-  self.assertIn('ct original proto-dst 25565 ip daddr 192.168.1.100 tcp dport 7000 counter drop',g.render(s,self.TS))
+  self.assertIn('ct status dnat meta l4proto tcp ct original proto-dst 25565 counter drop',g.render(s,self.TS))
  def test_active_sources(self):
   k=('8.8.8.8','udp',1)
   for before,after,active in ((5,9,True),(5,5,False),(5000,40,True),(5,0,False)):
@@ -1278,6 +1278,15 @@ class ProfileRemovalTests(unittest.TestCase):
  def test_allows_kept_while_profile_has_rules(self):
   s=self.state(); s['next_id']=3; s['reserved'].append(['udp',1]); s['rules'].append(dict(s['rules'][0],id=2,proto='udp',port=1))
   g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(len(s['allows']),1)
+
+
+class RuleOrderTests(unittest.TestCase):
+ def test_allow_then_ban_then_default_drop(self):
+  s=DosbanRateTests('test_default_200_burst_400').state()
+  pre=g.render(s,'100.100.10.20').split('chain prerouting')[1].split('chain postrouting')[0]
+  order=[pre.index(x) for x in ('@ban counter drop','ct count over 50','ip saddr 8.8.8.8 tcp dport 25565 counter dnat',
+         'fib daddr type local tcp dport 25565 add @ban','fib daddr type local tcp dport 25565 counter drop')]
+  self.assertEqual(order,sorted(order))
 
 
 class SetPersistenceTests(unittest.TestCase):

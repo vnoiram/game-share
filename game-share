@@ -782,7 +782,7 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([9,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([10,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -904,7 +904,7 @@ def render(s, ts, guard_only=False):
     try: ts_addr = ipaddress.IPv4Address(ts)
     except (ValueError, TypeError): raise ValueError(f'invalid Tailscale IPv4 address: {ts!r}') from None
     if ts_addr not in TS_NET or str(ts_addr)!=ts: raise ValueError(f'invalid Tailscale IPv4 address: {ts!r}')
-    pre, post, guard, local, local6, allow_fwd = [], [], [], [], [], []
+    pre, post, guard, local, local6, allow_fwd, pre_closed = [], [], [], [], [], [], []
     for r in s['rules']:
         if guard_only or not r['enabled'] or mode_of(s) == 'public': continue
         for p,n in keys(r):
@@ -948,6 +948,10 @@ def render(s, ts, guard_only=False):
         # connections are not affected.
         closed = f'  iifname != {{ "{TS_IF}", "lo" }} {p} dport {n} ct direction original counter drop'
         local.append(closed); local6.append(closed)
+        # The same before other tools' DNAT (dstnat, -100) can translate the
+        # packet away from the registered port. Allowed sources were already
+        # translated above and never reach this.
+        pre_closed.append(f'  iifname != {{ "{TS_IF}", "lo" }} fib daddr type local {p} dport {n} counter drop')
         # No IPv6 forwarding is created, but a dual-stack Pi-local listener
         # on a reserved port must not be reachable via the Tailscale IPv6
         # address either. Input chain = packets destined to this Pi.
@@ -985,6 +989,7 @@ def render(s, ts, guard_only=False):
         pre = ban + pre + ban_add
         local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
                  f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop'] + local
+    pre += pre_closed  # last: after the allow DNAT and the ban rules
     return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',*connlimit,
         ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',
         ' chain postrouting {','  type nat hook postrouting priority 99; policy accept;',*post,' }',
@@ -999,13 +1004,11 @@ def render(s, ts, guard_only=False):
         # Replies: the dport is the client's source port, which may equal a
         # managed port (many games use the same port on both ends).
         f'  oifname "{TS_IF}" ct status dnat ct direction reply ct original ip daddr {ts} counter accept',
-        # Revoked public flows whose target port differs from the public one.
-        *[f'  ct status dnat ct original proto-dst {n} ip daddr {dst} {p} dport {dp} counter drop'
-          for p,n,dst,dp in sorted({(p,n,r['target'],r['target_port']) for r in s['rules']
-                                    if r['target_port']!=r['port'] for p,n in keys(r)})],
-        # Same for deleted rules, whose target is no longer known.
+        # Everything else sent to a registered port, whoever translated it
+        # and whatever port it was translated to: revoked or deleted
+        # forwards, and DNAT done by another tool (e.g. Docker).
         *[f'  ct status dnat meta l4proto {p} ct original proto-dst {n} counter drop'
-          for p,n in sorted(set(map(tuple,s['reserved']))-{k for r in s['rules'] for k in keys(r)})],
+          for p,n in sorted(set(map(tuple,s['reserved'])))],
         *[f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))],' }',
         ' chain input {','  type filter hook input priority -5; policy accept;',*local,' }','}',
         f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',

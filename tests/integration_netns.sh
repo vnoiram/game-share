@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -377,6 +377,19 @@ expect "established flow (target port differs) is cut" "$(wprobe udp 9.9.9.1 300
 expect "no live allow: public traffic to the port is not banned" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0; inp nft list set ip game_share_managed ban | grep -c 9.9.9.12)" "*0"
 run_ok "allow again" gs allow pub 9.9.9.10 --ttl 1h
 expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
+FW="$(dirname "$GS")/host-firewall.example.nft"
+sed 's/^define SSH_PORT = .*/define SSH_PORT = 2222/; s/^define SSH_ADMIN = .*/define SSH_ADMIN = { 9.9.9.12 }/' "$FW" > "$WORK/fw.nft"
+expect "without host firewall: unmanaged port is public" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "pi:*"
+run_ok "host firewall example loads" inp nft -f "$WORK/fw.nft"
+run_ok "and reloads" inp nft -f "$WORK/fw.nft"
+expect "host firewall: admin reaches SSH" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+expect "host firewall: others do not" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
+expect "host firewall: Tailscale reaches SSH" "$(probe tcp $TS4 2222)" "pi:*"
+expect "host firewall: allowed game traffic passes" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
+run_ok "game-share re-renders next to it" gs apply
+expect "host firewall survives the re-render" "$(inp nft list table inet host_firewall)" "*policy drop*"
+expect "list: kernel matches next to it" "$(kernel_line)" "*matching revision*"
+inp nft delete table inet host_firewall
 run_ok "del pub" gs del --profile pub --yes
 expect "del cuts the established public flow" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
 expect "del drops the profile's allows" "$(gs allows | grep -c '^pub ' || true)" "0"
@@ -430,6 +443,38 @@ expect "A revoke cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.
 run_ok "A: del relay" gs del --profile relay --yes
 run_ok "A: unreserve tcp 25565" gs unreserve tcp 25565 --yes
 run_ok "A: unreserve udp 30001" gs unreserve udp 30001 --yes
+fi
+
+if want conflict; then
+echo "== conflict: another tool publishes the same port"
+foreign() { inp nft -f - <<N
+table ip foreign
+delete table ip foreign
+table ip foreign {
+ chain n { type nat hook prerouting priority $1; udp dport 30000 dnat to $LANIP:2999; }
+ chain m { type nat hook postrouting priority 100; ip daddr $LANIP masquerade; }
+ chain i0 { type filter hook input priority -300; accept; }
+ chain i1 { type filter hook input priority 0; accept; }
+ chain f0 { type filter hook forward priority -300; accept; }
+ chain f1 { type filter hook forward priority 0; accept; }
+}
+N
+}
+for prio in -100 -150; do
+foreign $prio
+expect "[$prio] foreign DNAT works before registration" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
+run_ok "[$prio] register OFF" gs add udp 30000 "$LANIP" 2456 --profile x --off
+expect "[$prio] OFF: closed despite foreign DNAT and accepts" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+run_ok "[$prio] on" gs on --profile x
+run_ok "[$prio] allow" gs allow x 9.9.9.10 --ttl 1h
+expect "[$prio] allowed source passes" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
+expect "[$prio] others closed" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0)" "TIMEOUT"
+gs unban 9.9.9.12 >/dev/null 2>&1
+run_ok "[$prio] del" gs del --profile x --yes
+expect "[$prio] deleted: closed" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+gs unreserve udp 30000 --yes >/dev/null 2>&1
+done
+inp nft delete table ip foreign
 fi
 
 echo
