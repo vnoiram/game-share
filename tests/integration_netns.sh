@@ -3,6 +3,9 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
+# GSIT_ONLY=core|public|relay runs one part; parts are independent and may
+# run at the same time.
+#
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
 # friend, which doubles as a second game-share host) joined by TUN pairs relayed in
 # userspace (no veth module needed); the Pi's TUN towards the friend is
@@ -28,6 +31,7 @@ LANIP=192.168.77.10; PILAN=192.168.77.1
 WORK=$(mktemp -d /tmp/gs-it.XXXXXX)
 PIDS=''
 PASS=0; FAIL=0
+want() { [ -z "${GSIT_ONLY:-}" ] || [ "$GSIT_ONLY" = "$1" ]; }
 
 cleanup() {
   for pid in $PIDS; do kill "$pid" 2>/dev/null || true; done
@@ -235,11 +239,13 @@ inp sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
 
 ip netns exec "$L" python3 -I "$WORK/net.py" serve tcp 25565 lan & PIDS="$PIDS $!"
 ip netns exec "$L" python3 -I "$WORK/net.py" serve udp 2456 lan & PIDS="$PIDS $!"
+ip netns exec "$L" python3 -I "$WORK/net.py" serve udp 2999 lan & PIDS="$PIDS $!"
 V6ARG=; [ $HAVE6 = 0 ] || V6ARG=v6
 ip netns exec "$P" python3 -I "$WORK/net.py" serve tcp 25565 pi $V6ARG & PIDS="$PIDS $!"
 ip netns exec "$P" python3 -I "$WORK/net.py" serve tcp 2222 pi $V6ARG & PIDS="$PIDS $!"
 sleep 0.5
 
+if want core; then
 echo "== baseline (no game-share rules)"
 expect "friend reaches Pi-local tcp/25565 over IPv4" "$(probe tcp $TS4 25565)" "pi:*"
 expect6 "friend reaches Pi-local tcp/25565 over IPv6" "$(probe tcp $TS6 25565)" "pi:*"
@@ -306,8 +312,35 @@ run_ok "apply" gs apply
 expect "UDP forwarded again after apply" "$(probe udp $TS4 2456)" "lan:*"
 expect "reply reaches a client using the game port as source port" "$(probe udp $TS4 2456 100.64.0.2 2456)" "lan:*"
 
+echo "== Tailscale down: stopping still works"
+echo down > "$WORK/ts_state"
+run_fail "on refused while Tailscale is down" "tailscaled" gs on --profile mc --no-ttl
+run_ok "off --profile val with Tailscale down" gs off --profile val
+expect "UDP stopped" "$(probe udp $TS4 2456)" "TIMEOUT"
+echo up > "$WORK/ts_state"
+
+echo "== suspend / del / unreserve"
+run_ok "on --profile mc --no-ttl" gs on --profile mc --no-ttl
+run_ok "suspend" gs suspend
+expect "suspend stops TCP" "$(probe tcp $TS4 25565)" "TIMEOUT"
+run_ok "del all --yes" gs del all --yes
+expect "deleted rule's port stays guard-reserved" "$(probe tcp $TS4 25565)" "TIMEOUT"
+run_ok "unreserve tcp 25565 --yes" gs unreserve tcp 25565 --yes
+expect "unreserved: Pi-local tcp/25565 reachable again" "$(probe tcp $TS4 25565)" "pi:*"
+
+echo "== foreign table is never replaced"
+run_ok "unreserve udp 2456 --yes" gs unreserve udp 2456 --yes
+inp nft delete table ip game_share_managed
+inp nft delete table ip6 game_share_managed
+inp nft add table ip game_share_managed
+inp nft add chain ip game_share_managed somebody_elses
+run_fail "apply refuses foreign table" "refusing to replace" gs apply
+expect "foreign table left intact" "$(inp nft list table ip game_share_managed)" "*somebody_elses*"
+fi
+
+if want public; then
 echo "== public allow (global source IP)"
-run_ok "add udp/30000 -> 2456" gs add udp 30000 "$LANIP" 2456 --profile pub
+run_ok "add udp/30000 -> 2999" gs add udp 30000 "$LANIP" 2999 --profile pub
 expect "not allowed yet" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
 run_fail "renew never creates an allow" "No live allow" gs allow pub 9.9.9.10 --renew
 run_ok "allow 9.9.9.10" gs allow pub 9.9.9.10 --ttl 1h
@@ -326,25 +359,16 @@ expect "ban survives the re-render" "$(inp nft list set ip game_share_managed ba
 wprobe udp 9.9.9.1 30000 9.9.9.10 4000 >/dev/null
 run_ok "unallow" gs unallow pub 9.9.9.10
 expect "established flow (target port differs) is cut" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+expect "no live allow: public traffic to the port is not banned" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0; inp nft list set ip game_share_managed ban | grep -c 9.9.9.12)" "*0"
+run_ok "allow again" gs allow pub 9.9.9.10 --ttl 1h
+expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 run_ok "del pub" gs del --profile pub --yes
+expect "del cuts the established public flow" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+expect "del drops the profile's allows" "$(gs allows | grep -c '^pub ' || true)" "0"
 run_ok "unreserve udp 30000" gs unreserve udp 30000 --yes
+fi
 
-echo "== Tailscale down: stopping still works"
-echo down > "$WORK/ts_state"
-run_fail "on refused while Tailscale is down" "tailscaled" gs on --profile mc --no-ttl
-run_ok "off --profile val with Tailscale down" gs off --profile val
-expect "UDP stopped" "$(probe udp $TS4 2456)" "TIMEOUT"
-echo up > "$WORK/ts_state"
-
-echo "== suspend / del / unreserve"
-run_ok "on --profile mc --no-ttl" gs on --profile mc --no-ttl
-run_ok "suspend" gs suspend
-expect "suspend stops TCP" "$(probe tcp $TS4 25565)" "TIMEOUT"
-run_ok "del all --yes" gs del all --yes
-expect "deleted rule's port stays guard-reserved" "$(probe tcp $TS4 25565)" "TIMEOUT"
-run_ok "unreserve tcp 25565 --yes" gs unreserve tcp 25565 --yes
-expect "unreserved: Pi-local tcp/25565 reachable again" "$(probe tcp $TS4 25565)" "pi:*"
-
+if want relay; then
 echo "== relay: internet -> A (allow) -> B over Tailscale -> game server"
 # A is the Pi namespace; B is the friend namespace with its own game-share.
 mkdir -p "$WORK/b/state" "$WORK/b/etc" "$WORK/b/bin"
@@ -391,15 +415,7 @@ expect "A revoke cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.
 run_ok "A: del relay" gs del --profile relay --yes
 run_ok "A: unreserve tcp 25565" gs unreserve tcp 25565 --yes
 run_ok "A: unreserve udp 30001" gs unreserve udp 30001 --yes
-
-echo "== foreign table is never replaced"
-run_ok "unreserve udp 2456 --yes" gs unreserve udp 2456 --yes
-inp nft delete table ip game_share_managed
-inp nft delete table ip6 game_share_managed
-inp nft add table ip game_share_managed
-inp nft add chain ip game_share_managed somebody_elses
-run_fail "apply refuses foreign table" "refusing to replace" gs apply
-expect "foreign table left intact" "$(inp nft list table ip game_share_managed)" "*somebody_elses*"
+fi
 
 echo
 echo "passed: $PASS  failed: $FAIL"

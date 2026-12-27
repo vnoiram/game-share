@@ -782,7 +782,7 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([7,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([8,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -1001,6 +1001,9 @@ def render(s, ts, guard_only=False):
         *[f'  ct status dnat ct original proto-dst {n} ip daddr {dst} {p} dport {dp} counter drop'
           for p,n,dst,dp in sorted({(p,n,r['target'],r['target_port']) for r in s['rules']
                                     if r['target_port']!=r['port'] for p,n in keys(r)})],
+        # Same for deleted rules, whose target is no longer known.
+        *[f'  ct status dnat meta l4proto {p} ct original proto-dst {n} counter drop'
+          for p,n in sorted(set(map(tuple,s['reserved']))-{k for r in s['rules'] for k in keys(r)})],
         *[f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))],' }',
         ' chain input {','  type filter hook input priority -5; policy accept;',*local,' }','}',
         f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',
@@ -1399,7 +1402,9 @@ def mutate(s, args):
             ids={r['id'] for r in s['rules']} if parsed is None else parsed
         unknown=ids-{r['id'] for r in s['rules']}
         if unknown: raise ValueError(f'Unknown IDs: {sorted(unknown)}')
-        if args.cmd=='del': s['rules']=[r for r in s['rules'] if r['id'] not in ids]
+        if args.cmd=='del':
+            before=s['rules']; s['rules']=[r for r in before if r['id'] not in ids]
+            drop_orphan_allows(s,before)
         else:
             for r in s['rules']:
                 if r['id'] in ids:
@@ -1468,6 +1473,13 @@ def remove_allows(s, profile=None, ip=None):
                          and (ip is None or a['ip']==ip))]
 
 
+def drop_orphan_allows(s, before):
+    # Deleting a profile's last rule ends its allows too; otherwise a new
+    # profile of the same name would silently inherit them.
+    gone={r.get('profile','') for r in before}-{r.get('profile','') for r in s['rules']}
+    s['allows']=[a for a in s.get('allows',[]) if a['profile'] not in gone]
+
+
 def expire_rules(s, now=None):
     now=int(time.time()) if now is None else now
     for r in s['rules']:
@@ -1482,8 +1494,10 @@ def apply_expiry(s, now, boot=False):
     # delete it outright instead of merely turning it OFF.
     s['last_expire']=now
     if boot:
-        s['rules']=[r for r in s['rules']
+        before=s['rules']
+        s['rules']=[r for r in before
                     if not (r['enabled'] and r.get('expires',2**63)<=now)]
+        drop_orphan_allows(s,before)
         expire_rules(s,now)
     else:
         expire_rules(s,now)

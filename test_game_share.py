@@ -1259,6 +1259,18 @@ class PublicHostTests(unittest.TestCase):
     self.assertEqual(json.loads(db.read_text())['allows'],[])
 
 
+class ProfileRemovalTests(unittest.TestCase):
+ state=DosbanRateTests.state
+ def test_del_and_boot_cleanup_end_allows(self):
+  s=self.state(); g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(s['allows'],[])
+  self.assertIn('ct original proto-dst 25565 counter drop',g.render(s,'100.100.10.20'))
+  s=self.state(); s['rules'][0]['expires']=1; g.apply_expiry(s,1000,boot=True)
+  self.assertEqual((s['rules'],s['allows']),([],[]))
+ def test_allows_kept_while_profile_has_rules(self):
+  s=self.state(); s['next_id']=3; s['reserved'].append(['udp',1]); s['rules'].append(dict(s['rules'][0],id=2,proto='udp',port=1))
+  g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(len(s['allows']),1)
+
+
 class SetPersistenceTests(unittest.TestCase):
  def test_dump_keeps_saved_blocklist_when_kernel_set_is_empty(self):
   def fake(argv,**kw):

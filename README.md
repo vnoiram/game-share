@@ -26,7 +26,7 @@ game-share doctor
 Debian／Ubuntu 系の例です。他のディストリビューションでは、パッケージ名とインストール方法を読み替えてください。
 
 ```sh
-sudo apt install python3 nftables iproute2
+sudo apt install python3 nftables iproute2 conntrack
 sudo install -m 644 game-share-expire.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable game-share-expire.service
@@ -39,7 +39,7 @@ systemd の代わりに OpenRC 用スクリプトを使います。
 `sudo` が無い環境では `doas` か root で実行してください。
 
 ```sh
-apk add python3 nftables iproute2 tailscale-openrc
+apk add python3 nftables iproute2 conntrack-tools tailscale-openrc
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/game-share.conf
 sysctl -p /etc/sysctl.d/game-share.conf
 rc-update add tailscale default
@@ -537,7 +537,7 @@ BAN と blocklist の判定は forward フックでも行います。既存接�
 
 - allow 毎 200pps 超（burst 400）は drop
 - 同時接続 `ct count` 50 超は BAN 追加（1 時間）＋drop。BAN は revoke 扱いで allow も失効します
-- 条件付き BAN（毎秒 200 件超の新規接続で BAN 追加）は許可済みでも発火。確立済み通信のパケット数は数えません
+- 条件付き BAN（既定で毎秒 200 件超の新規接続で BAN 追加）は許可済みでも発火。確立済み通信のパケット数は数えません
 
 明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。
 
@@ -602,13 +602,13 @@ CrowdSec の既定 BAN は 4 時間です。
 | allow | 発行 → 延長（在席、ボイス、通信。最大寿命 24h で打ち切り）→ 失効 / unallow / revoke | forward accept は有効 IP 限定。失効で切断し conntrack 削除 |
 | 接続（自然解消） | 確立 → 相手やゲーム側の切断、無通信タイムアウト → conntrack 消滅 → 許可済みに戻る（TTL が残れば再接続可） | コード不要（カーネル任せ）だが遷移として明記 |
 | 接続（異常） | 確立 → 失効 / OFF / suspend / del → 強制切断（相手は接続中のつもり。再送 drop の後にタイムアウト） | gate / forward drop と conntrack 削除 |
-| ルール削除 | ON → del / unreserve → ガード解除 | conntrack 削除 |
-| 不一致 | カーネル改ざん / 手動削除 → mismatch → apply で復旧 / suspend で停止 | 停止系コマンドだけ許可 |
+| ルール削除 | ON → del（予約は残り、プロファイル最後のルールなら allow も削除）→ unreserve でガード解除 | forward drop と conntrack 削除 |
+| 不一致 | カーネル改ざん / 手動削除 → mismatch → apply で復旧 / suspend で停止 | allow / unallow も保存状態を再描画する。on などは拒否 |
 | bot 再起動 | granted 期限内は復元、期限を跨ぐと失効。トークン未償還は受け口を再起動 | - |
 | トークン | 発行 → 5 分以内に 1 回だけ償還（失敗時は消費しない） | - |
 | granted | 許可時に期限付きで記録 → 延長で更新 → 失効で削除 | - |
 | ワンショット | 最寄り期限に設置 → 発火（`last_expire` 記録）/ 未発火は起動時フックで削除 | - |
-| カーネル | fingerprint 照合。不一致時は停止系コマンドだけ許可 | - |
+| カーネル | fingerprint 照合。詳細は状態遷移図の⑤ | - |
 
 ## 既存モデルとの比較
 
@@ -625,85 +625,142 @@ fwknop（Single Packet Authorization）との比較です。
 
 UDP 自体に状態は無く、相手の認識とはずれます。切断後も相手は接続中のつもりで再送し、タイムアウトで初めて切断を認識します。
 
-### 公開経路（allow）
+図は 5 枚に分けています。1 つの接続に対して、①〜③は同時に成り立つ別々の状態です。
+
+### ① 公開経路（allow と接続）
 
 ```mermaid
 stateDiagram-v2
-    CLOSED: CLOSED 未許可
-    AUTHORIZED: AUTHORIZED 許可済み
-    ESTABLISHED: ESTABLISHED 確立
+    CLOSED: CLOSED 許可なし
+    AUTHORIZED: AUTHORIZED 許可済み・接続なし
+    ESTABLISHED: ESTABLISHED 接続中
+    DORMANT: DORMANT 許可は残るが転送停止
     CUT: CUT 強制切断（相手は接続中のつもり）
-    DROPPED: DROPPED（暫くdrop継続、相手はタイムアウトで切断認識）
-    CLOSED --> AUTHORIZED: URL償還 / allow追加
+    [*] --> CLOSED
+    CLOSED --> AUTHORIZED: allow / URL償還
+    CLOSED --> DORMANT: プロファイルOFF中の allow
+    CLOSED --> CLOSED: mode=tailscale は allow を拒否
     AUTHORIZED --> ESTABLISHED: 最初のパケット / DNAT
-    ESTABLISHED --> AUTHORIZED: 自然解消（許可期限内）= conntrack期限切れ
-    AUTHORIZED --> CLOSED: 失効（接続無し）
-    ESTABLISHED --> ESTABLISHED: 延長（最大24h）
-    ESTABLISHED --> CUT: 失効
-    CUT --> DROPPED: cutにより conntrack削除後 自動遷移
-    CLOSED --> BANNED: 未許可・IP spoof不一致 / drop＋1時間BAN
-    DROPPED --> CLOSED: 相手タイムアウト認識 / 終了
-    DROPPED --> AUTHORIZED: 再ノック / 再許可
-    ESTABLISHED --> BANNED: 許可済みでもDoS: dosban 既定200pps超 / BAN追加
-    AUTHORIZED --> BANNED: 許可済みでもDoS: dosban 既定200pps超 / BAN追加
-    AUTHORIZED --> BANNED: ct count 50超 / connlimit BAN追加
-    ESTABLISHED --> BANNED: ct count 50超 / connlimit BAN追加
-    CLOSED --> CLOSED: DoS: Web受け口 30回/10分超 / 429 drop
-    note right of DROPPED: ※ CLOSEDは便宜上の状態名。実態は全てdropしている
-    BANNED: BANNED 一時BAN（全IN drop、通常dropと別扱い）
-    AUTHORIZED --> BANNED: 本人が失効させて取り直し / 古いIPを1時間BAN
-    ESTABLISHED --> BANNED: revoke・unallow / そのIPを1時間BAN
-    BANNED --> CLOSED: BAN期限切れ（allowはBAN時に削除済み）
-    AUTHORIZED --> AUTHORIZED: 再起動 / 期限確認後に復旧
-    ESTABLISHED --> AUTHORIZED: 再起動 / 期限確認後に復旧（接続は切れる）
-    BANNED --> BANNED: 3回目 / 永久BAN（再起動後も復元）
-    BANNED --> AUTHORIZED: 再allow（同一IP）後にBAN期限切れ
-    DORMANT: DORMANT allow保持・profile OFF
-    TOKEN: TOKEN ワンタイムURL発行済み
-    GRANTED: GRANTED bot側allow記録
-    BLOCKLISTED: BLOCKLISTED blocklist掲載
-    AUTHORIZED --> DORMANT: profile off・switch / allow保持
-    ESTABLISHED --> DORMANT: profile off・switch / 接続切断・allow保持
-    DORMANT --> AUTHORIZED: profile on・switch復帰（期限内）
-    DORMANT --> CLOSED: 失効・suspend・del
-    CLOSED --> TOKEN: /allow・webhook / URL発行
-    TOKEN --> AUTHORIZED: URL償還成功 / トークン消費
-    TOKEN --> GRANTED: URL償還成功 / bot記録
-    TOKEN --> CLOSED: トークン期限切れ（失敗は消費されず期限内再試行可）
-    GRANTED --> AUTHORIZED: ticker延長（在席・ボイス・実通信）
-    GRANTED --> CLOSED: 期限切れ・最大24h到達後TTL満了・suspend検知で破棄
-    CLOSED --> BLOCKLISTED: blocklist掲載 / 初回drop
-    AUTHORIZED --> BLOCKLISTED: blocklist掲載 / drop
-    ESTABLISHED --> BLOCKLISTED: blocklist更新で掲載 / 既存接続も切断
-    BLOCKLISTED --> CLOSED: 次回blocklist更新で除外
-    BANNED --> CLOSED: unban手動解除 / 履歴も削除
-    CLOSED --> CLOSED: mode=tailscale / allow拒否
+    AUTHORIZED --> AUTHORIZED: 延長 / 再allow
+    AUTHORIZED --> CLOSED: 失効・unallow・suspend・del・IP変更時の旧IP
+    AUTHORIZED --> DORMANT: off・switch・ルールTTL切れ・mode=tailscale
+    ESTABLISHED --> ESTABLISHED: 延長 / 再描画（applyなど）
+    ESTABLISHED --> ESTABLISHED: rate_pps 超過分だけ drop
+    ESTABLISHED --> AUTHORIZED: 自然解消 / ホスト再起動
+    ESTABLISHED --> CUT: 許可の終了（AUTHORIZED から CLOSED と同じ条件）
+    ESTABLISHED --> CUT: 転送停止（AUTHORIZED から DORMANT と同じ条件）
+    CUT --> CLOSED: 許可が終了していた場合
+    CUT --> DORMANT: 許可が残っている場合
+    DORMANT --> AUTHORIZED: on・switch・mode 復帰（許可期限内）
+    DORMANT --> CLOSED: 失効・unallow・suspend・del
 ```
 
-### Tailscale 経路
+- CLOSED でパケットが drop されるのは、そのプロファイルに有効な allow が 1 つでもある間です。誰も許可されていない間、game-share は公開側の同ポートに触れません。ホスト自身のサービスが同じポートで待ち受けていれば、そこへ届きます。
+- 再起動時は、期限を確認してから許可を復旧します。停止中に期限が切れたルールは削除し、ルールが無くなったプロファイルの allow も削除します。
+
+### ② BAN と blocklist（送信元 IP ごと）
 
 ```mermaid
 stateDiagram-v2
-    CLOSED: CLOSED OFF
-    LISTEN: LISTEN ON
-    ESTABLISHED: ESTABLISHED 確立
-    CUT: CUT 強制切断
-    DROPPED: DROPPED
-    CLOSED --> LISTEN: on / DNAT追加
-    LISTEN --> CLOSED: off（接続無し）
-    LISTEN --> ESTABLISHED: パケット / gate return
-    ESTABLISHED --> LISTEN: 自然解消 = conntrack期限切れ
-    ESTABLISHED --> CUT: off・期限切れ・suspend・del
-    CLOSED --> DROPPED: OFF中 / input drop
-    CUT --> DROPPED: cutにより conntrack削除後 自動遷移
-    DROPPED --> CLOSED: 相手タイムアウト認識 / 終了
-    LISTEN --> CLOSED: TTL期限切れ（接続無し）
-    note right of DROPPED: ※ CLOSEDは便宜上の状態名。実態は全てdropしている
-    LISTEN --> LISTEN: 再起動 / 期限確認後に復旧
-    ESTABLISHED --> LISTEN: 再起動 / 期限確認後に復旧（接続は切れる）
+    NORMAL: NORMAL 制限なし
+    BANNED: BANNED 一時BAN（1時間）
+    PERMANENT: PERMANENT 永久BAN
+    BLOCKLISTED: BLOCKLISTED 公開リストに掲載
+    [*] --> NORMAL
+    NORMAL --> BANNED: allow が有効なポートへの未許可アクセス（詐称を含む）
+    NORMAL --> BANNED: 同時接続 50 超
+    NORMAL --> BANNED: 新規接続が毎秒 dosban_rate_pps 超
+    NORMAL --> BANNED: Discord の unallow・revoke
+    NORMAL --> NORMAL: ignore_ips は BAN しない（未許可の通信は drop）
+    BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
+    BANNED --> NORMAL: 1時間経過 / unban
+    BANNED --> PERMANENT: 通算3回目
+    PERMANENT --> PERMANENT: 再描画・再起動
+    PERMANENT --> NORMAL: unban（履歴も削除）
+    NORMAL --> BLOCKLISTED: update-blocklist で掲載
+    BLOCKLISTED --> BLOCKLISTED: 更新失敗・再起動（旧リストを維持）
+    BLOCKLISTED --> NORMAL: update-blocklist で除外
 ```
 
-未許可、詐称、DoS 送信元は `ban` セットに 1 時間入ります。その間は Tailscale 経由を除く全 IN が drop されます。
+- BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
+- BAN より前に得た allow は `sync-bans` の時点で削除され、①は CLOSED になります。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
+- 回数の集計と allow の削除は `sync-bans` が行います。bot は 5 分ごとに実行します。**bot を使わない場合は cron などで 1 時間より短い間隔で `game-share sync-bans` を実行してください。** 実行しないと、BAN が解けた後に元の allow が再び有効になり、永久 BAN への昇格も起きません。
+- BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
+
+### ③ ワンタイム URL と bot の許可記録
+
+```mermaid
+stateDiagram-v2
+    NONE: NONE なし
+    TOKEN: TOKEN URL発行済み
+    REDEEMING: REDEEMING 償還処理中
+    GRANTED: GRANTED bot が許可を記録
+    [*] --> NONE
+    NONE --> TOKEN: Discord の allow / webhook
+    NONE --> NONE: 権限なし・回数制限・mode=tailscale で拒否
+    TOKEN --> REDEEMING: URLを開く（同時に開いても 1 件だけ）
+    TOKEN --> NONE: token_ttl 経過
+    TOKEN --> TOKEN: bot 再起動（期限内は有効）
+    REDEEMING --> GRANTED: allow 成功 / ①は AUTHORIZED
+    REDEEMING --> TOKEN: allow 失敗（URLは消費しない）
+    GRANTED --> GRANTED: 在席・ボイス・実通信で延長 / bot 再起動
+    GRANTED --> GRANTED: 別IPで償還（旧IPを取り消し）
+    GRANTED --> NONE: 期限切れ
+    GRANTED --> NONE: unallow・revoke / ②は BANNED
+    GRANTED --> NONE: suspend・del・CLI unallow を検知
+```
+
+- 最初の許可から `max_allow_lifetime`（既定 24 時間）を過ぎた場合と、①が DORMANT の間は延長しません。そのまま期限切れになります。
+- 受け口への要求が送信元ごとに 10 分 30 回を超えると、状態を変えずに 429 を返します。
+
+### ④ Tailscale 経路
+
+```mermaid
+stateDiagram-v2
+    UNMANAGED: UNMANAGED 未登録（game-share は関与しない）
+    CLOSED: CLOSED 予約済み・OFF（drop）
+    LISTEN: LISTEN ON・接続なし
+    ESTABLISHED: ESTABLISHED 接続中
+    CUT: CUT 強制切断
+    [*] --> UNMANAGED
+    UNMANAGED --> CLOSED: add --off・create・import-config・sync-config
+    UNMANAGED --> LISTEN: add・create --on
+    CLOSED --> LISTEN: on・switch
+    CLOSED --> CLOSED: del（ポートの予約は残る）
+    CLOSED --> UNMANAGED: unreserve（ルール削除後のみ）
+    LISTEN --> ESTABLISHED: パケット / DNAT
+    LISTEN --> LISTEN: 再描画・再起動（期限内）
+    LISTEN --> CLOSED: off・他への switch・TTL切れ・suspend・del・mode=public
+    ESTABLISHED --> ESTABLISHED: 再描画（applyなど）
+    ESTABLISHED --> LISTEN: 自然解消 / ホスト再起動
+    ESTABLISHED --> CUT: LISTEN から CLOSED と同じ条件
+    CUT --> CLOSED: 相手はタイムアウトで切断を認識
+```
+
+- ルールは、①の公開経路と④の Tailscale 経路で共通です。`mode` が片方だけの場合、もう片方は ON でも転送しません。
+- Tailscale が停止していても、停止側への遷移は行えます。
+
+### ⑤ 保存状態とカーネルの一致
+
+```mermaid
+stateDiagram-v2
+    NOTABLE: NOTABLE テーブルなし
+    SYNCED: SYNCED 一致
+    MISMATCH: MISMATCH 不一致
+    FOREIGN: FOREIGN 同名の他者テーブル
+    [*] --> NOTABLE
+    NOTABLE --> SYNCED: 最初の変更 / 起動時フックが復旧
+    SYNCED --> SYNCED: 通常の変更
+    SYNCED --> NOTABLE: 再起動・テーブルの手動削除
+    SYNCED --> MISMATCH: 改変・適用失敗・Tailscale IP の変更・版の更新
+    MISMATCH --> SYNCED: apply・suspend・allow・unallow・期限到来時の expire
+    MISMATCH --> SYNCED: off・del・unreserve（全ルールが OFF になる場合のみ）
+    MISMATCH --> MISMATCH: on・switch・add などは拒否
+    SYNCED --> FOREIGN: 構成の異なるテーブルに置き換わった
+    NOTABLE --> FOREIGN: 他者が同名テーブルを作成
+    FOREIGN --> FOREIGN: 変更を拒否（停止だけは保存）
+    FOREIGN --> NOTABLE: 手動で削除
+```
 
 ## テスト
 
@@ -721,5 +778,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
+# 一部だけ: GSIT_ONLY=core / public / relay（同時に実行できます）
+sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 
