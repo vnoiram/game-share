@@ -787,6 +787,13 @@ class StateTransitionTests(unittest.TestCase):
  def test_expired_allow_no_forward_accept(self):
   out=g.render(self.base(int(time.time())-10),'100.100.10.20')
   self.assertNotIn('8.8.8.8',out)
+ def test_dormant_allow_has_no_rules(self):
+  live=int(time.time())+3600
+  off=self.base(live); off['rules'][0]['enabled']=False
+  ts_only=self.base(live); ts_only['mode']='tailscale'
+  for s in (off,ts_only):
+   rules=[l for l in g.render(s,'100.100.10.20').splitlines() if '8.8.8.8' in l and 'elements =' not in l]
+   self.assertEqual(rules,[])
  def test_flush_skips_enabled_ports(self):
   s=self.base(int(time.time())+3600); calls=[]
   orig=g.subprocess.run

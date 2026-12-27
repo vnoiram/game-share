@@ -634,6 +634,15 @@ elem delete ban
 gs unallow "$prof" 9.9.9.10 --no-ban >/dev/null 2>&1
 done
 
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1; gs allow rel 9.9.9.10 --ttl 1h >/dev/null 2>&1
+cut "off cuts the flow while the allow stays (dormant)" 30000 gs off --profile lan
+expect "dormant: the allow is still recorded" "$(gs allows)" "*lan 9.9.9.10*"
+expect "dormant: closed, though another profile is live" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "dormant: no accept for that port" "$(inp nft list chain ip game_share_managed forward | grep -c '9.9.9.10.*proto-dst 30000.*accept' || true)" "0"
+run_ok "wake it up" gs on --profile lan
+expect "awake: forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+gs unallow lan 9.9.9.10 --no-ban >/dev/null 2>&1; gs unallow rel 9.9.9.10 --no-ban >/dev/null 2>&1
+
 inp nft -f - <<N
 table ip foreign {
  chain n { type nat hook prerouting priority -100; udp dport 31000 dnat to $LANIP:3000; tcp dport 31001 redirect to :25565; }
