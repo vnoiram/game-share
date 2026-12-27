@@ -679,6 +679,8 @@ cut "retarget cuts the flow to the old server" 30000 retarget 192.168.77.11
 expect "a new flow reaches the new one" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
 retarget "$LANIP" >/dev/null 2>&1
 storm udp 9.9.9.1 30000 9.9.9.10
+expect "banned: own requests to that address are still answered" "$(inp python3 -I "$WORK/net.py" probe udp 9.9.9.10 3001)" "wan:*"
+expect "banned: but it cannot reach this host" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
 expect "banned after a flood" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
 gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
 expect "allowed again: back in at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"

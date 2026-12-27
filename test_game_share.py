@@ -861,7 +861,7 @@ class LeakFixTests(unittest.TestCase):
         s=self.state(); s['ignore_ips']=['1.2.3.4']
         r=g.render(s,'100.100.10.20')
         self.assertIn('169.254.0.0/16, 1.2.3.4 }',r)
-        self.assertIn('meter dosban',r)
+        self.assertIn('meter dosban_',r)
     def test_flush_removed_allow(self):
         s=self.state()
         with patch.object(g,'cmd_path',return_value='/usr/sbin/conntrack'), patch.object(g.subprocess,'run') as run:
@@ -1201,7 +1201,7 @@ class DosbanRateTests(unittest.TestCase):
   s=self.state(); s['dosban_rate_pps']=500
   r=g.render(s,'100.100.10.20')
   self.assertIn('limit rate over 500/second burst 1000 packets',r)
-  self.assertNotIn('meter dosban { ip saddr limit rate over 200/second',r)
+  self.assertNotRegex(r,r'meter dosban\S* \{ ip saddr limit rate over 200/second')
  def test_fingerprint_includes_rate(self):
   a=self.state(); b=self.state(); b['dosban_rate_pps']=500
   self.assertNotEqual(g.fingerprint(a,'100.100.10.20'),g.fingerprint(b,'100.100.10.20'))
@@ -1329,6 +1329,16 @@ class ProfileRemovalTests(unittest.TestCase):
     for name in ('input','forward'): self.assertEqual(self.chain(r,'ip6',name).count(rule),n)
   s=self.state(); s['rules']=[]; s['reserved']=[]; s['allows']=[]
   self.assertNotIn('ip6 saddr',g.render(s,'100.100.10.20'))  # nothing registered: hands off
+ def test_meter_names_are_unique(self):
+  s=self.state(); s['dosban_ports']=None
+  names=[l.split(' meter ')[1].split()[0] for l in g.render(s,'100.100.10.20').splitlines() if ' meter ' in l]
+  self.assertGreater(len(names),8); self.assertEqual(len(names),len(set(names)))
+  for name in ('dosban',names[0]): self.assertIsNotNone(g.live_chains([{'set':{'family':'ip','table':g.TABLE,'name':name}}]))
+  self.assertIsNone(g.live_chains([{'set':{'family':'ip','table':g.TABLE,'name':'dosban_other'}}]))
+ def test_input_replies_pass_a_ban_but_not_the_blocklist(self):
+  c=self.chain(g.render(self.state(),'100.100.10.20'),'ip','input')
+  order=[next(i for i,l in enumerate(c) if x in l) for x in ('@blocklist','ct direction reply counter accept','@ban','tcp dport 25565')]
+  self.assertEqual(order,sorted(order))
  def test_one_unauthorised_packet_does_not_ban(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertRegex(l,r'limit rate over|ct count over')

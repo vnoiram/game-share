@@ -766,7 +766,7 @@ def live_chains(live):
             if not isinstance(t,dict) or t.get('name')!=TABLE or t.get('family') not in EXPECTED_CHAINS: return None
         elif 'set' in x:
             st = x['set']
-            if not isinstance(st,dict) or st.get('table')!=TABLE or st.get('name') not in ('connlimit','ban','allowed','blocklist','dosban') or st.get('family')!='ip': return None
+            if not isinstance(st,dict) or st.get('table')!=TABLE or not re.fullmatch(r'connlimit|ban|allowed|blocklist|dosban(_(tcp|udp)_\d+)?', str(st.get('name'))) or st.get('family')!='ip': return None
         elif 'metainfo' in x:
             continue  # real nft -j output starts with a metainfo element
         else:
@@ -799,7 +799,7 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([19,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([20,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -1046,12 +1046,16 @@ def render(s, ts, guard_only=False):
                       ' set allowed {','  type ipv4_addr; size 65535; flags dynamic,timeout;',*allowed_elements(s),' }',
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
         _dosban_rate = dosban_rate_pps(s)
+        # One meter per port: nft 1.0.9 cannot load a name used by two rules.
         ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
-               *[f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
+               *[f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         pre = ban + pre
-        local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
-                 f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop'] + local
+        # Replies to this host's own requests pass even from a banned source:
+        # a flood with a forged source must not cut it off from, say, its DNS
+        # server. The blocklist cannot be influenced that way and comes first.
+        local = [f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop', replies,
+                 f'  iifname != "{TS_IF}" ip saddr @ban counter drop', *closed]
     pre += pre_closed  # last: after the allow DNAT and the ban rules
     return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',*connlimit,
         ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',

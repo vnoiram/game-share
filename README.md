@@ -625,13 +625,13 @@ OFF や期限切れ時は conntrack エントリも削除します。`conntrack`
 
 次の送信元は `ban` セットに入ります。未許可のアクセスは drop だけで、BAN しません。
 
-- 新規接続が毎秒 `dosban_rate_pps`（既定 200）件を超えた（allow が有効なゲームポートと `dosban_ports`）
+- 1 つのポートへの新規接続が毎秒 `dosban_rate_pps`（既定 200）件を超えた（allow が有効なゲームポートと `dosban_ports`。ポートごとに数えます）
 - allow が有効なゲームポートへの同時接続が 50 を超えた
 - `unallow`、`revoke`
 
 前の 2 つ（自動 BAN）は、LAN（プライベート IP）と `ignore_ips` には行いません。
 
-BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。
+BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例外は、このホスト自身が始めた通信への応答だけです。送信元を詐称されて DNS サーバーなどが BAN されても、名前解決は止まりません（blocklist の IP からの応答は drop します）。
 
 revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。Discord でも CLI でも同じです。CLI では `--no-ban` で BAN を省けます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
 
@@ -795,7 +795,7 @@ stateDiagram-v2
     [*] --> NORMAL
     NORMAL --> NORMAL: 未許可アクセス（詐称を含む）は drop だけ
     NORMAL --> BANNED: 同時接続 50 超
-    NORMAL --> BANNED: 新規接続が毎秒 dosban_rate_pps 超
+    NORMAL --> BANNED: 1 ポートへの新規接続が毎秒 dosban_rate_pps 超
     NORMAL --> BANNED: unallow・revoke（Discord と CLI で共通）
     NORMAL --> NORMAL: ignore_ips と LAN は自動 BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
@@ -809,7 +809,7 @@ stateDiagram-v2
     BLOCKLISTED --> NORMAL: update-blocklist で除外
 ```
 
-- BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
+- BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します（BAN 中でも、このホスト自身が始めた通信への応答は通します）。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
 - BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります（互換モードでは次の `sync-bans` か `expire` の時点）。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は BAN も解除します（revoke による BAN と永久 BAN は上の表のとおり）。blocklist は allow を削除しません。
 - 保存ファイル側の allow の削除と回数の集計は、`sync-bans` やルールの再描画時に行います。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で行います。cron は不要です。
 - BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
