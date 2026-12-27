@@ -1333,6 +1333,16 @@ def check_routes(s):
             raise RuntimeError(f'{target}: no source address on the direct route (masquerade would fail)')
 
 
+def is_local_address(ip):
+    # False only when the kernel says so; unknown counts as local.
+    try: return json.loads(run(['ip','-j','-4','route','get',ip]))[0].get('type')=='local'
+    except (RuntimeError,OSError,ValueError,LookupError,TypeError,AttributeError,subprocess.SubprocessError): return True
+
+
+NOT_LOCAL_HINT = ('is not an address of this host, so allows restricted to it never match and allowed players '
+                  'would be banned. Behind a cloud 1:1 NAT, set discord.public_ip to null')
+
+
 def flush_conntrack(s, removed_allows=None):
     # Best effort: delete conntrack entries for managed ports that are no
     # longer enabled/allowed, so stale UDP pseudo-sessions stop being
@@ -1659,6 +1669,10 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
                 problems.append('IPv4 forwarding is disabled while rules are ON')
         except (RuntimeError,OSError,subprocess.SubprocessError) as e:
             print(name+': WARNING '+clean_output(str(e))); problems.append(name)
+    management = sorted((p,n) for p,n in {tuple(x) for x in s['reserved']} if n in MANAGEMENT_PORTS)
+    if management:
+        print('WARNING: management port(s) '+', '.join(f'{p}/{n}' for p,n in management)
+              +' are registered: this host\'s own services on them are unreachable from every network (del + unreserve to release)')
     when = nearest_expiry(s)
     present = oneshot_present() if when is not None else False
     if present:
@@ -1699,6 +1713,9 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
             if item['preset'] not in entries: raise ValueError(f'{pname}: unknown preset {item["preset"]!r}')
         for warning in profile_alias_map(config)[1]:
             print('WARNING: '+warning)
+        public_ip = (config.get('discord') or {}).get('public_ip')
+        if public_ip and not is_local_address(public_ip):
+            print(f'WARNING: discord.public_ip {public_ip} {NOT_LOCAL_HINT}'); problems.append('discord.public_ip')
         print(f'Config/catalog: OK ({len(entries)} presets, {len(config.get("profiles",{}))} configured profiles)')
     except ValueError as e:
         print('Config/catalog: WARNING '+clean_output(str(e))); problems.append('config/catalog')
@@ -2104,7 +2121,8 @@ def http_client_ip(headers, peer, trust_proxy, header=None):
     # directly, bypassing the proxy: lock the origin to the proxy's ranges,
     # use a tunnel, or Authenticated Origin Pulls.
     if not trust_proxy: return peer
-    return (headers.get(header or 'X-Forwarded-For') or '').split(',')[-1].strip() or peer
+    ip = (headers.get(header or 'X-Forwarded-For') or '').split(',')[-1].strip() or peer
+    return ip[7:] if ip.lower().startswith('::ffff:') else ip  # IPv4-mapped
 
 
 def write_private(path, text, like=None):
@@ -2327,10 +2345,15 @@ def run_bot(config_path):
                     (parse_qs(u.query).get('token') or [''])[0])
                 # Claim it before the slow allow below, so two simultaneous
                 # requests cannot both redeem a one-time link.
-                if t is not None: tokens.pop(h, None)
+                client_ip = self.client_ip()
+                if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None)
             if t is None:
                 self.send_response(403); self.end_headers(); return
-            client_ip = self.client_ip()
+            if not _valid_ipv4(client_ip):
+                # Forwarding is IPv4 only; the link stays valid for a retry.
+                self.send_response(400)
+                self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
+                self.wfile.write('IPv6で接続されています。IPv4の回線で同じリンクを開き直してください。\n'.encode()); return
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
             if ok:
                 old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
@@ -3020,6 +3043,7 @@ def main_once():
                 if args.daddr:
                     d=ipaddress.IPv4Address(args.daddr)
                     if not d.is_global: raise ValueError('--daddr must be a global IPv4 address')
+                    if not is_local_address(str(d)): raise ValueError(f'--daddr/public_ip {d} {NOT_LOCAL_HINT}')
                     entry['daddr']=str(d)
                 s['allows'].append(entry)
             else:

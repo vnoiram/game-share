@@ -1324,6 +1324,17 @@ class PortConflictTests(unittest.TestCase):
     p=Path(d)/'c.json'; p.write_text(json.dumps({'profiles':{'MC':{'preset':'p','warn_port_conflict':bad}}})); g.read_config(p)
 
 
+class PublicIpTests(unittest.TestCase):
+ def test_daddr_must_belong_to_this_host(self):
+  s=DosbanRateTests('test_default_200_burst_400').state(); run=MainTests('test_unreserve').run_main
+  argv=['allow','MC','8.8.8.8','--daddr','9.9.9.9']; live=live_for(s,'100.100.10.20')
+  with patch.object(g,'run',return_value='[{"dst":"9.9.9.9","gateway":"10.0.0.1"}]'), self.assertRaisesRegex(ValueError,'1:1 NAT'):
+   run(argv,s,inspect_value=live)
+  for out in ('[{"type":"local"}]','oops'):  # local, or cannot tell
+   with patch.object(g,'run',return_value=out):
+    self.assertEqual(run(argv,s,inspect_value=live)[1]['s']['allows'][0]['daddr'],'9.9.9.9')
+
+
 class RuleOrderTests(unittest.TestCase):
  def test_allow_then_ban_then_default_drop(self):
   s=DosbanRateTests('test_default_200_burst_400').state()
@@ -1404,6 +1415,12 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual([self.get(url),self.get(url)],[403,403])
    self.assertEqual(sum(c['op']=='allow' for c in calls),2)
   self.run_bot(body,allow_rc=1)
+ def test_ipv6_visitor_keeps_link(self):
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   self.assertEqual(self.get(url,'2001:db8::1'),400); self.assertEqual(calls,[])
+   self.assertEqual(self.get(url,'::ffff:8.8.8.8'),200); self.assertEqual(calls[0]['ip'],'8.8.8.8')
+  self.run_bot(body,trust_forwarded_for=True)
  def test_rate_limit_is_per_visitor_behind_proxy(self):
   def body(invoke,calls,cfg):
    url=invoke('allow',profile='MC').split(': ',1)[1]

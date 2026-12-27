@@ -131,7 +131,7 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
 
 ## 既存版からの更新
 
-1. `sudo game-share validate-config` で既存 config を確認する
+1. `sudo game-share validate-config` で既存 config を確認する。22 などの管理ポートを登録済みの場合は、更新前に旧版で `del` と `unreserve` を行う（登録済みポートは LAN と公開側からも閉じるため、SSH が切れます）
 2. `sudo game-share suspend` で全ルールを OFF にする
 3. `/var/lib/game-share` と `/etc/game-share` をバックアップする
 4. 本体とカタログを更新する。既存の `config.json` は上書きしない
@@ -442,7 +442,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-URL を開いた場所のグローバル IP が許可されます。
+URL を開いた場所のグローバル IPv4 が許可されます。転送は IPv4 のみなので、IPv6 で開くと IPv4 での開き直しを案内します（リンクは消費しません）。URL のドメインに AAAA レコードを付けず、プロキシの IPv6 も無効にしておくと確実です。
 
 Discord でログイン中は 5 分ごとに TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。
 
@@ -498,7 +498,7 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 
 `discord.config_via_discord: false` で、全設定をサーバー側のみに固定できます。
 
-`discord.public_ip` を設定すると、公開 DNAT の宛先をその IP に制限します。設定を推奨します。
+`discord.public_ip` を設定すると、公開 DNAT の宛先をその IP に制限します。グローバル IP が NIC に直接付いている場合は設定を推奨します。クラウドの 1:1 NAT（NIC はプライベート IP）では一致しないため、`null` のままにしてください。
 
 `discord.guild_id` を設定すると、コマンドはそのサーバーへ即時同期されます。
 

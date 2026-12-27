@@ -418,6 +418,11 @@ run_ok "A: add tcp/25565 -> B" gs add tcp 25565 100.64.0.2 --profile relay
 run_ok "A: add udp/30001 -> B" gs add udp 30001 100.64.0.2 --profile relay
 echo '{"mode":"public","profiles":{"relay":{"preset":"minecraft-java"}},"discord":{"allow_ttl":"1h","public_ip":"9.9.9.1"}}' > "$WORK/etc/config.json"
 helper() { echo "$1" | gs bot-helper; }
+cp "$WORK/etc/config.json" "$WORK/etc/good.json"
+sed 's/"public_ip":"9.9.9.1"/"public_ip":"9.9.9.77"/' "$WORK/etc/good.json" > "$WORK/etc/config.json"
+run_fail "A: public_ip that is not on this host is refused" "1:1 NAT" helper '{"op":"allow","profile":"relay","ip":"9.9.9.10"}'
+expect "A: doctor reports it" "$(gs doctor 2>&1 || true)" "*discord.public_ip 9.9.9.77 is not an address*"
+cp "$WORK/etc/good.json" "$WORK/etc/config.json"
 run_ok "A: bot-helper allows the visitor" helper '{"op":"allow","profile":"relay","ip":"9.9.9.10"}'
 run_ok "A: bot-helper renews" helper '{"op":"renew","profile":"relay","ip":"9.9.9.10"}'
 run_fail "A: bot-helper refuses other commands" "unknown operation" helper '{"op":"suspend"}'
