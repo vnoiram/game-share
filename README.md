@@ -356,7 +356,9 @@ Global IP を持つホストに game-share を置く場合、プロファイル�
 ```sh
 sudo game-share allow Minecraft 203.0.113.5 --ttl 6h
 sudo game-share allows
-sudo game-share unallow Minecraft 203.0.113.5
+sudo game-share unallow Minecraft 203.0.113.5            # 許可を消して 1 時間 BAN
+sudo game-share unallow Minecraft 203.0.113.5 --no-ban   # 許可を消すだけ
+sudo game-share unallow Minecraft                        # プロファイル全員の許可を消す（BAN なし）
 # alias でも同じです（Minecraft に aliases: ["MC"] がある場合）
 sudo game-share allow MC 203.0.113.5 --ttl 6h
 ```
@@ -616,13 +618,13 @@ allow 有効ポートへの未許可、詐称、DoS 送信元は、即時 `ban` 
 
 BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。
 
-revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。
+revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。Discord でも CLI でも同じです。CLI では `--no-ban` で BAN を省けます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
 
 過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になります。
 
 友人がワンタイム URL を開いて許可されると、その IP の一時 BAN は解除され、自動 BAN の回数も消えます。許可が切れた後にゲームが自動再接続して BAN された友人も、URL を開き直せばすぐ遊べます。次の BAN は解除されません。
 
-- `/unallow` と `/revoke` による BAN（1 時間待つか、サーバー側で `unban`）
+- `unallow` と `revoke` による BAN（1 時間待つか、サーバー側で `unban`）
 - 永久 BAN（サーバー側で `unban`）
 
 CLI の `allow` は BAN を解除しません。必要なら `unban` も実行してください。
@@ -773,7 +775,7 @@ stateDiagram-v2
     NORMAL --> BANNED: allow が有効なポートへの未許可アクセス（詐称を含む）
     NORMAL --> BANNED: 同時接続 50 超
     NORMAL --> BANNED: 新規接続が毎秒 dosban_rate_pps 超
-    NORMAL --> BANNED: Discord の unallow・revoke
+    NORMAL --> BANNED: unallow・revoke（Discord と CLI で共通）
     NORMAL --> NORMAL: ignore_ips は BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
     BANNED --> NORMAL: 1時間経過 / unban
@@ -810,10 +812,11 @@ stateDiagram-v2
     GRANTED --> GRANTED: 在席・ボイス・実通信で延長 / bot 再起動
     GRANTED --> GRANTED: 別IPで償還（旧IPを取り消し）
     GRANTED --> NONE: 期限切れ
-    GRANTED --> NONE: unallow・revoke / ②は BANNED
-    GRANTED --> NONE: suspend・del・CLI unallow を検知
+    GRANTED --> NONE: unallow・revoke（Discord と CLI で共通）/ ②は BANNED
+    GRANTED --> NONE: suspend・del・一括 unallow・unallow --no-ban（BAN なし）
 ```
 
+- サーバー側で許可を終えた場合、通信はその場で止まります。bot の記録は次の確認時（5 分ごと）に消えます。
 - 最初の許可から `max_allow_lifetime`（既定 24 時間）を過ぎた場合と、①が DORMANT の間は延長しません。そのまま期限切れになります。
 - 受け口への要求が送信元ごとに 10 分 30 回を超えると、状態を変えずに 429 を返します。
 

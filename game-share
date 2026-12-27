@@ -2330,17 +2330,13 @@ def bot_helper(config_path, raw):
                 fcntl.flock(lock, fcntl.LOCK_EX); pardon_ip(ip)
         return rc
     if op == 'unallow':
-        return cli('unallow', profile_arg(), ip_arg())
+        return cli('unallow', profile_arg(), ip_arg(), '--no-ban')  # address replaced by a newer one
     if op == 'revoke':
         # Only an address holding an allow can be banned this way, so the
         # bot cannot be used to ban arbitrary hosts.
         name, ip = profile_arg(), ip_arg()
         if live_allow(name, ip) is None: return 0
-        rc = cli('unallow', name, ip)
-        IGNORE_IPS.update(disc.get('ignore_ips') or [])
-        with (DIR/'lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX); ban_ip(ip)
-        return cli('sync-bans') or rc
+        return cli('unallow', name, ip)
     if op == 'config-set':
         key, value = req.get('key'), req.get('value')
         if not isinstance(key, str) or discord_locked(disc, key): raise ValueError('bot-helper: this setting is locked')
@@ -2879,6 +2875,7 @@ def main_once():
     p.add_argument('--renew',action='store_true',help='extend an existing allow only; never create one')
     p=sub.add_parser('unallow',help='Remove source-IP allows')
     p.add_argument('profile',nargs='?'); p.add_argument('ip',nargs='?')
+    p.add_argument('--no-ban',action='store_true',help='only end the allow; without this, a given IP is also banned for 1 hour')
     sub.add_parser('allows',help='List source-IP allows')
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
@@ -3017,7 +3014,7 @@ def main_once():
                 rows=[r for r in s['rules'] if r.get('profile','')==name]
                 print(f"{name or '(ungrouped)'}: {sum(r['enabled'] for r in rows)}/{len(rows)} saved ON")
             return
-        expire_guard_only=False; pending_ttl=None
+        expire_guard_only=False; pending_ttl=None; unallow_ban=None
         try: ts=ts_ip()
         except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
             # Stopping must stay possible while Tailscale is down: fall back
@@ -3158,7 +3155,14 @@ def main_once():
                     if not is_local_address(str(d)): raise ValueError(f'--daddr/public_ip {d} {NOT_LOCAL_HINT}')
                     entry['daddr']=str(d)
                 s['allows'].append(entry)
+                if any((e['elem']['val'] if isinstance(e,dict) else e)==str(addr) for x in live or []
+                       for e in ((x.get('set') or {}).get('elem') or []) if x['set'].get('name')=='ban'):
+                    print(f'WARNING: {addr} is banned; the allow has no effect until the ban ends or "game-share unban {addr}"',file=sys.stderr)
             else:
+                held=any(a['ip']==args.ip and args.profile in (None,a['profile']) for a in live_allows(s))
+                if args.ip and held and not args.no_ban:
+                    unallow_ban=args.ip
+                    remove_allows(s,None,args.ip)  # a ban ends every allow of the address
                 remove_allows(s,args.profile,args.ip)
             validate(s)
         elif args.cmd!='apply':
@@ -3271,6 +3275,11 @@ def main_once():
             except (RuntimeError,OSError):
                 schedule_expiry(s)  # DB may hold a nearer expiry than armed
                 raise
+        if unallow_ban:
+            # Same as unallow/revoke on Discord.
+            IGNORE_IPS.update(s.get('ignore_ips') or [],
+                              (alias_config(config_path,explicit_config).get('discord') or {}).get('ignore_ips') or [])
+            ban_ip(unallow_ban); dump_set_elements()  # the latter also saves the ban
         if stopping or args.cmd=='expire':
             removed=[a for a in allows_before if a not in s.get('allows',[])]
             flush_conntrack(s, removed_allows=removed)

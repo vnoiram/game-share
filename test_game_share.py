@@ -1411,6 +1411,27 @@ class CompatModeTests(unittest.TestCase):
   self.assertNotIn('ban_compat',s)
 
 
+class UnallowTests(unittest.TestCase):
+ def run_it(self,*argv,**state):
+  s=DosbanRateTests('test_default_200_burst_400').state(); s['allows'].append({'profile':'Other','ip':'8.8.8.8','expires':9999999999}); s.update(state)
+  self.addCleanup(g.IGNORE_IPS.clear); g.IGNORE_IPS.clear()
+  with patch.object(g,'ban_ip') as ban:
+   captured=MainTests('test_unreserve').run_main(['unallow',*argv],s,inspect_value=live_for(s,'100.100.10.20'))[1]
+  return [c.args[0] for c in ban.call_args_list],[a['profile'] for a in captured['s']['allows']]
+ def test_ip_is_banned_like_on_discord(self):
+  self.assertEqual(self.run_it('MC','8.8.8.8'),(['8.8.8.8'],[]))
+  self.run_it('MC','8.8.8.8',ignore_ips=['8.8.8.8']); self.assertIn('8.8.8.8',g.IGNORE_IPS)
+ def test_no_ban_cases(self):
+  self.assertEqual(self.run_it('MC','8.8.8.8','--no-ban'),([],['Other']))
+  self.assertEqual(self.run_it('MC'),([],['Other']))
+  self.assertEqual(self.run_it(),([],[]))
+  self.assertEqual(self.run_it('MC','8.8.4.4')[0],[])  # had no allow
+ def test_allow_warns_about_an_active_ban(self):
+  s=DosbanRateTests('test_default_200_burst_400').state()
+  live=live_for(s,'100.100.10.20')+[{'set':{'family':'ip','table':g.TABLE,'name':'ban','elem':['8.8.8.8']}}]
+  self.assertIn('is banned',MainTests('test_unreserve').run_main(['allow','MC','8.8.8.8'],s,inspect_value=live)[1]['stderr'])
+
+
 class RuleOrderTests(unittest.TestCase):
  def test_allow_then_ban_then_default_drop(self):
   s=DosbanRateTests('test_default_200_burst_400').state()
@@ -1566,8 +1587,8 @@ class BotHelperTests(unittest.TestCase):
   req={'op':'revoke','profile':'MC','ip':'8.8.8.8'}
   self.assertEqual(self.call(req)[1],[])
   _,calls,_=self.call(req,state=self.allowed(1))
-  self.assertEqual(calls[0],['unallow','MC','8.8.8.8']); self.assertEqual(calls[-1],['sync-bans']); self.assertEqual(len(calls),3)
-  self.assertEqual(len(self.call(req,{'ignore_ips':['8.8.8.8']},self.allowed(1))[1]),2)
+  self.assertEqual(calls,[['unallow','MC','8.8.8.8']])
+  self.assertEqual(self.call(dict(req,op='unallow'))[1],[['unallow','MC','8.8.8.8','--no-ban']])
  def test_config_set_preserves_file(self):
   _,_,saved=self.call({'op':'config-set','key':'allow_ttl','value':'2h'})
   self.assertEqual(saved['discord']['allow_ttl'],'2h'); self.assertEqual(saved['preset_file'],'x.json'); self.assertEqual(self.mode,0o640)

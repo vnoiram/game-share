@@ -355,7 +355,7 @@ expect "ON without allow: still closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)"
 expect "no allow: dropped, not banned" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
 run_ok "allow opens it" gs allow shut 9.9.9.12 --ttl 1h
 expect "allowed source reaches the game server" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "lan:*"
-run_ok "unallow closes it" gs unallow shut 9.9.9.12
+run_ok "unallow closes it" gs unallow shut 9.9.9.12 --no-ban
 expect "closed again" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
 run_ok "del shut" gs del --profile shut --yes
 expect "deleted but reserved: closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
@@ -378,9 +378,14 @@ run_ok "re-render with a large blocklist" gs apply
 expect "large blocklist restored" "$(inp nft list set ip game_share_managed blocklist)" "*20.1.99.198*"
 expect "ban survives the re-render" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
 wprobe udp 9.9.9.1 30000 9.9.9.10 4000 >/dev/null
-run_ok "unallow" gs unallow pub 9.9.9.10
+run_ok "unallow --no-ban" gs unallow pub 9.9.9.10 --no-ban
 expect "established flow (target port differs) is cut" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
 expect "no live allow: public traffic to the port is not banned" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0; inp nft list set ip game_share_managed ban | grep -c 9.9.9.12)" "*0"
+run_ok "allow for the unallow test" gs allow pub 9.9.9.10 --ttl 1h
+run_ok "unallow" gs unallow pub 9.9.9.10
+expect "unallow bans the address like Discord does" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.10*"
+expect "allow says so" "$(gs allow pub 9.9.9.10 --ttl 1h 2>&1)" "*9.9.9.10 is banned*"
+run_ok "unban" gs unban 9.9.9.10
 run_ok "allow again" gs allow pub 9.9.9.10 --ttl 1h
 expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 run_ok "add tcp/30002 for someone else" gs add tcp 30002 "$LANIP" 25565 --profile other
