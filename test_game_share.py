@@ -794,6 +794,12 @@ class StateTransitionTests(unittest.TestCase):
   for s in (off,ts_only):
    rules=[l for l in g.render(s,'100.100.10.20').splitlines() if '8.8.8.8' in l and 'elements =' not in l]
    self.assertEqual(rules,[])
+ def test_switch_between_profiles_on_one_port_cuts_the_old_server(self):
+  s=self.base(int(time.time())+3600); s['next_id']=3
+  s['rules'].append({**s['rules'][0],'id':2,'profile':'other','target':'192.168.1.101','enabled':False})
+  out=g.render(s,'100.100.10.20'); drop='ct reply ip saddr 192.168.1.101 ct reply proto-src 7777 counter drop'
+  self.assertIn(drop,out); self.assertLess(out.index(drop),out.index('ip saddr @allowed counter accept'))
+  self.assertNotIn('ct reply ip saddr 192.168.1.100 ct reply proto-src 7777 counter drop',out)
  def test_flush_skips_enabled_ports(self):
   s=self.base(int(time.time())+3600); calls=[]
   orig=g.subprocess.run
@@ -1300,9 +1306,16 @@ class ProfileRemovalTests(unittest.TestCase):
    if l.endswith('accept') and 'ifname "tailscale0"' in l: self.assertIn('ct original ip daddr 100.100.10.20',l)
  def test_replies_pass_before_port_drops(self):
   r=g.render(self.state(),'100.100.10.20'); reply='  ct direction reply counter accept'; drop=' tcp dport 25565 counter drop'
-  for fam,name in (('ip','input'),('ip','forward'),('ip6','prerouting'),('ip6','input')):
+  for fam,name in (('ip','input'),('ip','forward'),('ip6','prerouting'),('ip6','forward'),('ip6','input')):
    c=self.chain(r,fam,name)
    self.assertLess(c.index(reply),min(i for i,l in enumerate(c) if l.endswith(drop)),(fam,name))
+ def test_ipv6_is_closed_the_same_way_in_every_mode(self):
+  for mode in ('both','public','tailscale'):
+   for guard in (True,False):
+    s=self.state(); s['mode']=mode; r=g.render(s,'100.100.10.20',guard_only=guard)
+    for fam in ('ip','ip6'):
+     self.assertIn('  tcp dport 25565 counter drop',self.chain(r,fam,'forward'))
+     self.assertIn('  iifname != "lo" tcp dport 25565 counter drop',self.chain(r,fam,'input'))
  def test_bans_only_judge_traffic_to_this_host(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertIn('fib daddr type local',l)

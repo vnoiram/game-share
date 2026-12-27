@@ -313,7 +313,7 @@ candidate は `create --on` では有効化できません。作成と有効化�
 
 Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
 
-予約ポートは IPv6 でも遮断します。Pi ローカルの同ポートへの到達と、他ツール（Docker など）による IPv6 の転送の両方が対象です。
+予約ポートは IPv6 でも遮断します。Pi ローカルの同ポートへの到達、他ツール（Docker など）による IPv6 の転送、このホストを経由して LAN 内の IPv6 アドレスへ直接届く通信が対象で、公開側も Tailscale 側も同じです。
 
 既存の Tailscale ルールは変更しません。ただし他のファイアウォールとの相互作用は、実機確認が必要です。
 
@@ -897,9 +897,11 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / random（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
+
+`random` は、複数プロファイル・公開・Tailscale・BAN・再起動・ホスト側ファイアウォールをランダムに組み合わせ、操作のたびに実際の通信の結果を、仕様だけから書いたモデル（`tests/random_states.py`）と照合します。`GSIT_SEED` で同じ操作を再現し、`GSIT_STEPS` で長くできます。
 
 ### 外部からの確認
 

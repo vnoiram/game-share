@@ -795,10 +795,11 @@ def fingerprint(s, ts):
                        for r in s['rules'] if r['enabled'])
     reserved = sorted({tuple(x) for x in s['reserved']})
     allows = sorted((a['profile'],a['ip'],a.get('daddr','')) for a in live_allows(s))
+    stopped = sorted((r['proto'],r['port'],r['target'],r['target_port']) for r in s['rules'] if not r['enabled'])
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([13,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([16,ts,enabled,reserved,allows,extra,stopped],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -958,6 +959,9 @@ def render(s, ts, guard_only=False):
     reserved = sorted(set(map(tuple,s['reserved'])))
     for r in s['rules']:
         if guard_only or not r['enabled'] or mode_of(s) == 'public': continue
+        # From Tailscale back into Tailscale cannot work (no masquerade): those
+        # peers connect to the target directly, and the port stays closed here.
+        if ipaddress.IPv4Address(r['target']) in TS_NET: continue
         for p,n in keys(r):
             dst, dp = r['target'], r['target_port']
             m = f'ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n}'
@@ -989,6 +993,14 @@ def render(s, ts, guard_only=False):
                                   f'  ip daddr {a["ip"]} {orig} ip daddr @allowed counter accept']
                     post.append(f'  ip saddr {a["ip"]} ct status dnat meta l4proto {p} ct original proto-dst {n} '
                                 f'ip daddr {dst} {p} dport {dp} counter masquerade')
+    # Profiles may share a port. After switching, an allowed source's running
+    # flow to the server of the stopped one ends (the gate chain does the same
+    # for the Tailscale route).
+    current = {(k, r['target'], r['target_port']) for r in s['rules'] if r['enabled'] for k in keys(r)}
+    stopped = {(k, r['target'], r['target_port']) for r in s['rules'] for k in keys(r)
+               if not guard_only and k in public_drop_keys(s)} - current
+    allow_fwd = [f'  ct status dnat meta l4proto {p} ct original proto-dst {n} ct reply ip saddr {dst} ct reply proto-src {dp} counter drop'
+                 for (p,n),dst,dp in sorted(stopped)] + allow_fwd
     for p,n in reserved:
         # Block stale NAT in both directions, and prevent fallback to Pi-local listeners.
         guard.append(f'  ct status dnat ct original ip daddr {ts} meta l4proto {p} ct original proto-dst {n} counter drop')
@@ -1009,6 +1021,8 @@ def render(s, ts, guard_only=False):
     # port it was translated to: revoked or deleted forwards, and DNAT done by
     # another tool (e.g. Docker). Matches both directions.
     translated = [f'  ct status dnat meta l4proto {p} ct original proto-dst {n} counter drop' for p,n in reserved]
+    # Routed through this host without any DNAT.
+    routed = [f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))]
     local = [replies, *closed]
     rev = fingerprint(s,ts)
     connlimit = []
@@ -1063,12 +1077,13 @@ def render(s, ts, guard_only=False):
         f'  iifname "{TS_IF}" ct status dnat ct direction original ct original ip daddr {ts} counter accept',
         f'  oifname "{TS_IF}" ct status dnat ct direction reply ct original ip daddr {ts} counter accept',
         *translated, replies,
-        *[f'  {p} dport {n} counter drop' for p,n in sorted(forward_drop_keys(s))],' }',
+        *routed,' }',
         ' chain input {','  type filter hook input priority -5; policy accept;',*local,' }','}',
-        # IPv6 is never forwarded or allowed by game-share, only closed.
+        # IPv6 is never forwarded or allowed by game-share, only closed: to this
+        # host, through other tools' DNAT, and routed straight to a LAN address.
         f'table ip6 {TABLE} {{', f' chain {rev} {{ }}',
         ' chain prerouting {','  type filter hook prerouting priority -101; policy accept;',replies,*pre_closed,' }',
-        ' chain forward {','  type filter hook forward priority -5; policy accept;',*translated,' }',
+        ' chain forward {','  type filter hook forward priority -5; policy accept;',*translated,replies,*routed,' }',
         ' chain input {','  type filter hook input priority -5; policy accept;',replies,*closed,' }','}'])+'\n'
 
 

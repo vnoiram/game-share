@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict|compat|paths runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict|compat|paths|random runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -704,6 +704,11 @@ N
 expect "IPv6: another tool's forward works on an unregistered port" "$(wprobe tcp fd01::1 31002)" "lan:*"
 expect "IPv6: but not on a registered one" "$(wprobe tcp fd01::1 25565)" "TIMEOUT"
 inp nft delete table ip6 foreign
+ip -n "$W" route add fd02::/64 via fd01::1
+expect "IPv6: a LAN address is reachable directly" "$(wprobe tcp fd02::10 3002)" "lan:*"
+echo '{"mode":"public"}' > "$WORK/etc/config.json"
+run_ok "register that port" gs add tcp 3002 "$LANIP" --profile six --off
+expect "IPv6: then it is closed from the internet (mode=public)" "$(wprobe tcp fd02::10 3002)" "TIMEOUT"
 fi
 fi
 
@@ -756,6 +761,19 @@ run_ok "other ports do not stop it" setup --init systemd
 rm -r "$R"
 run_ok "OpenRC" setup --init openrc
 expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*init.d/game-share-guard*"
+fi
+
+if want random; then
+fresh
+echo "== random operations compared with a model (GSIT_SEED, GSIT_STEPS)"
+RS="$HERE/random_states.py"
+ip -n "$L" addr add 192.168.77.20/24 dev eth0 2>/dev/null || true
+ip -n "$W" addr add 9.9.9.13/24 dev inet0
+ip -n "$F" route replace "$PILAN/32" via "$TS4" dev ts-peer
+for x in "$P pi" "$L lan" "$F peer"; do ip netns exec "${x% *}" python3 -I "$RS" serve "${x#* }" & PIDS="$PIDS $!"; done
+sleep 0.4
+if python3 -I "$RS" run "$P" "$L" "$F" "$W" ip netns exec "$P" "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK"; then
+  ok "every answer matches the model"; else ng "every answer matches the model" "see above"; fi
 fi
 
 echo
