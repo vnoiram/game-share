@@ -29,7 +29,7 @@ Discord bot の設定変更コマンドで変えた値は、config へ自動で�
 | `discord` | オブジェクト | bot 使用時のみ | `{}` | Discord bot と公開 allow の設定 |
 | `dosban_ports` | 整数の配列 | 任意 | 管理ポート一式 | DoS BAN 対象に追加する TCP ポート |
 | `dosban_profile_ports` | 真偽値 | 任意 | `true` | プロファイルのポートを DoS BAN 対象にするか |
-| `dosban_rate_pps` | 整数 | 任意 | `200` | DoS BAN 判定レート（pps、burst は 2 倍） |
+| `dosban_rate_pps` | 整数 | 任意 | `200` | DoS BAN 判定レート（毎秒の新規接続数、burst は 2 倍） |
 | `allow_global_targets` | 真偽値 | 任意 | `false` | グローバル IP を転送先に許可するか（CGNAT は別条件、下記参照） |
 
 トップレベルのキーは Discord から変更できません。すべてサーバー側設定です。
@@ -141,10 +141,12 @@ IP リテラルと同じ名前のエイリアスは無効です。リテラル�
 重複の扱いは次のとおりです。
 
 - 同じ alias を複数のプロファイルが主張した場合、先に読み込んだ（config に先に書かれた）方が有効です。後から読み込んだプロファイルの、その alias だけが無効になります。プロファイル自体と他の alias は使えます。
-- alias がいずれかのプロファイル名と一致する場合は、プロファイル名が優先され、その alias は無効です。書かれた順序によります。
-alias の照合は大文字小文字・全角半角・濁点の合成/分解を区別しません（例: `mc`、`ＭＣ`、`ﾏｲｸﾗ`）。正規化後に重複する alias も後読み込み側だけ無効になります。
-
+- alias がいずれかのプロファイル名と一致する場合は、書かれた順序によらずプロファイル名が優先され、その alias は無効です。
 - 無効になった alias は `validate-config` と `doctor` が警告し、bot 起動時にもログへ警告します。エラーにはなりません。
+
+CLI では、登録済みルールに同じ名前のプロファイルがあれば、alias よりそちらを優先します。
+
+alias の照合は大文字小文字・全角半角・濁点の合成/分解を区別しません（例: `mc`、`ＭＣ`、`ﾏｲｸﾗ`）。正規化後に重複する alias も後読み込み側だけ無効になります。
 
 alias は config から毎回解決されます。alias の追加・変更に `sync-config` は不要で、bot も `/allow` のたびに config を読み直すため再起動不要です。プロファイル定義そのもの（alias 含む）はサーバー側設定のみで、Discord からは変更できません。
 
@@ -154,7 +156,7 @@ alias は config から毎回解決されます。alias の追加・変更に `s
 注意点が 2 つあります。
 
 - `rate_pps` はサーバー側設定のみです。Discord からは変更できません。
-- DoS BAN の判定は `dosban_rate_pps`（既定 200 pps）で、`rate_pps` には追随しません。`rate_pps` を 500 にする場合は、`dosban_rate_pps` も合わせて上げてください。
+- DoS BAN の判定は `dosban_rate_pps` で、`rate_pps` には追随しません。`rate_pps` は確立済み通信を含む全パケットを、`dosban_rate_pps` は新規接続だけを数えます。
 
 プロファイル定義そのものも Discord から変更できません。
 
@@ -176,7 +178,7 @@ alias は config から毎回解決されます。alias の追加・変更に `s
 
 ### `dosban_ports`
 
-DoS BAN（`dosban_rate_pps`、既定 200 pps 超で 1 時間 BAN）の対象に追加する TCP ポートです。
+DoS BAN（`dosban_rate_pps`、既定 毎秒 200 件超の新規接続で 1 時間 BAN）の対象に追加する TCP ポートです。
 管理ポートや web ポートを守るための設定です。
 
 ```json
@@ -205,7 +207,7 @@ game-share 管理テーブル内の判定にだけ使います。
 
 ### `dosban_rate_pps`
 
-DoS BAN の判定レートです。送信元 IP ごとに、この pps を超えると 1 時間 BAN します。
+DoS BAN の判定レートです。送信元 IP ごとの毎秒の新規接続数（UDP は新しい送信元ポートの数）がこの値を超えると 1 時間 BAN します。確立済み通信のパケットは数えないため、SSH や SCP の大きな転送では発火しません。
 burst は設定値の 2 倍です。
 
 ```json
@@ -355,7 +357,9 @@ allow は、在席・ボイス参加・実通信のいずれかがある間、5 
 
 `ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
 bot 経由の BAN だけでなく、nft 側の未許可到達 BAN、DoS BAN、connlimit BAN からも除外されます。
-反映には bot 起動と `sync-config` が必要です。Discord から変更できません。
+反映には `sync-config` が必要です。bot 使用時は bot も再起動してください。Discord から変更できません。
+
+公開ホストでは、管理用の接続元 IP と DNS リゾルバを必ず入れてください。UDP の送信元詐称により、第三者が任意の IP を BAN させられるためです。
 
 ```json
 "ignore_ips": ["198.51.100.20"]

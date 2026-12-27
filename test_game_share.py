@@ -10,6 +10,8 @@ spec=importlib.util.spec_from_loader(loader.name,loader); g=importlib.util.modul
 _ISOLATED=tempfile.TemporaryDirectory(prefix='game-share-test-')
 g.DIR=Path(_ISOLATED.name)/'state'; g.DB=g.DIR/'rules.json'
 g.CONFIG=Path(_ISOLATED.name)/'config.json'; g.PRESET_FILE=Path(_ISOLATED.name)/'game-presets.json'
+# main() insists on root, but everything it would touch is redirected above.
+g.os.geteuid=lambda: 0
 def live_for(s,ts,guard_only=False):
  # Realistic nft -j shape: both families, base-chain metadata, verdict exprs.
  enabled=sum(len(g.keys(r)) for r in s['rules'] if r['enabled'])
@@ -366,8 +368,8 @@ class MainTests(unittest.TestCase):
  def test_expire_no_reopen_when_not_due(self):
   s=self.state(expires=int(time.time())+3600)
   result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
-  # 6.5.1: the guard table is installed after reboot even when no TTL is
-  # due, but the permanent ON rule is still not reopened (guard_only).
+  # After a reboot, rules that are still valid are restored once the
+  # expiry check has run.
   self.assertFalse(captured['kw'].get('guard_only'))
   self.assertTrue(saved['rules'][0]['enabled'])
  def test_on_preserves_ttl_and_no_ttl_clears(self):
@@ -440,7 +442,7 @@ class SelfReviewTests(unittest.TestCase):
  def test_read_json_special_and_deep(self):
   with self.assertRaises(ValueError): g.read_json('/dev/null')
   with tempfile.TemporaryDirectory() as d:
-   p=Path(d)/'deep.json'; p.write_text('['*20000+']'*20000)
+   p=Path(d)/'deep.json'; p.write_text('['*200000+']'*200000)
    with self.assertRaises(ValueError): g.read_json(p)
  def test_external_warnings_ipv6_device_and_malformed(self):
   self.add()
@@ -680,8 +682,7 @@ class SelfReviewMainTests(MainTests):
 class V651Tests(unittest.TestCase):
  run_main=MainTests.run_main; state=MainTests.state
  def test_expire_after_reboot_permanent_on_installs_guard(self):
-  # Reboot with a permanent ON rule and no TTL: the README promises the
-  # guard (reserved ports blocked) without reopening the forward.
+  # Reboot with a permanent ON rule and no TTL: restored, not guard-only.
   s=self.state()
   result,captured,saved,_=self.run_main(['expire'],s,inspect_value=None)
   self.assertIn('s',captured)
@@ -738,10 +739,12 @@ class AllowTests(unittest.TestCase):
   s=self.state(); s['allows'][0]['expires']=int(time.time())+120
   self.assertEqual(g.nearest_expiry(s),s['allows'][0]['expires'])
  def test_allow_counters_parse(self):
-  live=[{'rule':{'chain':'prerouting','expr':[
-    {'match':{'left':{'payload':{'field':'saddr'}},'right':'8.8.4.4'}},
-    {'match':{'left':{'payload':{'field':'dport','protocol':'tcp'}},'right':25565}},
-    {'counter':{'packets':42,'bytes':100}}]}}]
+  expr=[{'match':{'left':{'payload':{'field':'saddr'}},'right':'8.8.4.4'}},
+    {'match':{'left':{'meta':{'key':'l4proto'}},'right':'tcp'}},
+    {'match':{'left':{'ct':{'key':'proto-dst','dir':'original'}},'right':25565}},
+    {'counter':{'packets':42,'bytes':100}}]
+  live=[{'rule':{'chain':'forward','expr':expr+[{'accept':None}]}},
+        {'rule':{'chain':'forward','expr':expr[:3]+[{'counter':{'packets':7}},{'drop':None}]}}]
   self.assertEqual(g.allow_counters(live),{('8.8.4.4','tcp',25565):42})
  def test_fingerprint_includes_allow(self):
   a=g.fingerprint(self.state(),'100.100.10.20')
@@ -775,8 +778,10 @@ class StateTransitionTests(unittest.TestCase):
    'allows':[{'profile':'mc','ip':'8.8.8.8','expires':allow_expires}]}
  def test_live_allow_forward_accept(self):
   out=g.render(self.base(int(time.time())+3600),'100.100.10.20')
-  self.assertIn('ip saddr 8.8.8.8 ct status dnat counter accept',out)
-  self.assertIn('ip daddr 8.8.8.8 ct status dnat counter accept',out)
+  flow='ct status dnat meta l4proto udp ct original proto-dst 7777'
+  self.assertIn(f'ip saddr 8.8.8.8 {flow} counter accept',out)
+  self.assertIn(f'ip daddr 8.8.8.8 {flow} counter accept',out)
+  self.assertIn(f'ip saddr 8.8.8.8 {flow} limit rate over 200/second burst 400 packets counter drop',out)
  def test_expired_allow_no_forward_accept(self):
   out=g.render(self.base(int(time.time())-10),'100.100.10.20')
   self.assertNotIn('8.8.8.8',out)
@@ -1182,6 +1187,158 @@ class DosbanRateTests(unittest.TestCase):
    with tempfile.TemporaryDirectory() as d:
     cfg=Path(d)/'config.json'; cfg.write_text(json.dumps({'dosban_rate_pps':bad}))
     with self.assertRaises(ValueError): g.read_config(cfg)
+
+
+
+class PublicHostTests(unittest.TestCase):
+ TS='100.100.10.20'
+ state=DosbanRateTests.state
+ def cfg(self,**kw):
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d)/'c.json'; p.write_text(json.dumps(kw)); return g.read_config(p)
+ def test_config_values_that_reach_nft_are_validated(self):
+  for bad in ({'dosban_ports':['22 accept']},{'dosban_ports':[0]},{'dosban_ports':[True]},{'dosban_profile_ports':'no'},
+              {'discord':[]},{'discord':{'ignore_ips':['x']}},{'discord':{'allow_ttl':'soon'}},{'discord':{'max_allow_lifetime':5}},
+              {'profiles':{'A':{'preset':'p','rate_pps':'fast'}}},{'profiles':{'A':{'preset':'p','rate_pps':0}}}):
+   with self.subTest(bad), self.assertRaises(ValueError): self.cfg(**bad)
+  self.cfg(dosban_ports=[22],discord={'ignore_ips':['8.8.8.8'],'allow_ttl':'1h'})
+ def test_rate_pps_reaches_stopped_and_imported_profiles(self):
+  config={'default_target':'192.168.1.100','presets':{'p':[{'proto':'udp','port':7777}]},'profiles':{'A':{'preset':'p','rate_pps':50}}}
+  empty={'next_id':1,'rules':[],'reserved':[]}
+  with patch.object(g,'preset_metadata',return_value={}):
+   for s in (g.sync_profiles(empty,config),g.import_profiles(empty,config)):
+    self.assertEqual(s['rules'][0]['rate_pps'],50)
+ def test_fingerprint_with_mixed_rates_in_one_profile(self):
+  s=self.state(); s['next_id']=3; s['reserved'].append(['udp',1])
+  s['rules'].append(dict(s['rules'][0],id=2,proto='udp',port=1,rate_pps=5))
+  self.assertTrue(g.fingerprint(s,self.TS))
+ def test_ban_uses_remaining_time_not_configured_lifetime(self):
+  e=[{'elem':{'val':'8.8.8.8','timeout':3600,'expires':10}}]
+  self.assertEqual(g._ban_element_parts(e,now=0),['8.8.8.8 timeout 10s'])
+  self.assertEqual(g._ban_episodes(e,now=100),[('8.8.8.8',110)])
+ def test_large_blocklist_restored_over_stdin_with_ranges(self):
+  with tempfile.TemporaryDirectory() as d, patch.object(g,'DIR',Path(d)), patch.object(g.subprocess,'run') as run:
+   run.return_value.returncode=0
+   g.restore_set_elements({'blocklist':[{'range':['5.5.5.0','5.5.7.255']},{'prefix':{'addr':'6.6.6.0','len':24}}]*20000})
+   self.assertLess(sum(map(len,run.call_args[0][0])),1000)
+   self.assertIn('5.5.5.0-5.5.7.255, 6.6.6.0/24',run.call_args[1]['input'])
+ def test_revoked_flow_with_different_target_port_is_dropped(self):
+  s=self.state(); s['rules'][0]['target_port']=7000; s['allows']=[]
+  self.assertIn('ct original proto-dst 25565 ip daddr 192.168.1.100 tcp dport 7000 counter drop',g.render(s,self.TS))
+ def test_active_sources(self):
+  k=('8.8.8.8','udp',1)
+  for before,after,active in ((5,9,True),(5,5,False),(5000,40,True),(5,0,False)):
+   self.assertEqual(bool(g.active_sources({k:before},{k:after})),active)
+  self.assertEqual(g.active_sources({},{k:5}),set())
+ def test_parse_allow_pairs_with_spaces(self):
+  self.assertEqual(g.parse_allow_pairs('My Game 8.8.8.8 until 99 (5s left)\nMC 8.8.4.4 until 9 (0s left)\n'),{('My Game','8.8.8.8'),('MC','8.8.4.4')})
+ def test_http_client_ip(self):
+  h={'X-Forwarded-For':'1.1.1.1, 2.2.2.2','CF-Connecting-IP':'3.3.3.3'}
+  self.assertEqual(g.http_client_ip(h,'9.9.9.9',False),'9.9.9.9')
+  self.assertEqual(g.http_client_ip(h,'9.9.9.9',True),'2.2.2.2')
+  self.assertEqual(g.http_client_ip(h,'9.9.9.9',True,'CF-Connecting-IP'),'3.3.3.3')
+  self.assertEqual(g.http_client_ip({},'9.9.9.9',True),'9.9.9.9')
+ def test_stored_profile_name_beats_config_alias(self):
+  s=self.state(); s['rules'][0]['profile']='mc'
+  config=json.dumps({'profiles':{'Minecraft':{'preset':'minecraft-java','aliases':['mc']}}})
+  _,captured,_,_=MainTests('test_unreserve').run_main(['off','--profile','mc'],s,inspect_value=live_for(s,self.TS),config_text=config)
+  self.assertFalse(captured['s']['rules'][0]['enabled'])
+ def test_renew_keeps_issue_time_and_never_creates(self):
+  s=self.state(); s['allows'][0]['issued']=100; run=MainTests('test_unreserve').run_main
+  _,captured,_,_=run(['allow','MC','8.8.8.8','--renew'],s,inspect_value=live_for(s,self.TS))
+  self.assertEqual(captured['s']['allows'][0]['issued'],100)
+  s['allows']=[]
+  with self.assertRaisesRegex(ValueError,'No live allow'): run(['allow','MC','8.8.8.8','--renew'],s,inspect_value=live_for(s,self.TS))
+ def test_stops_are_recorded_while_kernel_unavailable(self):
+  for argv in (['unallow','MC','8.8.8.8'],['suspend']):
+   with tempfile.TemporaryDirectory() as d:
+    db=Path(d)/'rules.json'; db.write_text(json.dumps(self.state()))
+    with patch.object(g,'DIR',Path(d)),patch.object(g,'DB',db),patch.object(g,'ts_ip',return_value=self.TS),\
+         patch.object(g,'inspect',side_effect=RuntimeError('down')),patch.object(sys,'argv',['game-share']+argv):
+     with self.assertRaisesRegex(RuntimeError,'was recorded'): g.main()
+    self.assertEqual(json.loads(db.read_text())['allows'],[])
+
+
+class SetPersistenceTests(unittest.TestCase):
+ def test_dump_keeps_saved_blocklist_when_kernel_set_is_empty(self):
+  def fake(argv,**kw):
+   elem=[{'elem':{'val':'8.8.8.8','timeout':3600,'expires':60}}] if argv[-1]=='ban' else []
+   return subprocess.CompletedProcess(argv,0,json.dumps({'nftables':[{'set':{'name':argv[-1],'elem':elem}}]}),'')
+  with tempfile.TemporaryDirectory() as d, patch.object(g,'DIR',Path(d)):
+   g._persist_set_elements({'blocklist':['5.5.5.0/24']})
+   with patch.object(g.subprocess,'run',fake): g.dump_set_elements()
+   saved=g._load_persisted_set_elements()
+  self.assertEqual(saved['blocklist'],['5.5.5.0/24']); self.assertEqual(saved['ban'][0]['ip'],'8.8.8.8')
+
+
+class BotHttpTests(unittest.TestCase):
+ """run_bot with a stand-in discord module and the real HTTP endpoint."""
+ def run_bot(self,body,allow_rc=0,**disc):
+  import asyncio,socket,types
+  from unittest.mock import MagicMock
+  with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+  commands={}
+  def command(name,**_):
+   return lambda f: commands.setdefault(name,f)
+  d=types.ModuleType('discord'); d.app_commands=types.SimpleNamespace(
+   CommandTree=lambda c: types.SimpleNamespace(command=command,add_command=lambda x:None),
+   Group=lambda **k: types.SimpleNamespace(command=command),describe=lambda **k:(lambda f:f))
+  for n in ('VoiceChannel','Role','TextChannel','User','Object'): setattr(d,n,object)
+  d.Intents=MagicMock()
+  calls=[]
+  def fake_run(argv,**kw):
+   calls.append(argv[3:]); time.sleep(0.2 if 'allow' in argv else 0)
+   return types.SimpleNamespace(returncode=allow_rc if 'allow' in argv else 0,stdout='',stderr='')
+  def invoke(name,**kw):
+   sent=[]
+   async def send(text,**_): sent.append(text)
+   async def defer(**_): pass
+   i=types.SimpleNamespace(user=types.SimpleNamespace(id=7,roles=[]),channel_id=1,
+    response=types.SimpleNamespace(send_message=send,defer=defer),followup=types.SimpleNamespace(send=send))
+   asyncio.run(commands[name](i,**kw)); return sent[-1]
+  with tempfile.TemporaryDirectory() as tmp:
+   cfg=Path(tmp)/'config.json'
+   cfg.write_text(json.dumps({'profiles':{'MC':{'preset':'p'}},'discord':dict(
+    {'public_base_url':f'http://127.0.0.1:{port}','http_port':port,'token':'t','admin_user_ids':[7]},**disc)}))
+   client=MagicMock(); d.Client=lambda **k: client
+   client.run.side_effect=lambda token: body(invoke,calls,cfg)
+   with patch.dict(sys.modules,{'discord':d}),patch.object(g,'DIR',Path(tmp)/'state'),patch.object(g.subprocess,'run',fake_run):
+    g.run_bot(cfg)
+   client.run.assert_called_once()
+ @staticmethod
+ def get(url,ip='8.8.8.8'):
+  import urllib.request,urllib.error
+  try: return urllib.request.urlopen(urllib.request.Request(url,headers={'X-Forwarded-For':ip}),timeout=5).status
+  except urllib.error.HTTPError as e: return e.code
+ def test_link_redeemed_once_even_when_raced(self):
+  from concurrent.futures import ThreadPoolExecutor
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   with ThreadPoolExecutor(4) as pool: codes=sorted(pool.map(self.get,[url]*4))
+   self.assertEqual(codes,[200,403,403,403])
+   self.assertEqual(sum(c[0]=='allow' for c in calls),1)
+   self.assertIn('8.8.8.8',calls[0])
+   self.assertIn('1件',invoke('unallow')); self.assertIn(['unallow','MC','8.8.8.8'],calls)
+  self.run_bot(body,trust_forwarded_for=True)
+ def test_failed_redeem_keeps_link(self):
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   self.assertEqual([self.get(url),self.get(url)],[403,403])
+   self.assertEqual(sum(c[0]=='allow' for c in calls),2)
+  self.run_bot(body,allow_rc=1)
+ def test_rate_limit_is_per_visitor_behind_proxy(self):
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   self.assertEqual({self.get(url+'x','1.1.1.1') for _ in range(30)},{403})
+   self.assertEqual(self.get(url,'1.1.1.1'),429)
+   self.assertEqual(self.get(url,'8.8.8.8'),200)
+  self.run_bot(body,trust_forwarded_for=True)
+ def test_show_hides_secrets_and_removed_admin_is_revoked(self):
+  def body(invoke,calls,cfg):
+   shown=invoke('show'); self.assertNotIn('s'*16,shown); self.assertNotIn('"token"',shown)
+   data=json.loads(cfg.read_text()); del data['discord']['admin_user_ids']; cfg.write_text(json.dumps(data))
+   self.assertIn('管理者ではありません',invoke('show'))
+  self.run_bot(body,webhook_secret='s'*16)
 
 
 if __name__=='__main__': unittest.main()

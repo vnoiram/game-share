@@ -153,19 +153,17 @@ TTL 付きで ON のルールに再度 `on` しても、期限は消えません
 
 期限が過ぎたルールを再度 `on` する場合は、`--ttl` か `--no-ttl` の明示が必要です。黙って恒常化しません。
 
-状態不一致のとき、expire は期限到来分だけを止めます。恒常ルールを巻き添えで止めません。
+期限到来分がある場合、expire はそれだけを止め、残りの有効なルールを保存状態どおりに再描画します。恒常ルールを巻き添えで止めません。
 
 保存状態が全 OFF なのにカーネルが転送し続けている場合は、expire と起動時フックがガードのみへ整合します。停止保存後の失敗や強制終了が該当します。
 
-再起動後に恒常ルールを勝手に再開することもありません。ガードのみ設置します。再開するには `sudo game-share apply` を実行してください。
+再起動後は、起動時フックが期限を確認し、期限切れルールを削除したうえで、有効なルールと allow を復旧します。再起動後に転送を再開したくない場合は、事前に `sudo game-share suspend` を実行してください。
 
 不一致のまま期限が来ていない場合は、expire が終了コード 1 で知らせます。
 
 対象を絞った `off`、`del`、`unreserve` は、全 OFF になる場合に限り不一致状態でも行えます。
 
 期限切れ時に nft テーブルが手動削除されていても、遮断用ガードテーブルを再設置します。古い DNAT conntrack の復帰を防ぐためです。
-
-再起動直後（期限未到来）は転送を再開しません。
 
 Tailscale が停止していても、最後に使った Tailscale IP で `off`、`del`、`suspend`、期限切れ停止が行えます。
 
@@ -275,6 +273,29 @@ sudo game-share allow MC 203.0.113.5 --ttl 6h
 
 Tailscale 経由の転送とは独立した公開経路です。
 
+## 2 台での中継（A → B → ゲームサーバー）
+
+公開 IP を持つホスト A で受け、Tailscale 経由でホスト B に渡し、B の LAN 内のゲームサーバーへ転送できます。両方に game-share を入れます。
+
+```sh
+# B（ゲームサーバーと同じ LAN）。config は "mode": "tailscale"
+sudo game-share create minecraft-java --name Minecraft --target 192.168.1.100
+sudo game-share on --profile Minecraft
+
+# A（公開ホスト）。config は "mode": "public"。転送先は B の Tailscale IP
+sudo game-share create minecraft-java --name Minecraft --target 100.64.0.2
+sudo game-share on --profile Minecraft
+sudo game-share allow Minecraft <友人のグローバル IP> --ttl 6h
+```
+
+- 公開 allow、BAN、レート制限、bot は A だけで使います。B から見た接続元はすべて A の Tailscale IP になるため、B では友人を区別できません。
+- A の公開ポートと B の受信ポートは一致させてください。変える場合は A の `add` で転送先ポートを指定します。
+- Tailscale の ACL／Grants では、A から B のゲーム用ポートを許可してください。B が Tailscale 上で A 以外からも見える場合は、A だけに絞ると安全です。
+- Tailscale 上の相手が A を経由して B へ行く経路は使えません。直接 B に接続してください。
+- ゲームサーバーが B 自身で動いている場合、B の game-share は不要です。A の転送先を B の Tailscale IP にするだけです。
+- Tailscale の MTU は 1280 です。接続後に大きなデータで止まる場合は、経路上で ICMP（Fragmentation Needed）が遮断されていないか確認してください。
+- 停止は A と B のどちらでも効きます。A で止めると公開側だけが閉じます。
+
 ## Discord bot
 
 Discord bot も内蔵しています。config の `discord` 節を設定し、`pip install discord.py` のうえで起動します。
@@ -295,7 +316,7 @@ Discord でログイン中は 5 分ごとに TTL が延長されます。ログ�
 
 - Discord プレゼンスがオフラインでない
 - 設定したボイスチャンネル（`discord.voice_channel_ids`）に参加している
-- 実際のゲーム通信がある（allow DNAT ルールの nft カウンタが増えている）
+- 実際のゲーム通信がある（allow の forward ルールの nft カウンタが増えている）
 
 URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有効時は `X-Forwarded-For` を実 IP として使います。
 
@@ -351,7 +372,7 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 
 プロファイル定義とレート制限（`rate_pps`）はサーバー側設定のみです。Discord 側では変更できません。
 
-bot は非 root 実行を推奨します。nft 操作は sudoers で `game-share allow` / `unallow` のみに限定してください。
+bot は nft と `/var/lib/game-share` を直接扱うため、root での実行が必要です。HTTP 受け口も同じプロセスなので、ループバックに bind し、リバースプロキシの背後に置いてください。
 
 ワンタイム URL の形式は次のとおりです。
 
@@ -425,7 +446,7 @@ allow ルールには送信元ごとのレート制限が付きます。200pps �
 
 forward 方向も明示 deny です。管理対象ポートへの転送は、Tailscale 経路（gate 通過）と DNAT 済み公開経路以外は drop されます。
 
-受け口自体にも送信元 IP 単位のレート制限があります。10 分に 30 回までです。トークンや webhook シークレットの総当たりを抑えます。
+受け口自体にも送信元 IP 単位のレート制限があります。10 分に 30 回までです。`trust_forwarded_for` 有効時は、プロキシではなく訪問者の IP で数えます。トークンや webhook シークレットの総当たりを抑えます。
 
 OFF や期限切れ時は conntrack エントリも削除します。`conntrack` コマンドがある場合です。古い UDP 疑似セッションが更新され続けないようにします。
 
@@ -451,9 +472,22 @@ BAN と blocklist の判定は forward フックでも行います。既存接�
 
 - allow 毎 200pps 超（burst 400）は drop
 - 同時接続 `ct count` 50 超は BAN 追加（1 時間）＋drop。BAN は revoke 扱いで allow も失効します
-- 条件付き BAN（200pps 超で BAN 追加）は許可済みでも発火
+- 条件付き BAN（毎秒 200 件超の新規接続で BAN 追加）は許可済みでも発火。確立済み通信のパケット数は数えません
 
 明示 deny として、必要な通信以外は forward と input の両方で drop します。管理対象外ポートの一般転送は妨げません。
+
+### 公開ホストでの注意
+
+UDP の送信元 IP は詐称できます。allow が有効なゲームポートへ詐称パケットを 1 つ送るだけで、無関係な IP を BAN させられます。3 回で永久 BAN です。
+
+締め出しを防ぐため、次の IP は必ず `discord.ignore_ips` に入れ、`sync-config` で反映してください。bot を使わない場合も同じキーです。
+
+- 管理用の接続元 IP
+- サーバーが使う DNS リゾルバや監視元の IP
+
+誤って BAN された場合は `sudo game-share unban <IP>` で解除します。Tailscale 経由の接続は BAN の対象外なので、復旧経路として確保しておくと安全です。
+
+game-share は管理対象のゲームポート以外を閉じません。SSH などは、ホストやクラウド側のファイアウォールで別途制限してください。
 
 ### blocklist
 
@@ -612,11 +646,11 @@ stateDiagram-v2
 sh test.sh
 ```
 
-単体・回帰テスト 144 件と CLI スモークテストを実行します。必要なのは Python 3 だけです。
+単体・回帰テストと CLI スモークテストを実行します。必要なのは Python 3 だけです。root は不要です。
 
-結合テストは root が必要です。隔離したネットワーク名前空間に Pi、LAN 側ホスト、友人役を作り、実際の nftables と TCP/UDP 通信で確認します。
+結合テストは root が必要です。隔離したネットワーク名前空間に Pi、LAN 側ホスト、友人役、インターネット側ホストを作り、実際の nftables と TCP/UDP 通信で確認します。
 
-確認するのは転送、OFF、TTL 期限切れ、再起動後のガードです。ホストのネットワークや `/var/lib/game-share`、`/etc/game-share` には触れません。
+確認するのは転送、OFF、TTL 期限切れ、再起動後の復旧、公開 allow、BAN、blocklist の復元です。ホストのネットワークや `/var/lib/game-share`、`/etc/game-share` には触れません。
 
 Tailscale 本体と Node Sharing は再現しません。
 

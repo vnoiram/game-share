@@ -3,7 +3,8 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# Builds three namespaces (pi / lan / friend) joined by TUN pairs relayed in
+# Builds five namespaces (pi / lan / friend / internet / LAN behind the
+# friend, which doubles as a second game-share host) joined by TUN pairs relayed in
 # userspace (no veth module needed); the Pi's TUN towards the friend is
 # named tailscale0, like the real Tailscale interface. Real nftables and real
 # TCP/UDP traffic are used; Tailscale itself is not (a stub prints the
@@ -21,7 +22,7 @@ for c in ip nft python3; do
 done
 [ -f "$GS" ] || { echo "game-share script not found: $GS"; exit 2; }
 
-P=gsit-pi-$$; L=gsit-lan-$$; F=gsit-fr-$$
+P=gsit-pi-$$; L=gsit-lan-$$; F=gsit-fr-$$; W=gsit-wan-$$; G=gsit-lanb-$$
 TS4=100.101.102.103; TS6=fd7a:115c:a1e0::1
 LANIP=192.168.77.10; PILAN=192.168.77.1
 WORK=$(mktemp -d /tmp/gs-it.XXXXXX)
@@ -33,6 +34,8 @@ cleanup() {
   ip netns del "$P" 2>/dev/null || true
   ip netns del "$L" 2>/dev/null || true
   ip netns del "$F" 2>/dev/null || true
+  ip netns del "$W" 2>/dev/null || true
+  ip netns del "$G" 2>/dev/null || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
@@ -68,7 +71,7 @@ echo '{}' > "$WORK/etc/config.json"; chmod 600 "$WORK/etc/config.json"
 # Runs the real game-share main() with state/config paths and the two stubs
 # redirected; everything else (nft, ip, ss, sysctl) is the real tool.
 cat > "$WORK/gs.py" <<'EOF'
-import argparse, importlib.machinery, importlib.util, subprocess, sys
+import argparse, importlib.machinery, importlib.util, os, subprocess, sys
 from pathlib import Path
 gs_path, work = sys.argv[1], Path(sys.argv[2])
 sys.argv = ['game-share'] + sys.argv[3:]
@@ -77,6 +80,7 @@ spec = importlib.util.spec_from_loader('game_share', loader)
 g = importlib.util.module_from_spec(spec); loader.exec_module(g)
 g.DIR = work / 'state'; g.DB = g.DIR / 'rules.json'
 g.CONFIG = work / 'etc' / 'config.json'
+g.TS_IF = os.environ.get('GSIT_TS_IF', g.TS_IF)
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
 real = g.cmd_path
 g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') else real(n)
@@ -133,7 +137,9 @@ if cmd == 'serve':
             try:
                 while True:
                     d = c.recv(2048)
-                    if not d: break
+                    if not d:
+                        if tag == 'gameb': c.sendall(b'z' * 200000)
+                        break
                     c.sendall(reply_tag(tag, peer))
             finally: os._exit(0)
         c.close()
@@ -143,6 +149,7 @@ elif cmd == 'probe':
     try:
         s = socket.socket(fam, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
         s.settimeout(1.5)
+        if len(sys.argv) > 5: s.bind((sys.argv[5], int(sys.argv[6])))  # source address, port
         if proto == 'tcp':
             s.connect((host, port)); s.sendall(b'hi'); print(s.recv(2048).decode())
         else:
@@ -150,6 +157,20 @@ elif cmd == 'probe':
     except socket.timeout: print('TIMEOUT')
     except ConnectionRefusedError: print('REFUSED')
     except OSError as e: print('ERROR', e)
+elif cmd == 'bulk':  # full-size TCP segments both ways across the smaller MTU
+    s = socket.create_connection((sys.argv[2], int(sys.argv[3])), 5, (sys.argv[4], 0))
+    s.sendall(b'y' * 200000); s.shutdown(socket.SHUT_WR); n = 0
+    while d := s.recv(65536): n += d.count(b'z')
+    print(f'bulk={n}')
+elif cmd == 'flood':  # one UDP flow, many packets: count the replies
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[4], 0))
+    s.connect((sys.argv[2], int(sys.argv[3]))); s.settimeout(0.5); n = 0
+    for i in range(1500):
+        s.send(b'x')
+        if i % 20 == 0: time.sleep(0.001)
+    try:
+        while True: s.recv(2048); n += 1
+    except socket.timeout: print('LIMITED' if 100 <= n < 1200 else f'replies={n}')
 elif cmd == 'hold':
     host, port, flag, out = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
     s = socket.create_connection((host, port), timeout=1.5); s.sendall(b'1')
@@ -163,6 +184,7 @@ EOF
 
 inp() { ip netns exec "$P" "$@"; }
 gs() { ip netns exec "$P" "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK" "$@"; }
+wprobe() { ip netns exec "$W" python3 -I "$WORK/net.py" probe "$@"; }
 probe() { ip netns exec "$F" python3 -I "$WORK/net.py" probe "$@"; }
 ok() { PASS=$((PASS+1)); echo "  ok   $1"; }
 ng() { FAIL=$((FAIL+1)); echo "  FAIL $1 (got: $2)"; }
@@ -183,14 +205,16 @@ run_fail() { # name pattern cmd...
 kernel_line() { gs list 2>&1 | grep '^Kernel' || true; }
 
 echo "== setup namespaces"
-ip netns add "$P"; ip netns add "$L"; ip netns add "$F"
+ip netns add "$P"; ip netns add "$L"; ip netns add "$F"; ip netns add "$W"; ip netns add "$G"
 GSIT_READY="$WORK/relay.ready" python3 -I "$WORK/net.py" relay \
   "/run/netns/$P" tailscale0 "/run/netns/$F" ts-peer \
-  "/run/netns/$P" lan0 "/run/netns/$L" eth0 & PIDS="$PIDS $!"
+  "/run/netns/$P" lan0 "/run/netns/$L" eth0 \
+  "/run/netns/$P" wan0 "/run/netns/$W" inet0 \
+  "/run/netns/$F" lanb0 "/run/netns/$G" eth0 & PIDS="$PIDS $!"
 i=0; while [ ! -e "$WORK/relay.ready" ]; do
   i=$((i+1)); [ $i -lt 100 ] || { echo "TUN relay did not start"; exit 1; }; sleep 0.05
 done
-for n in "$P" "$L" "$F"; do ip -n "$n" link set lo up; done
+for n in "$P" "$L" "$F" "$W" "$G"; do ip -n "$n" link set lo up; done
 ip -n "$P" addr add "$TS4/10" dev tailscale0
 HAVE6=1
 ip -n "$P" addr add "$TS6/64" dev tailscale0 nodad 2>/dev/null || HAVE6=0
@@ -199,6 +223,10 @@ ip -n "$F" addr add 100.64.0.2/10 dev ts-peer
 [ $HAVE6 = 0 ] || ip -n "$F" addr add fd7a:115c:a1e0::2/64 dev ts-peer nodad
 [ $HAVE6 = 1 ] || echo "  (IPv6 unavailable in this kernel: IPv6 checks are skipped)"
 ip -n "$L" addr add "$LANIP/24" dev eth0
+# Real global addresses, but only inside these isolated namespaces.
+ip -n "$P" addr add 9.9.9.1/24 dev wan0
+for a in 10 11 12; do ip -n "$W" addr add 9.9.9.$a/24 dev inet0; done
+ip -n "$P" link set wan0 up; ip -n "$W" link set inet0 up
 ip -n "$P" link set tailscale0 up; ip -n "$P" link set lan0 up
 ip -n "$F" link set ts-peer up; ip -n "$L" link set eth0 up
 inp sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
@@ -270,11 +298,35 @@ expect "without table Pi-local tcp/25565 is exposed" "$(probe tcp $TS4 25565)" "
 gs expire >/dev/null 2>&1 && ok "expire after reboot exits 0" || ng "expire after reboot exits 0" "rc!=0"
 expect "guard re-installed: Pi-local tcp/25565 blocked" "$(probe tcp $TS4 25565)" "TIMEOUT"
 expect6 "guard re-installed: IPv6 blocked" "$(probe tcp $TS6 25565)" "TIMEOUT"
-expect "permanent UDP not reopened by expire" "$(probe udp $TS4 2456)" "TIMEOUT"
-expect "list shows mismatch until apply" "$(kernel_line)" "*MISMATCH*"
-expect "next expire tick leaves guard alone" "$(gs expire 2>&1 && echo rc=0 || echo rc=$?)" "*rc=0"
+expect "permanent UDP restored after the expiry check" "$(probe udp $TS4 2456)" "lan:*"
+expect "list matches after restore" "$(kernel_line)" "*matching revision*"
+expect "next expire tick is a no-op" "$(gs expire 2>&1 && echo rc=0 || echo rc=$?)" "*rc=0"
 run_ok "apply" gs apply
 expect "UDP forwarded again after apply" "$(probe udp $TS4 2456)" "lan:*"
+expect "reply reaches a client using the game port as source port" "$(probe udp $TS4 2456 100.64.0.2 2456)" "lan:*"
+
+echo "== public allow (global source IP)"
+run_ok "add udp/30000 -> 2456" gs add udp 30000 "$LANIP" 2456 --profile pub
+expect "not allowed yet" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+run_fail "renew never creates an allow" "No live allow" gs allow pub 9.9.9.10 --renew
+run_ok "allow 9.9.9.10" gs allow pub 9.9.9.10 --ttl 1h
+expect "allowed source is forwarded" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:$PILAN"
+expect "list: kernel matches with an allow" "$(kernel_line)" "*matching revision*"
+expect "per-packet rate limit applies within one flow" "$(ip netns exec "$W" python3 -I "$WORK/net.py" flood 9.9.9.1 30000 9.9.9.10)" "LIMITED"
+expect "other source gets nothing" "$(wprobe udp 9.9.9.1 30000 9.9.9.11 0)" "TIMEOUT"
+expect "and is banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
+expect "banned source cannot reach other ports" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
+expect "unrelated source can" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+python3 -I -c 'import json,sys
+json.dump({"ban":[],"blocklist":["20.%d.%d.%d"%(a,b,c) for a in range(2) for b in range(100) for c in range(0,200,2)]},open(sys.argv[1],"w"))' "$WORK/state/ban-elements.json"
+run_ok "re-render with a large blocklist" gs apply
+expect "large blocklist restored" "$(inp nft list set ip game_share_managed blocklist)" "*20.1.99.198*"
+expect "ban survives the re-render" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
+wprobe udp 9.9.9.1 30000 9.9.9.10 4000 >/dev/null
+run_ok "unallow" gs unallow pub 9.9.9.10
+expect "established flow (target port differs) is cut" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+run_ok "del pub" gs del --profile pub --yes
+run_ok "unreserve udp 30000" gs unreserve udp 30000 --yes
 
 echo "== Tailscale down: stopping still works"
 echo down > "$WORK/ts_state"
@@ -291,6 +343,47 @@ run_ok "del all --yes" gs del all --yes
 expect "deleted rule's port stays guard-reserved" "$(probe tcp $TS4 25565)" "TIMEOUT"
 run_ok "unreserve tcp 25565 --yes" gs unreserve tcp 25565 --yes
 expect "unreserved: Pi-local tcp/25565 reachable again" "$(probe tcp $TS4 25565)" "pi:*"
+
+echo "== relay: internet -> A (allow) -> B over Tailscale -> game server"
+# A is the Pi namespace; B is the friend namespace with its own game-share.
+mkdir -p "$WORK/b/state" "$WORK/b/etc" "$WORK/b/bin"
+echo '{"mode":"tailscale"}' > "$WORK/b/etc/config.json"
+cp "$WORK/bin/systemctl" "$WORK/bin/systemd-run" "$WORK/b/bin/"
+sed "s/$TS4/100.64.0.2/g" "$WORK/bin/tailscale" > "$WORK/b/bin/tailscale"; chmod 755 "$WORK/b/bin/tailscale"
+gsb() { ip netns exec "$F" env GSIT_TS_IF=ts-peer "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK/b" "$@"; }
+ip -n "$F" addr add 192.168.88.1/24 dev lanb0; ip -n "$F" link set lanb0 up
+ip -n "$G" addr add 192.168.88.10/24 dev eth0; ip -n "$G" link set eth0 up
+ip -n "$P" link set tailscale0 mtu 1280; ip -n "$F" link set ts-peer mtu 1280
+ip netns exec "$F" sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+ip netns exec "$G" python3 -I "$WORK/net.py" serve tcp 25565 gameb & PIDS="$PIDS $!"
+ip netns exec "$G" python3 -I "$WORK/net.py" serve udp 2456 gameb & PIDS="$PIDS $!"
+sleep 0.3
+echo '{"mode":"tailscale"}' > "$WORK/etc/config.json"
+run_fail "A: mode=tailscale refuses a Tailscale target" "requires mode both or public" gs add tcp 25565 100.64.0.2 --profile relay
+echo '{"mode":"public"}' > "$WORK/etc/config.json"
+run_ok "A: add tcp/25565 -> B" gs add tcp 25565 100.64.0.2 --profile relay
+run_ok "A: add udp/30001 -> B" gs add udp 30001 100.64.0.2 --profile relay
+run_ok "A: allow the visitor" gs allow relay 9.9.9.10 --ttl 1h
+expect "B not forwarding yet" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 0)" "TIMEOUT"
+run_ok "B: add tcp/25565 -> game server" gsb add tcp 25565 192.168.88.10 --profile relay
+run_ok "B: add udp/30001 -> game server udp/2456" gsb add udp 30001 192.168.88.10 2456 --profile relay
+expect "TCP crosses both hosts" "$(wprobe tcp 9.9.9.1 25565 9.9.9.10 0)" "gameb:192.168.88.1"
+expect "UDP crosses both hosts" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "gameb:192.168.88.1"
+expect "UDP with equal source and game port" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 30001)" "gameb:192.168.88.1"
+expect "bulk TCP across MTU 1280" "$(ip netns exec "$W" timeout 20 python3 -I "$WORK/net.py" bulk 9.9.9.1 25565 9.9.9.10)" "bulk=200000"
+expect "A: kernel matches" "$(kernel_line)" "*matching revision*"
+expect "B: kernel matches" "$(gsb list 2>&1 | grep '^Kernel')" "*matching revision*"
+expect "visitor without allow is stopped at A" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+expect "tailnet peers cannot use A as a relay (mode=public)" "$(probe tcp $TS4 25565)" "TIMEOUT"
+run_ok "B: off" gsb off --profile relay
+expect "B off cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
+run_ok "B: on" gsb on --profile relay
+expect "B on restores it" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "gameb:*"
+run_ok "A: unallow" gs unallow relay 9.9.9.10
+expect "A unallow cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
+run_ok "A: del relay" gs del --profile relay --yes
+run_ok "A: unreserve tcp 25565" gs unreserve tcp 25565 --yes
+run_ok "A: unreserve udp 30001" gs unreserve udp 30001 --yes
 
 echo "== foreign table is never replaced"
 run_ok "unreserve udp 2456 --yes" gs unreserve udp 2456 --yes
