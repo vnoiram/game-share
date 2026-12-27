@@ -594,6 +594,13 @@ revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL
 
 過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になります。
 
+友人がワンタイム URL を開いて許可されると、その IP の一時 BAN は解除され、自動 BAN の回数も消えます。許可が切れた後にゲームが自動再接続して BAN された友人も、URL を開き直せばすぐ遊べます。次の BAN は解除されません。
+
+- `/unallow` と `/revoke` による BAN（1 時間待つか、サーバー側で `unban`）
+- 永久 BAN（サーバー側で `unban`）
+
+CLI の `allow` は BAN を解除しません。必要なら `unban` も実行してください。
+
 `discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
 
 BAN と blocklist の判定は forward フックでも行います。既存接続も切ります。CrowdSec 相当です。
@@ -744,6 +751,7 @@ stateDiagram-v2
     NORMAL --> NORMAL: ignore_ips は BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
     BANNED --> NORMAL: 1時間経過 / unban
+    BANNED --> NORMAL: URL償還（unallow・revoke による BAN を除く。自動BANの回数も消去）
     BANNED --> PERMANENT: 通算3回目
     PERMANENT --> PERMANENT: 再描画・再起動
     PERMANENT --> NORMAL: unban（履歴も削除）

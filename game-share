@@ -1113,10 +1113,11 @@ def load_ban_state():
         data = json.loads((DIR / BAN_STATE_FILE).read_text())
         if isinstance(data, dict):
             return {'history': {str(k): int(v) for k, v in (data.get('history') or {}).items()},
-                    'seen': {str(k): v for k, v in (data.get('seen') or {}).items()}}
+                    'seen': {str(k): v for k, v in (data.get('seen') or {}).items()},
+                    'manual': {str(k): v for k, v in (data.get('manual') or {}).items() if isinstance(v, dict)}}
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    return {'history': {}, 'seen': {}}
+    return {'history': {}, 'seen': {}, 'manual': {}}
 
 def save_ban_state(state):
     try:
@@ -1226,24 +1227,43 @@ def sync_ban_history(elems=None, now=None, state_dict=None):
         if state_dict is not None else []
     return {'history': history, 'promoted': promoted, 'removed_allows': removed}
 
-def unban_ip(ip):
-    """Manual unban: kernel set, persisted elements, and history."""
-    addr = ipaddress.IPv4Address(ip)
-    ip = str(addr)
+def forget_ban_element(ip):
+    """Remove an address from the kernel set and the saved copy."""
     try:
         subprocess.run(['nft', 'delete', 'element', 'ip', TABLE, 'ban', '{ %s }' % ip],
                        capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
         pass
-    state = load_ban_state()
-    state['history'].pop(ip, None); state['seen'].pop(ip, None)
-    save_ban_state(state)
-    BAN_HISTORY.pop(ip, None)
     saved = _load_persisted_set_elements()
     if saved.get('ban'):
         saved['ban'] = [e for e in saved['ban']
                         if (e.get('ip') if isinstance(e, dict) else e) != ip]
         _persist_set_elements(saved)
+
+def pardon_ip(ip):
+    """A redeemed link proves the address is a player's: lift its temporary
+    ban and forget automatic bans (a game client retrying after its allow
+    lapsed). Bans from revoke/unallow and permanent bans stay."""
+    state = load_ban_state()
+    manual = state['manual'].get(ip) or {}
+    if int(state['history'].get(ip, 0)) >= BAN_PERMANENT_AFTER or manual.get('until', 0) > time.time():
+        return False
+    if manual.get('count'): state['history'][ip] = manual['count']
+    else: state['history'].pop(ip, None)
+    state['seen'].pop(ip, None)
+    save_ban_state(state)
+    forget_ban_element(ip)
+    return True
+
+def unban_ip(ip):
+    """Manual unban: kernel set, persisted elements, and history."""
+    addr = ipaddress.IPv4Address(ip)
+    ip = str(addr)
+    state = load_ban_state()
+    state['history'].pop(ip, None); state['seen'].pop(ip, None); state['manual'].pop(ip, None)
+    save_ban_state(state)
+    BAN_HISTORY.pop(ip, None)
+    forget_ban_element(ip)
     try:
         token_file = DIR / 'bot-tokens.json'
         data = json.loads(token_file.read_text())
@@ -1967,6 +1987,9 @@ def ban_ip(ip):
     BAN_HISTORY[ip] = count
     state['history'][ip] = count
     state['seen'][ip] = None if count >= BAN_PERMANENT_AFTER else int(time.time()) + 3600
+    # Deliberate (revoke/unallow), unlike the bans nft adds: see pardon_ip.
+    state['manual'][ip] = {'count': int((state['manual'].get(ip) or {}).get('count', 0)) + 1,
+                           'until': int(time.time()) + 3600}
     save_ban_state(state)
     if count >= BAN_PERMANENT_AFTER: ban_permanently(ip)
     else: nft_script(f'add element ip {TABLE} ban {{ {ip} timeout 1h }}\n')
@@ -2221,7 +2244,11 @@ def bot_helper(config_path, raw):
             if int(time.time()) - current.get('issued', 0) >= duration(disc.get('max_allow_lifetime') or '24h'):
                 raise ValueError('Maximum allow lifetime reached')
             argv.append('--renew')
-        return cli(*argv)
+        rc = cli(*argv)
+        if rc == 0 and op == 'allow':
+            with (DIR/'lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX); pardon_ip(ip)
+        return rc
     if op == 'unallow':
         return cli('unallow', profile_arg(), ip_arg())
     if op == 'revoke':

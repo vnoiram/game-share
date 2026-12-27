@@ -1335,6 +1335,28 @@ class PublicIpTests(unittest.TestCase):
     self.assertEqual(run(argv,s,inspect_value=live)[1]['s']['allows'][0]['daddr'],'9.9.9.9')
 
 
+class PardonTests(unittest.TestCase):
+ IP='8.8.8.8'
+ def setUp(self):
+  d=tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup)
+  for p in (patch.object(g,'DIR',Path(d.name)),patch.object(g.subprocess,'run')): p.start(); self.addCleanup(p.stop)
+  g.BAN_HISTORY.clear(); self.addCleanup(g.BAN_HISTORY.clear)
+ def auto(self,n):
+  g.save_ban_state({'history':{self.IP:n},'seen':{self.IP:time.time()+99}})
+  g._persist_set_elements({'ban':[{'ip':self.IP,'expires_at':int(time.time())+99}]})
+ def saved(self): return g._load_persisted_set_elements().get('ban',[])
+ def test_automatic_ban_is_lifted_and_forgotten(self):
+  self.auto(2); self.assertTrue(g.pardon_ip(self.IP))
+  self.assertEqual((g.load_ban_state()['history'],self.saved()),({},[]))
+ def test_permanent_ban_stays(self):
+  self.auto(3); self.assertFalse(g.pardon_ip(self.IP)); self.assertTrue(self.saved())
+ def test_revoke_ban_stays_and_keeps_counting(self):
+  g.ban_ip(self.IP); self.assertFalse(g.pardon_ip(self.IP))
+  state=g.load_ban_state(); state['manual'][self.IP]['until']=1; state['history'][self.IP]=2; g.save_ban_state(state)
+  self.assertTrue(g.pardon_ip(self.IP)); self.assertEqual(g.load_ban_state()['history'],{self.IP:1})
+  g.unban_ip(self.IP); self.assertEqual(g.load_ban_state(),{'history':{},'seen':{},'manual':{}})
+
+
 class RuleOrderTests(unittest.TestCase):
  def test_allow_then_ban_then_default_drop(self):
   s=DosbanRateTests('test_default_200_burst_400').state()
@@ -1469,7 +1491,8 @@ class BotHelperTests(unittest.TestCase):
   return {'next_id':1,'rules':[],'reserved':[],'allows':[{'profile':'MC','ip':'8.8.8.8','issued':issued,'expires':9999999999}]}
  def test_allow_policy_comes_from_config(self):
   _,calls,_=self.call({'op':'allow','profile':'MC','ip':'8.8.8.8','ttl':'30d','daddr':'1.1.1.1'})
-  self.assertEqual(calls,[['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9']])
+  self.assertEqual(calls[0],['allow','MC','8.8.8.8','--ttl','30m','--daddr','9.9.9.9'])
+  self.assertEqual([c[:2] for c in calls[1:]],[['nft','delete']])  # lifts a temporary ban
  def test_rejects_everything_else(self):
   for req in ('','[]','{','null','['*4000,{'op':'suspend'},{'op':['on']},{'op':'del','profile':'MC'},{'op':'allow','profile':'Other','ip':'8.8.8.8'},
               {'op':'allow','profile':'MC','ip':'--renew'},{'op':'allow','profile':'MC'},{'op':'on','profile':'--help'},{'op':'off','profile':['MC']},

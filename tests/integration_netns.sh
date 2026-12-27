@@ -438,6 +438,12 @@ expect "A: kernel matches" "$(kernel_line)" "*matching revision*"
 expect "B: kernel matches" "$(gsb list 2>&1 | grep '^Kernel')" "*matching revision*"
 expect "visitor without allow is stopped at A" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
 expect "tailnet peers cannot use A as a relay (mode=public)" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect "and banned" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.12*"
+run_ok "A: that visitor redeems a link" helper '{"op":"allow","profile":"relay","ip":"9.9.9.12"}'
+expect "redeeming lifts the automatic ban" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "gameb:*"
+run_ok "A: revoke that visitor" helper '{"op":"revoke","profile":"relay","ip":"9.9.9.12"}'
+run_ok "A: redeem again" helper '{"op":"allow","profile":"relay","ip":"9.9.9.12"}'
+expect "a revoke ban is not lifted" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
 run_ok "B: off" gsb off --profile relay
 expect "B off cuts the established UDP flow" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 5000)" "TIMEOUT"
 run_ok "B: on" gsb on --profile relay
