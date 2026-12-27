@@ -112,7 +112,15 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
    WantedBy=multi-user.target
    ```
 
-**他のルールとの順番**: game-share は専用テーブルを使い、他ツールの標準的な位置より先に評価されます（DNAT は -101、フィルタは -5）。他ツールの accept では、game-share の drop は覆りません。登録済みポートを Docker などが同時に公開していても、allow の無い送信元は drop します。
+**他のルールとの順番**: game-share は専用テーブルを使い、他ツールの標準的な位置より先に評価されます（DNAT は -101、フィルタは -5）。他ツールの accept では、game-share の drop は覆りません。登録済みポートを Docker などが同時に公開していても、allow の無い送信元は drop します。この動作は設定で変えられません。
+
+重複を見つけると、`Port conflict` としてポート番号と相手のルールを警告します（OFF のルールも対象）。警告だけで、動作や終了コードは変わりません。
+
+- 出るタイミング: `doctor`、起動時フック、`on` や `apply` などの変更時
+- そのポートを相手のツールに任せる場合は、`del` してから `unreserve` してください
+- 承知のうえで重複させている場合や誤検出の場合は、プロファイルに `"warn_port_conflict": false` を書くと、そのプロファイルの警告だけを消せます。drop の動作は変わりません。`doctor` には抑止中のプロファイル名が表示されます
+- 起動時フックより後に起動したツールの分は、起動時には出ません。`doctor` で確認してください
+- `iptables-legacy` で作られたルールは検出できません
 
 逆に、他ツールの drop も game-share の許可では覆りません。Docker や ufw が転送を既定 drop にしている環境では、allow しても通らないことがあります。その場合は、そのツール側でも転送を許可してください（Docker の例: `iptables -I DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT`）。
 

@@ -140,8 +140,10 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
         # Resolve relative to the config file, never the caller's cwd.
         c['preset_file'] = str(path.resolve().parent / c['preset_file'])
     for name, item in c.get('profiles',{}).items():
-        if not clean_text(name,80) or not isinstance(item,dict) or set(item)-{'preset','target','rate_pps','aliases'} or not clean_text(item.get('preset')) or ('target' in item and not clean_text(item['target'])):
+        if not clean_text(name,80) or not isinstance(item,dict) or set(item)-{'preset','target','rate_pps','aliases','warn_port_conflict'} or not clean_text(item.get('preset')) or ('target' in item and not clean_text(item['target'])):
             raise ValueError(f'Invalid profile definition: {name!r}')
+        if type(item.get('warn_port_conflict', True)) is not bool:
+            raise ValueError(f'Invalid warn_port_conflict in profile {name!r}: must be true or false')
         rate = item.get('rate_pps')
         if rate is not None and (type(rate) is not int or not 1 <= rate <= 100000):
             raise ValueError(f'Invalid rate_pps in profile {name!r}: must be an integer from 1 to 100000')
@@ -1560,12 +1562,46 @@ def refresh_targets(s, config):
     return validate(new)
 
 
-def external_warnings(s,ts):
+def nat_overlap(expr, registered):
+    """Registered (proto, port) pairs a foreign NAT rule matches, or None
+    when its ports cannot be read (maps, negations, iptables multiport)."""
+    protos, spans = {'tcp','udp'}, None
+    for e in expr:
+        m = e.get('match') if isinstance(e,dict) else None
+        if not isinstance(m,dict) or not isinstance(m.get('left'),dict): continue
+        payload, right = m['left'].get('payload') or {}, m.get('right')
+        values = right['set'] if isinstance(right,dict) and 'set' in right else [right]
+        if payload.get('field')=='daddr' and m.get('op')=='==' and str(right).startswith('127.'): return set()
+        if (m['left'].get('meta') or {}).get('key')=='l4proto' and m.get('op')=='==': protos &= {str(v) for v in values}
+        if payload.get('field')!='dport': continue
+        if m.get('op')!='==': return None
+        if payload.get('protocol')!='th': protos &= {payload.get('protocol')}
+        spans = []
+        for v in values:
+            lo, hi = v['range'] if isinstance(v,dict) and 'range' in v else (v,v)
+            if type(lo) is not int or type(hi) is not int: return None
+            spans.append((lo,hi))
+    if spans is None: return None
+    return {(p,n) for p,n in registered if p in protos and any(lo<=n<=hi for lo,hi in spans)}
+
+
+def muted_conflicts(s, config):
+    """(ports, profiles) whose conflict warning the config turns off. A port
+    shared with a profile that still warns is not muted."""
+    names = {n for n,item in config.get('profiles',{}).items() if item.get('warn_port_conflict') is False}
+    names &= {r.get('profile','') for r in s['rules']}
+    ports = {k for r in s['rules'] if r.get('profile','') in names for k in keys(r)}
+    return ports - {k for r in s['rules'] if r.get('profile','') not in names for k in keys(r)}, sorted(names)
+
+
+def external_warnings(s,ts,config=None):
     active={k for r in s['rules'] if r['enabled'] for k in keys(r)}
-    if not active: return []
-    warnings=[]
+    registered={tuple(x) for x in s['reserved']}
+    if not registered: return []
+    registered-=muted_conflicts(s,config or {})[0]
+    warnings=[]; conflicts_found=[]
     try:
-        for proto,flag in [('tcp','-lntH'),('udp','-lnuH')]:
+        for proto,flag in [('tcp','-lntH'),('udp','-lnuH')] if active else []:
             for line in run(['ss',flag]).splitlines():
                 cols=line.split()
                 if len(cols)<5: continue
@@ -1587,10 +1623,20 @@ def external_warnings(s,ts):
             expr=r.get('expr',[])
             if not isinstance(expr,list): continue
             kinds={k for e in expr if isinstance(e,dict) for k in e}
-            if kinds & {'dnat','redirect','snat'}:
+            # Rules made by iptables (Docker) carry their target as "xt".
+            kinds|={str(e['xt'].get('name')).lower() for e in expr if isinstance(e,dict)
+                    and isinstance(e.get('xt'),dict) and e['xt'].get('type')=='target'}
+            overlap = nat_overlap(expr,registered) if kinds & {'dnat','redirect'} else None
+            if overlap:
+                conflicts_found.append('Port conflict: '+', '.join(f'{p}/{n}' for p,n in sorted(overlap))
+                    +f" also translated by {r.get('family')} {r.get('table')!r}/{r.get('chain')!r} handle {r.get('handle','?')}; "
+                    'game-share takes precedence and drops sources without an allow '
+                    '(del + unreserve to leave the port to the other tool)')
+            elif overlap is None and active and kinds & {'dnat','redirect','snat'}:
                 warnings.append(f"External NAT rule (manual overlap check): {r.get('family')} {r.get('table')!r}/{r.get('chain')!r} handle {r.get('handle','?')}")
     except (RuntimeError,OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError) as e:
         warnings.append(f'Cannot inspect external NAT: {e}')
+    warnings = conflicts_found + warnings
     if len(warnings) > 20:
         warnings = warnings[:20] + [f'...and {len(warnings)-20} more external warning(s)']
     return warnings
@@ -1671,7 +1717,10 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
             problems.append('saved/kernel state mismatch')
         elif s.get('last_ts') != ts:
             s['last_ts']=ts; save(s)  # keep the Tailscale-down fallback current
-        for w in external_warnings(s,ts):
+        local = alias_config(config_path, explicit_config)
+        muted = muted_conflicts(s,local)[1]
+        if muted: print('NOTE: port conflict warnings are turned off for: '+', '.join(muted))
+        for w in external_warnings(s,ts,local):
             print('WARNING: '+w)
             if w.startswith(('Local listener','Cannot inspect')):
                 problems.append('external warning')
@@ -2908,6 +2957,9 @@ def main_once():
                 r['enabled']=False; r.pop('expires',None)
             s['allows']=[]
         elif args.cmd=='expire':
+            if args.boot:
+                for warning in external_warnings(s,ts,alias_config(config_path,explicit_config)):
+                    if warning.startswith('Port conflict'): print('WARNING: '+warning,file=sys.stderr)
             now=int(time.time())
             due=any(r.get('expires',2**63)<=now for r in s['rules']) or any(a['expires']<=now for a in s.get('allows',[]))
             if live is None:
@@ -3060,7 +3112,7 @@ def main_once():
         if args.cmd=='expire':
             sync_ban_history(state_dict=s)
         if args.cmd in ('add','create','on','switch','apply','sync-config','refresh','update-blocklist'):
-            for warning in external_warnings(s,ts): print('WARNING: '+warning,file=sys.stderr)
+            for warning in external_warnings(s,ts,alias_config(config_path,explicit_config)): print('WARNING: '+warning,file=sys.stderr)
         if pending_ttl:
             chosen,ttl=pending_ttl
             for r in s['rules']:

@@ -1280,6 +1280,50 @@ class ProfileRemovalTests(unittest.TestCase):
   g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(len(s['allows']),1)
 
 
+class PortConflictTests(unittest.TestCase):
+ state=DosbanRateTests.state
+ @staticmethod
+ def dport(proto,right,op='=='): return {'match':{'op':op,'left':{'payload':{'protocol':proto,'field':'dport'}},'right':right}}
+ XT={'xt':{'type':'target','name':'DNAT'}}
+ def warn(self,*exprs,enabled=False):
+  s=self.state(); s['rules'][0]['enabled']=enabled
+  rules=[{'rule':{'family':'ip','table':'nat','chain':'DOCKER','handle':i,'expr':e}} for i,e in enumerate(exprs)]
+  with patch.object(g,'run',side_effect=lambda a,*_: '' if a[0]=='ss' else json.dumps({'nftables':rules})):
+   return g.external_warnings(s,'100.100.10.20')
+ def test_overlap_reported_per_port_even_while_off(self):
+  for expr in ([self.dport('tcp',25565),self.XT],[self.dport('tcp',{'range':[25000,26000]}),{'dnat':{'addr':'10.0.0.2'}}],
+               [self.dport('tcp',{'set':[1,{'range':[25565,25566]}]}),{'redirect':{'port':1}}],[self.dport('th',25565),{'dnat':{}}]):
+   w=self.warn(expr); self.assertEqual(len(w),1); self.assertIn('Port conflict: tcp/25565',w[0]); self.assertIn("'DOCKER'",w[0])
+ def test_no_false_conflicts(self):
+  loop={'match':{'op':'==','left':{'payload':{'protocol':'ip','field':'daddr'}},'right':'127.0.0.1'}}
+  self.assertEqual(self.warn([self.dport('udp',25565),self.XT],[self.dport('tcp',80),self.XT],[loop,self.dport('tcp',25565),self.XT],enabled=True),[])
+ def test_unreadable_ports_fall_back_to_manual_check(self):
+  exprs=([{'xt':{'type':'match','name':'multiport'}},self.XT],[self.dport('tcp',53,'!='),self.XT],[{'dnat':{'addr':{'map':{}}}}])
+  w=self.warn(*exprs,enabled=True); self.assertEqual(len(w),3); self.assertTrue(all('manual overlap check' in x for x in w))
+ def test_boot_hook_warns(self):
+  s=self.state()
+  # run_main patches this too and unwinds first-in-first-out: restore it here.
+  self.addCleanup(setattr,g,'external_warnings',g.external_warnings)
+  noisy=patch.object(g,'external_warnings',return_value=['Port conflict: x','External NAT rule'])
+  for argv,expected in ((['expire','--boot'],True),(['expire'],False)):
+   err=MainTests('test_unreserve').run_main(argv,s,inspect_value=None,extra_patches=(noisy,))[1]['stderr']
+   self.assertEqual('Port conflict: x' in err,expected); self.assertNotIn('External NAT',err)
+ def test_profile_can_turn_the_warning_off(self):
+  s=self.state(); off={'profiles':{'MC':{'preset':'p','warn_port_conflict':False}}}
+  rules={'nftables':[{'rule':{'family':'ip','table':'nat','chain':'D','expr':[self.dport('tcp',25565),self.XT]}}]}
+  warn=lambda cfg: g.external_warnings(s,'100.100.10.20',cfg)
+  before=g.render(s,'100.100.10.20')
+  with patch.object(g,'run',side_effect=lambda a,*_: '' if a[0]=='ss' else json.dumps(rules)):
+   self.assertEqual(warn(off),[])
+   self.assertEqual(len(warn({'profiles':{'MC':{'preset':'p'}}})),1)
+   s['next_id']=3; s['rules'].append(dict(s['rules'][0],id=2,profile='Other',enabled=False))
+   self.assertEqual(len(warn(off)),1)  # shared with a profile that still warns
+  self.assertEqual(before,g.render(self.state(),'100.100.10.20'))
+  for bad in ('no',0,None):
+   with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(ValueError,'warn_port_conflict'):
+    p=Path(d)/'c.json'; p.write_text(json.dumps({'profiles':{'MC':{'preset':'p','warn_port_conflict':bad}}})); g.read_config(p)
+
+
 class RuleOrderTests(unittest.TestCase):
  def test_allow_then_ban_then_default_drop(self):
   s=DosbanRateTests('test_default_200_burst_400').state()

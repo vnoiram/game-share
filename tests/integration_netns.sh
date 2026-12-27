@@ -465,6 +465,16 @@ foreign $prio
 expect "[$prio] foreign DNAT works before registration" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
 run_ok "[$prio] register OFF" gs add udp 30000 "$LANIP" 2456 --profile x --off
 expect "[$prio] OFF: closed despite foreign DNAT and accepts" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+gs doctor > "$WORK/doctor.txt" 2>&1 || true
+expect "[$prio] doctor names the conflicting port while OFF" "$(cat "$WORK/doctor.txt")" "*Port conflict: udp/30000 also translated by ip 'foreign'*"
+expect "[$prio] and stays OK" "$(tail -1 "$WORK/doctor.txt")" "Doctor: OK"
+echo '{"profiles":{"x":{"preset":"valheim","warn_port_conflict":false}}}' > "$WORK/etc/config.json"
+gs doctor > "$WORK/doctor.txt" 2>&1 || true
+expect "[$prio] warning off for the profile" "$(grep -c 'Port conflict:' "$WORK/doctor.txt" || true)" "0"
+expect "[$prio] doctor says it is off" "$(cat "$WORK/doctor.txt")" "*turned off for: x*"
+expect "[$prio] still closed with the warning off" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+echo '{}' > "$WORK/etc/config.json"
+expect "[$prio] boot hook warns too" "$(gs expire --boot 2>&1)" "*Port conflict: udp/30000*"
 run_ok "[$prio] on" gs on --profile x
 run_ok "[$prio] allow" gs allow x 9.9.9.10 --ttl 1h
 expect "[$prio] allowed source passes" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "lan:*"
