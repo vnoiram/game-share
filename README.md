@@ -893,3 +893,18 @@ sudo sh tests/integration_netns.sh
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 
+### 外部からの確認
+
+導入後の最初の確認用です。クラウド側のファイアウォールや実際の回線、bot の動作は、外からしか確かめられません。友人側の端末（Tailscale と VPN は切る）に `tests/external_check.py` を 1 つコピーして実行します。必要なのは Python 3.8 以上だけです。
+
+```sh
+python external_check.py games.example.com --game tcp/25565 --game udp/19132 --unallow
+```
+
+許可前は閉じている、URL を開くと繋がる、使っていないポートは閉じている、`/unallow` で再び閉じる、の順に確認します。
+
+- 自分が管理しているサーバーだけに使ってください。
+- ドメインが Cloudflare などのプロキシを通る場合は、ドメインの代わりにサーバーのグローバル IP を指定してください。
+- ほかの誰かが許可中だと、許可前の確認でこの IP が自動 BAN されます。続けて URL を開けば解除されます。
+- UDP は、ゲームが問い合わせに応答しない場合「?」になります。実際のゲームで確認してください。
+

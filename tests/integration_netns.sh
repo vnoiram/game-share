@@ -361,6 +361,38 @@ run_ok "del shut" gs del --profile shut --yes
 expect "deleted but reserved: closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
 run_ok "unreserve tcp 25565" gs unreserve tcp 25565 --yes
 expect "unreserved: host-local service is public again" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "pi:*"
+
+echo "== external_check.py, run from the internet side"
+# answers each prompt after running the matching command; prints rc=N last
+extcheck() { # flags...
+  mkfifo "$WORK/answers"; : > "$WORK/ext.txt"
+  ip netns exec "$W" python3 -I "$(dirname "$GS")/tests/external_check.py" 9.9.9.1 --timeout 1 --game tcp/25565 --game udp/30000 "$@" \
+    < "$WORK/answers" > "$WORK/ext.txt" 2>&1 & extpid=$!
+  exec 9> "$WORK/answers"
+  extwait 1 && { [ "$EXT_ALLOW" = 0 ] || gs allow ext 9.9.9.10 --ttl 1h >/dev/null 2>&1; echo >&9; }
+  case " $* " in *" --unallow "*) extwait 2 && { gs unallow ext 9.9.9.10 >/dev/null 2>&1; echo >&9; } ;; esac
+  if wait $extpid; then echo rc=0 >> "$WORK/ext.txt"; else echo "rc=$?" >> "$WORK/ext.txt"; fi
+  exec 9>&-; rm "$WORK/answers"
+}
+extwait() { # until prompt N is shown, at most 20 s
+  n=0; while [ "$(grep -c 'Enter: ' "$WORK/ext.txt")" -lt "$1" ]; do
+    n=$((n+1)); [ $n -lt 200 ] || return 1; sleep 0.1
+  done
+}
+EXT_ALLOW=0 extcheck
+expect "reports an unregistered open port" "$(cat "$WORK/ext.txt")" "*NG  tcp/25565: 開いている*rc=1"
+gs add tcp 25565 "$LANIP" --profile ext >/dev/null; gs add udp 30000 "$LANIP" 2999 --profile ext >/dev/null
+EXT_ALLOW=1 extcheck --unallow
+expect "a correct host passes, including unallow" "$(cat "$WORK/ext.txt")" "*ok  tcp/25565: 応答なし*ok  tcp/25565: 接続できる*ok  udp/30000: 接続できる*ok  tcp/25565: 応答なし*問題は見つかりませんでした*rc=0"
+EXT_ALLOW=1 extcheck --closed tcp/2222
+expect "reports a port the host left open" "$(cat "$WORK/ext.txt")" "*NG  tcp/2222: 開いている*rc=1"
+gs unallow ext 9.9.9.10 --no-ban >/dev/null 2>&1
+EXT_ALLOW=0 extcheck
+expect "reports a game that stays unreachable" "$(cat "$WORK/ext.txt")" "*NG  tcp/25565: 接続できない*?   udp/30000*rc=1"
+run_ok "clean up" gs del --profile ext --yes
+run_ok "unreserve tcp 25565" gs unreserve tcp 25565 --yes
+run_ok "unreserve udp 30000" gs unreserve udp 30000 --yes
+echo "== public allow over UDP"
 run_ok "add udp/30000 -> 2999" gs add udp 30000 "$LANIP" 2999 --profile pub
 expect "not allowed yet" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
 run_fail "renew never creates an allow" "No live allow" gs allow pub 9.9.9.10 --renew
