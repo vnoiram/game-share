@@ -458,6 +458,16 @@ def nearest_expiry(s, now=None):
     return min(future) if future else None
 
 
+ALLOW_CHECK_SECONDS = 1800  # half a ban: none can come and go unnoticed
+
+
+def next_wakeup(s):
+    """When expire must run next. While anyone is allowed it also runs
+    periodically, to record what the kernel banned."""
+    when=nearest_expiry(s)
+    return min(when,int(time.time())+ALLOW_CHECK_SECONDS) if when is not None and live_allows(s) else when
+
+
 def executable_path():
     argv0=Path(sys.argv[0])
     try:
@@ -511,7 +521,7 @@ def schedule_expiry(s):
     DB is the evidence it never fired.
     """
     cancel_oneshot()
-    when=nearest_expiry(s)
+    when=next_wakeup(s)
     if when is None: return True
     delay=max(1,when-int(time.time()))
     exe=executable_path()
@@ -751,7 +761,7 @@ def live_chains(live):
             if not isinstance(t,dict) or t.get('name')!=TABLE or t.get('family') not in EXPECTED_CHAINS: return None
         elif 'set' in x:
             st = x['set']
-            if not isinstance(st,dict) or st.get('table')!=TABLE or st.get('name') not in ('connlimit','ban','blocklist','dosban') or st.get('family')!='ip': return None
+            if not isinstance(st,dict) or st.get('table')!=TABLE or st.get('name') not in ('connlimit','ban','allowed','blocklist','dosban') or st.get('family')!='ip': return None
         elif 'metainfo' in x:
             continue  # real nft -j output starts with a metainfo element
         else:
@@ -784,11 +794,17 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
-    return 'rev_' + hashlib.sha256(json.dumps([10,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([11,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
     return s.get('mode') or 'both'
+
+
+# Every ban also takes the source out of @allowed, in the same packet and
+# before the ban itself: even if the ban set is full or broken, the allow is
+# already gone. The saved record follows in reconcile_allows().
+BAN_ACTION = 'delete @allowed { ip saddr } add @ban { ip saddr timeout 1h } counter drop'
 
 
 def rule_rate_pps(r):
@@ -807,6 +823,27 @@ def live_allows(s, now=None):
         return []
     now=int(time.time()) if now is None else now
     return [a for a in s.get('allows',[]) if a['expires']>now]
+
+
+def allowed_elements(s):
+    # The timeout also ends an allow in the kernel if expire never runs.
+    now, until = int(time.time()), {}
+    for a in live_allows(s, now): until[a['ip']] = max(until.get(a['ip'], 0), a['expires'])
+    if not until: return []
+    return ['  elements = { '+', '.join(f'{ip} timeout {t-now}s' for ip,t in sorted(until.items()))+' }']
+
+
+def reconcile_allows(s, live):
+    """Drop saved allows whose address the kernel took out of @allowed (it
+    was banned). Only meaningful while the live table matches the state."""
+    for x in live or []:
+        st = x.get('set') or {}
+        if st.get('name') != 'allowed': continue
+        present = {e['elem']['val'] if isinstance(e,dict) else e for e in st.get('elem') or []}
+        gone = [a for a in live_allows(s) if a['ip'] not in present]
+        s['allows'] = [a for a in s.get('allows',[]) if a not in gone]
+        return gone
+    return []
 
 
 def allow_rule_count(s):
@@ -928,14 +965,14 @@ def render(s, ts, guard_only=False):
                     rate = rule_rate_pps(r)
                     pre.append('  iifname != "%s" ip saddr %s%s %s dport %s limit rate over %d/second burst %d packets counter drop'
                                % (TS_IF, a['ip'], daddr, p, n, rate, rate*2))
-                    pre.append('  iifname != "%s" ip saddr %s%s %s dport %s counter dnat to %s:%s'
+                    pre.append('  iifname != "%s" ip saddr %s%s %s dport %s ip saddr @allowed counter dnat to %s:%s'
                                % (TS_IF, a['ip'], daddr, p, n, dst, dp))
                     orig = f'ct status dnat meta l4proto {p} ct original proto-dst {n}'
                     # Scoped to this allow's own ports, so an allow for one
                     # profile never keeps another profile's flow alive.
                     allow_fwd += [f'  ip saddr {a["ip"]} {orig} limit rate over {rate}/second burst {rate*2} packets counter drop',
-                                  f'  ip saddr {a["ip"]} {orig} counter accept',
-                                  f'  ip daddr {a["ip"]} {orig} counter accept']
+                                  f'  ip saddr {a["ip"]} {orig} ip saddr @allowed counter accept',
+                                  f'  ip daddr {a["ip"]} {orig} ip daddr @allowed counter accept']
                     post.append('  ip saddr %s ip daddr %s %s dport %s counter masquerade'
                                 % (a['ip'], dst, p, dp))
     if not guard_only and public_drop_keys(s):
@@ -970,23 +1007,24 @@ def render(s, ts, guard_only=False):
         for _p,_n in sorted(public_drop_keys(s)):
             pre.insert(0, f'  iifname != "{TS_IF}"{_excl} {_p} dport {_n} ct state new '
                           'add @connlimit { ip saddr ct count over 50 } '
-                          'add @ban { ip saddr timeout 1h } counter drop')
+                          + BAN_ACTION)
     if not guard_only:
         # BAN set: unauthorised/spoofed/DoS sources to allow-enabled ports
         # are added for 1 hour and dropped on sight meanwhile. The ban-add
         # rules must come AFTER allow DNAT, or allowed traffic bans itself.
         connlimit += [' set ban {','  type ipv4_addr; size 65535; flags dynamic,timeout;',' }',
+                      ' set allowed {','  type ipv4_addr; size 65535; flags dynamic,timeout;',*allowed_elements(s),' }',
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
         ignore = sorted({str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or [])
                          if _valid_ipv4(x)})
         excl = (' ip saddr != { %s }' % ', '.join(ignore)) if ignore else ''
         _dosban_rate = dosban_rate_pps(s)
         ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
-               *[f'  iifname != "{TS_IF}"{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} add @ban {{ ip saddr timeout 1h }} counter drop'
+               *[f'  iifname != "{TS_IF}"{excl} {p} dport {n} meter dosban {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {BAN_ACTION}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         # Only traffic addressed to this host: a LAN client routed through it
         # to a game server elsewhere is not an intruder.
-        ban_add = [f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} add @ban {{ ip saddr timeout 1h }} counter drop'
+        ban_add = [f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} {BAN_ACTION}'
                    for p,n in sorted(public_drop_keys(s))]
         pre = ban + pre + ban_add
         local = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop',
@@ -1698,7 +1736,7 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
     if present:
         try: armed=int((DIR/'expire-oneshot.when').read_text(encoding='ascii').strip())
         except (OSError,ValueError): armed=None
-        if armed != when: present=False  # armed for a stale epoch; re-arm below
+        if armed is None or not time.time()-60 <= armed <= when: present=False  # armed for a stale epoch; re-arm below
     boot_enabled = boot_hook_enabled()
     print('Expiry: '+('no timed rules' if when is None else
           f"next {datetime.datetime.fromtimestamp(when).astimezone().isoformat(timespec='seconds')}, "
@@ -1954,7 +1992,7 @@ def allow_counters(live):
         for e in expr:
             m = e.get('match') or {}
             left = m.get('left') or {}
-            if (left.get('payload') or {}).get('field') == 'saddr': saddr = m.get('right')
+            if (left.get('payload') or {}).get('field') == 'saddr' and not str(m.get('right')).startswith('@'): saddr = m.get('right')
             if (left.get('meta') or {}).get('key') == 'l4proto': proto = m.get('right')
             if (left.get('ct') or {}).get('key') == 'proto-dst': dport = m.get('right')
             if 'counter' in e: packets = e['counter'].get('packets')
@@ -2983,6 +3021,8 @@ def main_once():
                                    'but kernel rules may still forward. Revoke Node Sharing if stopping urgently.') from e
             raise
         synced=matches(live,s,ts)
+        allows_before=[dict(a) for a in s.get('allows',[])]
+        dropped=reconcile_allows(s,live) if synced else []
         if args.cmd=='list':
             initial = live is None and not s['rules'] and not s['reserved']
             display(s,synced or initial,args.profile); return
@@ -2994,11 +3034,10 @@ def main_once():
             if shown!=s: print('NOTE: preview applies pending TTL expiry, as apply would',file=sys.stderr)
             print(batch(shown,ts,live),end=''); return
         reserved_before={tuple(x) for x in s['reserved']}
-        allows_before=[dict(a) for a in s.get('allows',[])]
         if args.cmd=='sync-bans':
             result = sync_ban_history(state_dict=s)
             print('sync-bans promoted', ','.join(result['promoted']) or '-')
-            if not result['removed_allows']:
+            if not result['removed_allows'] and not dropped:
                 return  # nothing to re-render; avoid a needless redraw
             # Removed allows must be re-rendered below, or the kernel
             # table keeps their DNAT and saved/kernel state mismatches.
@@ -3020,7 +3059,7 @@ def main_once():
                 apply_expiry(s,now,boot=args.boot)
                 expire_guard_only=False
             elif synced and not due:
-                if not sync_ban_history(state_dict=s)['removed_allows']:
+                if not sync_ban_history(state_dict=s)['removed_allows'] and not dropped:
                     s['last_expire']=now
                     if s.get('last_ts')!=ts: s['last_ts']=ts
                     save(s); return 0 if schedule_expiry(s) else 1
@@ -3160,8 +3199,8 @@ def main_once():
                       +'; services of this host on them become unreachable from the network (Tailscale, LAN and public) even while OFF, until unreserve. '
                       'If this is your SSH port, unreserve it before you disconnect',file=sys.stderr)
         expire_rules(s)
-        if args.cmd=='expire':
-            sync_ban_history(state_dict=s)
+        if live is not None and args.cmd!='sync-bans':
+            sync_ban_history(state_dict=s)  # never re-render an allow that a ban ended
         if args.cmd in ('add','create','on','switch','apply','sync-config','refresh','update-blocklist'):
             for warning in external_warnings(s,ts,alias_config(config_path,explicit_config)): print('WARNING: '+warning,file=sys.stderr)
         if pending_ttl:

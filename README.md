@@ -208,7 +208,7 @@ IP リテラルを直接指定した場合は、同名エイリアスより優�
 sudo game-share on --profile minecraft-java --ttl 3h
 ```
 
-ポーリングはしません。一番近い期限にワンショットタイマーを設置します。systemd では `systemd-run`、Alpine では sleep プロセスです。
+ルールの TTL についてはポーリングしません。一番近い期限にワンショットタイマーを設置します。systemd では `systemd-run`、Alpine では sleep プロセスです。
 
 発火時に期限到来分を止め、次の期限へ張り替えます。厳密な期限保証ではなく、Node Sharing の解除も行いません。
 
@@ -766,8 +766,8 @@ stateDiagram-v2
 ```
 
 - BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
-- BAN より前に得た allow は `sync-bans` の時点で削除され、①は CLOSED になります。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
-- 回数の集計と allow の削除は `sync-bans` が行います。bot は 5 分ごとに実行します。**bot を使わない場合は cron などで 1 時間より短い間隔で `game-share sync-bans` を実行してください。** 実行しないと、BAN が解けた後に元の allow が再び有効になり、永久 BAN への昇格も起きません。
+- BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は残り、BAN が解けると使えます。blocklist は allow を削除しません。
+- 保存ファイル側の allow の削除と回数の集計は、`sync-bans` やルールの再描画時に行います。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で行います。cron は不要です。
 - BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
 
 ### ③ ワンタイム URL と bot の許可記録

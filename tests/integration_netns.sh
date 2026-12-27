@@ -377,6 +377,24 @@ expect "established flow (target port differs) is cut" "$(wprobe udp 9.9.9.1 300
 expect "no live allow: public traffic to the port is not banned" "$(wprobe udp 9.9.9.1 30000 9.9.9.12 0; inp nft list set ip game_share_managed ban | grep -c 9.9.9.12)" "*0"
 run_ok "allow again" gs allow pub 9.9.9.10 --ttl 1h
 expect "forwarded again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
+run_ok "add tcp/30002 for someone else" gs add tcp 30002 "$LANIP" 25565 --profile other
+run_ok "allow only 9.9.9.12 there" gs allow other 9.9.9.12 --ttl 1h
+expect "9.9.9.10 is in the kernel allow set" "$(inp nft list set ip game_share_managed allowed)" "*9.9.9.10*"
+expect "9.9.9.10 oversteps" "$(wprobe tcp 9.9.9.1 30002 9.9.9.10 0)" "TIMEOUT"
+expect "its allow leaves the kernel at once" "$(inp nft list set ip game_share_managed allowed | grep -c 9.9.9.10 || true)" "0"
+expect "the other player's allow stays" "$(wprobe tcp 9.9.9.1 30002 9.9.9.12 0)" "lan:*"
+inp nft flush set ip game_share_managed ban
+expect "ban set lost: established flow stays cut" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "TIMEOUT"
+expect "ban set lost: new flow refused" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "allows no longer lists it" "$(gs allows | grep -c 9.9.9.10 || true)" "0"
+inp nft flush set ip game_share_managed ban
+run_ok "re-render" gs apply
+expect "re-render does not bring it back" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+run_ok "del other" gs del --profile other --yes
+run_ok "unreserve tcp 30002" gs unreserve tcp 30002 --yes
+run_ok "unban" gs unban 9.9.9.10
+run_ok "allow it again" gs allow pub 9.9.9.10 --ttl 1h
+expect "works again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
 FW="$(dirname "$GS")/host-firewall.example.nft"
 sed 's/^define SSH_PORT = .*/define SSH_PORT = 2222/; s/^define SSH_ADMIN = .*/define SSH_ADMIN = { 9.9.9.12 }/' "$FW" > "$WORK/fw.nft"
 expect "without host firewall: unmanaged port is public" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "pi:*"

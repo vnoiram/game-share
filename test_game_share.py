@@ -779,8 +779,8 @@ class StateTransitionTests(unittest.TestCase):
  def test_live_allow_forward_accept(self):
   out=g.render(self.base(int(time.time())+3600),'100.100.10.20')
   flow='ct status dnat meta l4proto udp ct original proto-dst 7777'
-  self.assertIn(f'ip saddr 8.8.8.8 {flow} counter accept',out)
-  self.assertIn(f'ip daddr 8.8.8.8 {flow} counter accept',out)
+  self.assertIn(f'ip saddr 8.8.8.8 {flow} ip saddr @allowed counter accept',out)
+  self.assertIn(f'ip daddr 8.8.8.8 {flow} ip daddr @allowed counter accept',out)
   self.assertIn(f'ip saddr 8.8.8.8 {flow} limit rate over 200/second burst 400 packets counter drop',out)
  def test_expired_allow_no_forward_accept(self):
   out=g.render(self.base(int(time.time())-10),'100.100.10.20')
@@ -1357,12 +1357,38 @@ class PardonTests(unittest.TestCase):
   g.unban_ip(self.IP); self.assertEqual(g.load_ban_state(),{'history':{},'seen':{},'manual':{}})
 
 
+class BanEndsAllowTests(unittest.TestCase):
+ TS='100.100.10.20'
+ def state(self): return DosbanRateTests('test_default_200_burst_400').state()
+ def live(self,s,ips): return live_for(s,self.TS)+[{'set':{'family':'ip','table':g.TABLE,'name':'allowed','elem':[{'elem':{'val':i,'timeout':9,'expires':5}} for i in ips]}}]
+ def test_every_ban_rule_removes_the_allow_first(self):
+  lines=[l for l in g.render(self.state(),self.TS).splitlines() if 'add @ban' in l]
+  self.assertGreater(len(lines),3)
+  for l in lines: self.assertLess(l.index('delete @allowed'),l.index('add @ban'))
+ def test_kernel_removal_reaches_the_saved_state(self):
+  s=self.state(); self.assertEqual(g.reconcile_allows(s,self.live(s,['8.8.8.8'])),[]); self.assertEqual(len(s['allows']),1)
+  run=MainTests('test_unreserve').run_main
+  for argv in (['sync-bans'],['expire'],['apply']):
+   s=self.state(); captured=run(argv,s,inspect_value=self.live(s,[]))[1]
+   self.assertEqual(captured['s']['allows'],[],argv)
+  with self.assertRaisesRegex(ValueError,'No live allow'):
+   s=self.state(); run(['allow','MC','8.8.8.8','--renew'],s,inspect_value=self.live(s,[]))
+ def test_mismatched_table_proves_nothing(self):
+  s=self.state(); live=self.live(s,[]); s['rules'][0]['target']='192.168.1.101'
+  self.assertEqual(len(MainTests('test_unreserve').run_main(['apply'],s,inspect_value=live)[1]['s']['allows']),1)
+ def test_wakeup_is_capped_only_while_someone_is_allowed(self):
+  s=self.state(); now=int(time.time())
+  self.assertLessEqual(g.next_wakeup(s),now+1801)
+  s['allows']=[]; self.assertIsNone(g.next_wakeup(s))
+  s['rules'][0]['expires']=now+9999; self.assertEqual(g.next_wakeup(s),now+9999)
+
+
 class RuleOrderTests(unittest.TestCase):
  def test_allow_then_ban_then_default_drop(self):
   s=DosbanRateTests('test_default_200_burst_400').state()
   pre=g.render(s,'100.100.10.20').split('chain prerouting')[1].split('chain postrouting')[0]
-  order=[pre.index(x) for x in ('@ban counter drop','ct count over 50','ip saddr 8.8.8.8 tcp dport 25565 counter dnat',
-         'fib daddr type local tcp dport 25565 add @ban','fib daddr type local tcp dport 25565 counter drop')]
+  order=[pre.index(x) for x in ('@ban counter drop','ct count over 50','ip saddr 8.8.8.8 tcp dport 25565 ip saddr @allowed counter dnat',
+         'fib daddr type local tcp dport 25565 delete @allowed','fib daddr type local tcp dport 25565 counter drop')]
   self.assertEqual(order,sorted(order))
 
 
