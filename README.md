@@ -46,9 +46,9 @@ Debian／Ubuntu 系の例です。他のディストリビューションでは�
 
 ```sh
 sudo apt install python3 nftables iproute2 conntrack
-sudo install -m 644 game-share-expire.service /etc/systemd/system/
+sudo install -m 644 game-share-expire.service game-share-guard.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable game-share-expire.service
+sudo systemctl enable game-share-expire.service game-share-guard.service
 ```
 
 ### Alpine Linux（OpenRC）
@@ -67,6 +67,9 @@ tailscale up --advertise-routes=192.168.1.0/24   # 既存 Subnet Router なら�
 # 起動時フック（TTL・ガード再設置用）
 install -m 755 game-share-expire.openrc /etc/init.d/game-share-expire
 rc-update add game-share-expire default
+# 起動時ガード（ネットワーク開始前に登録済みポートを閉じる）
+install -m 755 game-share-guard.openrc /etc/init.d/game-share-guard
+rc-update add game-share-guard boot
 ```
 
 TTL はポーリングしません。期限にワンショット（sleep プロセス）を設置します。
@@ -156,8 +159,8 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
 4. 本体とカタログを更新する。既存の `config.json` は上書きしない
 5. systemd の場合は unit を更新し、`sudo systemctl daemon-reload` する
 6. 旧版の `game-share-expire.timer` があれば `sudo systemctl disable --now game-share-expire.timer` で止めて削除する
-7. `sudo systemctl enable game-share-expire.service` で起動時フックを有効化する
-8. Alpine の場合は init スクリプトを差し替え、`rc-update add game-share-expire default` し直す
+7. `sudo systemctl enable game-share-expire.service game-share-guard.service` で起動時フックと起動時ガードを有効化する
+8. Alpine の場合は init スクリプトを差し替え、`rc-update add game-share-expire default` と `rc-update add game-share-guard boot` を実行する
 9. 再度 `sudo game-share suspend` で同期する
 10. 必要なプロファイルだけ `on` し直す
 
@@ -281,16 +284,16 @@ sudo game-share unreserve tcp 25565
 ```sh
 sudo game-share suspend
 sudo systemctl disable --now game-share-bot.service || true
-sudo systemctl disable game-share-expire.service || true
+sudo systemctl disable game-share-expire.service game-share-guard.service || true
 # Alpine: rc-service game-share-bot stop; rc-update del game-share-bot default
 sudo systemctl stop 'game-share-expire-oneshot-*.timer' || true
 # Alpine: kill $(cat /var/lib/game-share/expire-oneshot.pid) 2>/dev/null || true
-# Alpine: rc-update del game-share-expire default
+# Alpine: rc-update del game-share-expire default; rc-update del game-share-guard boot
 # Alpine 残骸: /etc/sysctl.d/game-share.conf（ip_forward 有効化）
 sudo nft delete table ip game_share_managed || true
 sudo nft delete table ip6 game_share_managed || true
 sudo rm -rf /var/lib/game-share /etc/game-share /usr/local/sbin/game-share
-sudo rm -f /etc/systemd/system/game-share-expire.service /etc/systemd/system/game-share-expire.timer /etc/init.d/game-share-expire
+sudo rm -f /etc/systemd/system/game-share-expire.service /etc/systemd/system/game-share-expire.timer /etc/init.d/game-share-expire /etc/systemd/system/game-share-guard.service /etc/init.d/game-share-guard
 # bot を使っていた場合
 sudo rm -rf /var/lib/game-share-bot /opt/game-share-bot
 sudo rm -f /etc/sudoers.d/game-share-bot /etc/systemd/system/game-share-bot.service /etc/init.d/game-share-bot /etc/conf.d/game-share-bot
@@ -763,7 +766,9 @@ stateDiagram-v2
     DORMANT --> CLOSED: 失効・unallow・suspend・del
 ```
 
-- 登録済みポートには、`mode`、ON／OFF、allow の有無によらず、公開側にも常に明示 drop の規則があります（IPv6 も同じ）。allow が付いて初めて、その IP だけを通す規則が加わります。CLOSED は常に drop です。
+- 登録済みポートには、`mode`、ON／OFF、allow の有無によらず、公開側にも常に明示 drop の規則があります（IPv6 も同じ）。allow が付いて初めて、その IP だけを通す規則が加わります。
+- **CLOSED は便宜上の状態名で、実態は全て drop です。** ポートを「閉じている」と応答（RST など）することもありません。
+- 起動時も同じです。起動時ガード（`game-share-guard`）が、ネットワークの開始前に登録済みポートを全て drop にします。許可の復旧は、Tailscale の起動後に起動時フックが行います。
 - 例外は、未登録のポートと `unreserve` したポートです。game-share は関与しません。ホスト側の既定 drop で閉じてください。
 - 再起動時は、期限を確認してから許可を復旧します。停止中に期限が切れたルールは削除し、ルールが無くなったプロファイルの allow も削除します。
 
@@ -856,11 +861,14 @@ stateDiagram-v2
 ```mermaid
 stateDiagram-v2
     NOTABLE: NOTABLE テーブルなし
+    GUARD: GUARD 登録済みポートを全て drop（転送なし）
     SYNCED: SYNCED 一致
     MISMATCH: MISMATCH 不一致
     FOREIGN: FOREIGN 同名の他者テーブル
     [*] --> NOTABLE
     NOTABLE --> SYNCED: 最初の変更 / 起動時フックが復旧
+    NOTABLE --> GUARD: 再起動（ネットワーク開始前）
+    GUARD --> SYNCED: 起動時フックが復旧
     SYNCED --> SYNCED: 通常の変更
     SYNCED --> NOTABLE: 再起動・テーブルの手動削除
     SYNCED --> MISMATCH: 改変・適用失敗・Tailscale IP の変更・版の更新

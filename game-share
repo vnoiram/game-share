@@ -556,16 +556,16 @@ def timer_active(s=None):
     return oneshot_present()
 
 
-def boot_hook_enabled():
+def boot_hook_enabled(name='game-share-expire'):
     if init_system() == 'openrc':
         rc, out = capture(['rc-update','show'])
         for line in out.splitlines():
             parts = [x.strip() for x in line.split('|')]
-            if parts[0:1] == ['game-share-expire'] and len(parts) > 1 \
+            if parts[0:1] == [name] and len(parts) > 1 \
                     and parts[1] in ('default','boot','sysinit'):
                 return True
         return False
-    return systemctl_value(['is-enabled','game-share-expire.service']) in ('enabled','enabled-runtime','static')
+    return systemctl_value(['is-enabled',name+'.service']) in ('enabled','enabled-runtime','static')
 
 
 def systemctl_value(args):
@@ -1485,6 +1485,24 @@ def nft_check():
     print('nftables: compat (allows of banned sources are removed within 30 minutes instead of at once)'); return 0
 
 
+def boot_guard_ts(s):
+    # Tailscale is not up yet. Closing the ports does not depend on its address.
+    return s.get('last_ts') or str(TS_NET[1])
+
+
+def boot_guard():
+    """Close every registered port before the network starts. Opens nothing;
+    expire --boot replaces this with the full rules once Tailscale is up."""
+    if not DB.exists(): return 0
+    with (DIR/'lock').open('a') as lock:
+        os.fchmod(lock.fileno(),0o600); fcntl.flock(lock,fcntl.LOCK_EX)
+        s=load()
+        if not s['reserved']: return 0
+        if inspect() is not None: print('OK: boot-guard (a table is already there)'); return 0
+        run(['nft','-f','-'],render(s,boot_guard_ts(s),guard_only=True))
+    print(f"OK: boot-guard ({len({tuple(x) for x in s['reserved']})} port(s) closed)"); return 0
+
+
 def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_foreign=False):
     if live is not None and not is_ours(live):
         # Never delete a table we cannot prove is ours. A stopping change
@@ -1806,6 +1824,9 @@ def doctor(s, config_path=CONFIG, explicit_config=False):
             problems.append('timed rules are ON but no one-shot expiry timer could be installed')
     if timed and not boot_enabled:
         problems.append('timed rules are ON but the game-share-expire boot hook is not enabled')
+    if s['reserved'] and not boot_hook_enabled('game-share-guard'):
+        print('WARNING: the game-share-guard boot service is not enabled; registered ports stay open at boot '
+              'from the start of the network until game-share-expire runs (run install.sh again)')
     for label,path in [('state dir',DIR),('state DB',DB),('config',Path(config_path))]:
         try:
             st = path.stat()
@@ -2900,6 +2921,7 @@ def main_once():
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
     sub.add_parser('nft-check',help='Show which rule set this host supports (changes nothing)')
+    sub.add_parser('boot-guard',help='Close registered ports before the network starts (boot only; opens nothing)')
     sub.add_parser('sync-bans',help='Count nft-caused bans toward history/permanent BAN')
     sub.add_parser('bot',help='Run the Discord allow bot as its own unprivileged user')
     sub.add_parser('bot-helper',help='Root side of the bot: one JSON request on stdin (via sudo/doas)')
@@ -2939,6 +2961,9 @@ def main_once():
     if args.cmd=='nft-check':
         if os.geteuid()!=0: raise RuntimeError('Run with sudo')
         return nft_check()
+    if args.cmd=='boot-guard':
+        if os.geteuid()!=0: raise RuntimeError('Run with sudo')
+        return boot_guard()
     if args.cmd in ('presets','preset'):
         config=read_config(config_path, required=explicit_config, allow_unreadable=not explicit_config)
         meta=preset_metadata(config); entries=catalog(config,meta)
@@ -3140,15 +3165,15 @@ def main_once():
                 # saved then failed/killed): reconcile to guard-only.
                 apply_expiry(s,now,boot=args.boot); expire_guard_only=False
             elif not due:
-                if guard_only_matches(live,s,ts):
+                # The Tailscale address may differ from the one boot-guard used.
+                if any(guard_only_matches(live,s,t) for t in {ts,boot_guard_ts(s)}):
                     apply_expiry(s,now,boot=args.boot); expire_guard_only=False  # restore after expiry check
                 else:
                     print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
                     schedule_expiry(s); return 1
             else:
-                if not synced:
+                if not synced and not (args.boot and any(guard_only_matches(live,s,t) for t in {ts,boot_guard_ts(s)})):
                     print('WARNING: saved/kernel state mismatch; expiring due rules and re-rendering desired state',file=sys.stderr)
-                was_guard_only=guard_only_matches(live,s,ts)
                 apply_expiry(s,now,boot=args.boot)
                 expire_guard_only=False  # expiry checked: restore remaining valid rules/allows
         elif args.cmd=='allows':

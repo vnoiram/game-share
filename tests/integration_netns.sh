@@ -658,6 +658,30 @@ inp nft delete table ip foreign
 
 expect "closed on this host's LAN address over Tailscale" "$(probe tcp "$PILAN" 25565)" "TIMEOUT"
 expect "unregistered port there still open" "$(probe tcp "$PILAN" 2222)" "pi:*"
+echo "== boot: closed before Tailscale is up, then restored"
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
+reboot_() { inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed; }
+reboot_; echo down > "$WORK/ts_state"
+expect "no table: a local service is exposed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "pi:*"
+run_ok "boot-guard without Tailscale" gs boot-guard
+expect "closed to the internet" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+expect "closed over Tailscale" "$(probe tcp $TS4 25565)" "TIMEOUT"
+expect "an allow is not restored yet" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "other ports are not touched" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+run_ok "running it again changes nothing" gs boot-guard
+echo up > "$WORK/ts_state"
+run_ok "boot hook" gs expire --boot
+expect "the allow is back" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+expect "others stay closed" "$(wprobe tcp 9.9.9.1 25565 9.9.9.12 0)" "TIMEOUT"
+expect "kernel matches after boot" "$(kernel_line)" "*matching revision*"
+gs unban 9.9.9.12 >/dev/null 2>&1
+reboot_; gs boot-guard >/dev/null
+sed "s/$TS4/100.101.102.99/g" "$WORK/bin/tailscale" > "$WORK/bin/ts2"; cp "$WORK/bin/tailscale" "$WORK/bin/ts1"; cat "$WORK/bin/ts2" > "$WORK/bin/tailscale"
+run_ok "boot hook after the Tailscale address changed" gs expire --boot
+expect "matches with the new address" "$(kernel_line)" "*matching revision*"
+cat "$WORK/bin/ts1" > "$WORK/bin/tailscale"; gs apply >/dev/null 2>&1
+gs unallow lan 9.9.9.10 --no-ban >/dev/null 2>&1
+
 inp nft -f - <<N
 table ip foreign { chain r { type filter hook prerouting priority -300; udp dport 30005 notrack; }; }
 N
@@ -710,7 +734,7 @@ setup() { inp env PATH="$WORK/bin:$PATH" DESTDIR="$R" sh "$SRC/install.sh" "$@";
 run_ok "dry run" setup --init systemd --bot --dry-run
 expect "changes nothing" "$(ls "$R" 2>&1 || true)" "*No such file*"
 run_ok "systemd with bot" setup --init systemd --bot
-expect "files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*bot.env*config.json*game-presets.json*game-share-bot.service*game-share-expire.service*sbin/game-share *"
+expect "files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*bot.env*config.json*game-presets.json*game-share-bot.service*game-share-expire.service*game-share-guard.service*sbin/game-share *"
 expect "config is not world-readable" "$(stat -c %a "$R/etc/game-share/config.json" "$R/etc/game-share/bot.env" | tr '\n' ' ')" "640 600 "
 echo '{"mode":"public"}' > "$R/etc/game-share/config.json"; echo keep > "$R/etc/game-share/bot.env"
 mkdir -p "$R/opt/game-share-bot/bin"; cp "$WORK/bin/systemctl" "$R/opt/game-share-bot/bin/python"
@@ -731,7 +755,7 @@ echo '{"next_id":1,"rules":[],"reserved":[["tcp",2223]]}' > "$R/var/lib/game-sha
 run_ok "other ports do not stop it" setup --init systemd
 rm -r "$R"
 run_ok "OpenRC" setup --init openrc
-expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*"
+expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*init.d/game-share-guard*"
 fi
 
 echo

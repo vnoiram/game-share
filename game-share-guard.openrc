@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+# game-share boot guard for OpenRC (Alpine). Install as
+# /etc/init.d/game-share-guard, then:
+#   rc-update add game-share-guard boot
+# Closes the registered ports before the network starts. The boot hook
+# (game-share-expire) replaces this with the full rules later.
+description="game-share boot guard (close registered ports before the network starts)"
+
+start() {
+	ebegin "Closing game-share ports"
+	/usr/local/sbin/game-share boot-guard
+	eend $?
+}
+
+depend() {
+	need localmount
+	after nftables modules
+	before net
+}

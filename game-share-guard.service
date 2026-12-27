@@ -1,0 +1,23 @@
+[Unit]
+Description=game-share boot guard (close registered ports before the network starts)
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/game-share /usr/local/sbin
+# A distribution's nftables.service often begins with "flush ruleset".
+After=local-fs.target nftables.service
+Before=network-pre.target game-share-expire.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/game-share boot-guard
+TimeoutStartSec=60
+StateDirectory=game-share
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

@@ -81,15 +81,18 @@ else put 600 game-share-config.example.json /etc/game-share/config.json; fi
 if [ "$INIT" = systemd ]; then
   do_ install -d -m 755 "$DEST/etc/systemd/system"
   put 644 game-share-expire.service /etc/systemd/system/game-share-expire.service
+  put 644 game-share-guard.service /etc/systemd/system/game-share-guard.service
   if [ -e "$DEST/etc/systemd/system/game-share-expire.timer" ]; then  # polling timer of old versions
     system_ systemctl disable --now game-share-expire.timer
   fi
   system_ systemctl daemon-reload
-  system_ systemctl enable game-share-expire.service
+  system_ systemctl enable game-share-expire.service game-share-guard.service
 else
   do_ install -d -m 755 "$DEST/etc/init.d"
   put 755 game-share-expire.openrc /etc/init.d/game-share-expire
+  put 755 game-share-guard.openrc /etc/init.d/game-share-guard
   system_ rc-update add game-share-expire default
+  system_ rc-update add game-share-guard boot
 fi
 
 # --- bot
