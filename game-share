@@ -3406,7 +3406,7 @@ def main_once():
         print(f'OK: {len(entries)} presets; {len(config.get("profiles",{}))} configured profiles (DNS and kernel not checked)'); return
     if args.cmd=='bot':
         if os.geteuid()==0:
-            raise RuntimeError('The bot must not run as root; use its own user (see README: game-share-bot)')
+            raise RuntimeError('The bot must not run as root; use its own user (see BOT.md: game-share-bot)')
         if config_path.resolve()!=CONFIG.resolve():
             raise ValueError(f'The bot only supports {CONFIG}, the file its root helper reads')
         return run_bot(config_path)

@@ -325,7 +325,7 @@ Cloudflare 経由なら `"CF-Connecting-IP"` を指定してください。
 `tls_cert` と `tls_key` の両方を設定すると、受け口が HTTPS で直接待ち受けます。
 片方だけでは有効になりません。ファイルが更新されると、次の接続から新しい証明書を使います。
 読めない場合や、証明書と鍵が合わない場合は、前の証明書を使い続けて警告を出します。
-Let's Encrypt の自動更新の手順は README の「Let's Encrypt」を参照してください。
+Let's Encrypt の自動更新の手順は [BOT.md](BOT.md#lets-encrypt) の「Let's Encrypt」を参照してください。
 
 `acme_challenge_dir` を設定すると、`/.well-known/acme-challenge/` を配信します。
 certbot の webroot モードと組み合わせるための設定です。
@@ -500,4 +500,4 @@ Tailscale のみで使う場合:
 }
 ```
 
-bot トークンは環境変数で渡します。起動方法は README の「bot の導入」を参照してください。
+bot トークンは環境変数で渡します。起動方法は [BOT.md](BOT.md#bot-の導入) の「bot の導入」を参照してください。
