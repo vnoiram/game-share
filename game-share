@@ -100,8 +100,9 @@ def validate_discord(disc):
     header = disc.get('client_ip_header')
     if header is not None and not (isinstance(header, str) and re.fullmatch(r"[A-Za-z0-9-]+", header)):
         raise ValueError('discord.client_ip_header must be a header name such as X-Real-IP')
-    if 'reload_config' in disc and type(disc['reload_config']) is not bool:
-        raise ValueError('discord.reload_config must be true or false')
+    for key in ('reload_config', 'ipv4_lookup'):
+        if key in disc and type(disc[key]) is not bool:
+            raise ValueError(f'discord.{key} must be true or false')
     for key in ('allow_ttl','max_allow_lifetime'):
         if key not in disc: continue
         try: duration(disc[key])
@@ -2761,6 +2762,26 @@ ALLOW_PAGE = """<!DOCTYPE html>
 <form method="post"><p>ゲームをする端末で、VPNを切ってから押してください。</p>
 <button style="font-size:1.5em;padding:.5em 1em">このIPを許可する</button></form></html>
 """
+# For visitors who came over IPv6 (discord.ipv4_lookup): pressing the button
+# makes the browser ask an IPv4-only service for its address and send that.
+# Nothing is looked up or sent before the button is pressed.
+LOOKUP_PAGE = ALLOW_PAGE.replace('<button', '<input type="hidden" name="ip">\n<button').replace('</html>', """
+<noscript><p>JavaScriptを有効にしてから開き直してください。</p></noscript>
+<script>
+const form = document.forms[0];
+form.onsubmit = async event => {
+  event.preventDefault();
+  form.querySelector('button').disabled = true;
+  for (const url of ['https://1.1.1.1/cdn-cgi/trace', 'https://api.ipify.org/']) {
+    try {
+      const reply = await fetch(url, {signal: AbortSignal.timeout(5000), cache: 'no-store', credentials: 'omit'});
+      const found = (await reply.text()).match(/^(?:ip=)?(\\d+(?:\\.\\d+){3})$/m);
+      if (found) { form.elements.ip.value = found[1]; break; }
+    } catch (error) {}
+  }
+  form.submit();
+};
+</script></html>""")
 
 
 def run_bot(config_path):
@@ -2853,6 +2874,18 @@ def run_bot(config_path):
                 print(f"WARNING: no {cfg.get('client_ip_header') or 'X-Forwarded-For'} header from the proxy; "
                       'check discord.client_ip_header', file=sys.stderr)
             return None if _valid_ipv4(ip) else NO_IPV4 if ip else NO_CLIENT_IP
+        def may_report_ipv4(self):
+            # Only a visitor seen on IPv6: a known IPv4 address always wins.
+            if cfg.get('ipv4_lookup') is False: return False
+            try: ipaddress.IPv6Address(self.client_ip()); return True
+            except ValueError: return False
+        def reported_ipv4(self):
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                if not 0 < length <= 200: return None
+                ip = ipaddress.IPv4Address(parse_qs(self.rfile.read(length).decode()).get('ip', [''])[0])
+            except ValueError: return None
+            return str(ip) if ip.is_global and not ip.is_multicast else None
         def do_GET(self):
             u = urlparse(self.path)
             if u.path.startswith('/.well-known/acme-challenge/'):
@@ -2872,6 +2905,7 @@ def run_bot(config_path):
             # scanners fetch URLs too, and would use up the link and get their
             # own address allowed. Do not submit by script, some run those.
             if self.find_link(u)[1] is None: self.reply(403, LINK_DEAD); return
+            if self.may_report_ipv4(): self.reply(200, LOOKUP_PAGE, 'text/html'); return
             bad = self.bad_client_ip()
             if bad: self.reply(400, bad); return
             self.reply(200, ALLOW_PAGE, 'text/html')
@@ -2893,15 +2927,16 @@ def run_bot(config_path):
             return verify_allow_link(tokens, startup_seg, u.path,
                                      (parse_qs(u.query).get('token') or [''])[0])
         def redeem(self, u):
+            reported = self.reported_ipv4() if self.may_report_ipv4() else None
+            client_ip = reported or self.client_ip()
             with state_lock:
                 h, t = self.find_link(u)
                 # Claim it before the slow allow below, so two simultaneous
                 # requests cannot both redeem a one-time link.
-                client_ip = self.client_ip()
                 if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None)
             if t is None: self.reply(403, LINK_DEAD); return
             # Forwarding is IPv4 only; the link stays valid for a retry.
-            bad = self.bad_client_ip()
+            bad = None if reported else self.bad_client_ip()
             if bad: self.reply(400, bad); return
             refresh_cfg()
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
@@ -2916,6 +2951,7 @@ def run_bot(config_path):
             if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
                 notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
             notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました"
+                   + ('（IPv6で接続したため、IPは自己申告）' if reported else '')
                    + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
             self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
                             '許可しました。ゲームに接続できます。\n')

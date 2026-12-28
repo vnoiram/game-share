@@ -66,6 +66,7 @@
     "http_port": 8765,
     "trust_forwarded_for": true,
     "client_ip_header": "CF-Connecting-IP",
+    "ipv4_lookup": true,
     "token_ttl": 300,
     "allow_ttl": "1h",
     "max_allow_lifetime": "24h",

@@ -82,7 +82,7 @@ Tailscale で遊ぶ場合は、管理画面でこのホストを友人に Node S
    "client_ip_header": "CF-Connecting-IP"
    ```
 
-4. **IPv6 での受け付けを止めます。** 止めないと、IPv6 で開いた友人を許可できません（[方法と注意](NETWORK.md#cloudflare-を通す場合)）。
+IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申告になります（[仕組みと、避ける方法](NETWORK.md#cloudflare-を通す場合)）。
 
 友人にゲームの接続先として渡すのは、`games.example.com` ではなくグローバル IP です。設定ファイルで管理する方法などは [BOT.md](BOT.md#cloudflare-tunnelcloudflared) を参照してください。
 

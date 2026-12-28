@@ -29,12 +29,18 @@ IPv6 が有効な回線でも、IPv4 も使えれば問題ありません。
 
 ### Cloudflare を通す場合
 
-Cloudflare のプロキシや Tunnel は、既定で IPv6 でも受け付けます。IPv6 が有効な回線の友人は IPv6 で開くことが多く、その場合は許可できません。次のどちらかにしてください。
+Cloudflare のプロキシや Tunnel は、IPv6 でも受け付けます。このホストで IPv6 を止めても変わりません。
 
-- **プロキシだけの場合**: 「DNS のみ」にします。Tunnel ではこの方法は使えません。
-- **Tunnel の場合**: ドメインの IPv6 Compatibility をオフにします。ドメイン全体に効くので、他のサイトにも影響します。
+IPv6 で開いた友人には、bot が別の方法で IPv4 を確かめます（`discord.ipv4_lookup`、既定で有効）。ボタンを押すと、友人のブラウザが外部サービス（`1.1.1.1`、失敗したら `api.ipify.org`）で自分の IPv4 を調べ、bot に送ります。
 
-[公式資料](https://developers.cloudflare.com/network/ipv6-compatibility/)では、オフにできるのは Enterprise プランだけです。他のプランでも API なら変更できたという報告がありますが、公式には保証されていません。使う前に確認してください。
+- IP は自己申告です。有効な URL を持つ人は、任意のグローバル IPv4 を許可できます。
+- JavaScript と、外部サービスへの接続が必要です。
+- 調べた IP とゲームの接続元 IP が違う回線では、許可してもつながりません。
+
+自己申告を避けたい場合は、`ipv4_lookup` を `false` にして、次のどちらかで IPv4 専用にします。
+
+- **「DNS のみ」にする**: プロキシを使わず、A レコードだけのドメインで bot を直接公開します（[HTTPS の設定](BOT.md#lets-encrypt)）。Tunnel は使えません。
+- **ドメインの IPv6 Compatibility をオフにする**: Tunnel を使えます。ドメイン全体に効くので、他のサイトにも影響します。[公式資料](https://developers.cloudflare.com/network/ipv6-compatibility/)では Enterprise プランだけの機能です。他のプランでも API なら変更できたという報告がありますが、公式には保証されていません。
 
 ```sh
 # CF_API_TOKEN は、対象ドメインの Zone Settings の編集権限を持つトークン
@@ -43,7 +49,7 @@ curl -X PATCH "https://api.cloudflare.com/client/v4/zones/<Zone ID>/settings/ipv
 dig +short AAAA games.example.com    # 何も出なければ成功（反映に時間がかかることがあります）
 ```
 
-オフにできない場合は、Tunnel を使わず、A レコードだけのドメインで bot を直接公開してください（[HTTPS の設定](BOT.md#lets-encrypt)）。Pseudo IPv4 は代わりになりません。実在しない IPv4 に置き換わるだけで、友人の IP は分からないためです。
+Pseudo IPv4 は有効にしないでください。友人の IPv6 アドレスが実在しない IPv4 に置き換わり、許可できなくなります。
 
 ## 友人の回線が IPoE の場合
 

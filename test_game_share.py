@@ -1808,7 +1808,7 @@ class BotHttpTests(unittest.TestCase):
    url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    self.assertEqual(self.get(url,'2001:db8::1'),400); self.assertEqual(calls,[])
    self.assertEqual(self.get(url,'::ffff:8.8.8.8'),200); self.assertEqual(calls[0]['ip'],'8.8.8.8')
-  self.run_bot(body,trust_forwarded_for=True)
+  self.run_bot(body,trust_forwarded_for=True,ipv4_lookup=False)
  def test_rate_limit_is_per_visitor_behind_proxy(self):
   def body(invoke,calls,cfg):
    url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
@@ -1939,6 +1939,31 @@ class BotHttpTests(unittest.TestCase):
    self.assertIn('X-Real-IP',err.getvalue()); self.assertEqual(calls,[])
    self.assertEqual(post(X_Forwarded_For='1.1.1.1',X_Real_IP='8.8.8.8'),200); self.assertEqual(calls[0]['ip'],'8.8.8.8')
   self.run_bot(body,trust_forwarded_for=True,client_ip_header='X-Real-IP')
+ def test_ipv6_visitor_may_report_an_ipv4_address(self):
+  import urllib.request,urllib.error
+  def ask(url,ip,data=None):
+   try:
+    with urllib.request.urlopen(urllib.request.Request(url,data=data,headers={'X-Forwarded-For':ip}),timeout=5) as r: return r.status,r.read().decode()
+   except urllib.error.HTTPError as e: return e.code,e.read().decode()
+  def body(invoke,calls,cfg):
+   link=lambda: invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
+   url=link(); v6='2001:db8::1'
+   self.assertIn('1.1.1.1',ask(url,v6)[1]); self.assertNotIn('<script',ask(url,'8.8.8.8')[1])
+   # Unusable reports leave the link alive; no header means no report.
+   for bad in (b'',b'ip=',b'ip=x',b'ip=192.168.1.1',b'ip=127.0.0.1',b'ip=100.64.0.1',b'ip=224.0.0.1',b'ip=2001:db8::1',b'ip=9.9.9.9'+b'0'*300,b'\xff'):
+    self.assertEqual(ask(url,v6,bad)[0],400,bad)
+   with patch.object(sys,'stderr',io.StringIO()): self.assertEqual(ask(url,'',b'ip=9.9.9.9')[0],400)
+   self.assertEqual(calls,[])
+   self.assertEqual(ask(url,v6,b'ip=9.9.9.9')[0],200); self.assertEqual(calls[-1]['ip'],'9.9.9.9')
+   self.assertEqual(ask(url,v6,b'ip=9.9.9.9')[0],403)
+   # A visitor seen on IPv4 cannot name another address.
+   self.assertEqual(ask(link(),'8.8.8.8',b'ip=9.9.9.9')[0],200); self.assertEqual(next(c for c in reversed(calls) if c['op']=='allow')['ip'],'8.8.8.8')
+  self.run_bot(body,trust_forwarded_for=True)
+  def off(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
+   self.assertEqual((ask(url,'2001:db8::1')[0],ask(url,'2001:db8::1',b'ip=9.9.9.9')[0]),(400,400)); self.assertEqual(calls,[])
+  self.run_bot(off,trust_forwarded_for=True,ipv4_lookup=False)
+  with self.assertRaises(ValueError): g.validate_discord({'ipv4_lookup':1})
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):

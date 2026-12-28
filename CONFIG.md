@@ -287,6 +287,7 @@ bot を使わない場合（Tailscale のみ、CLI allow のみ）は省略で�
 | `http_port` | 整数 | 任意 | `8765` | 受け口のポート |
 | `trust_forwarded_for` | 真偽値 | 任意 | `false` | プロキシ経由の実 IP 取得を信頼するか |
 | `client_ip_header` | 文字列 | 任意 | `"X-Forwarded-For"` | 実 IP を読むヘッダ名 |
+| `ipv4_lookup` | 真偽値 | 任意 | `true` | IPv6 で開いた友人の IPv4 を、ブラウザに調べさせるか |
 | `tls_cert` | 文字列または `null` | 任意 | `null` | HTTPS 直接待ち受け用の証明書パス |
 | `tls_key` | 文字列または `null` | 任意 | `null` | HTTPS 直接待ち受け用の秘密鍵パス |
 | `acme_challenge_dir` | 文字列または `null` | 任意 | `null` | Let's Encrypt HTTP-01 チャレンジ配信ディレクトリ |
@@ -317,6 +318,11 @@ https://games.example.com/<起動時ランダム値>/allow/<64文字ランダム
 直前のプロキシが実 IP を入れるヘッダ名を指定してください（Cloudflare は `"CF-Connecting-IP"`、nginx で `proxy_set_header X-Real-IP $remote_addr;` とした場合は `"X-Real-IP"`）。
 プロキシが必ず上書きするヘッダを選びます。訪問者が送った値をそのまま通すヘッダでは、IP を詐称できます。
 値が複数ある場合は、最後の値を使います。ヘッダが無いリクエストは許可せず、bot のログに警告を出します。
+
+`ipv4_lookup` が `true` なら、Cloudflare などのプロキシへ IPv6 で接続した友人も許可できます。`false` にすると、IPv6 で開いた友人にはエラーを表示します。
+ボタンを押したときに、友人のブラウザが IPv4 専用の外部サービス（`1.1.1.1`、失敗したら `api.ipify.org`）で自分の IPv4 を調べ、bot に送ります。
+この IP は自己申告なので、有効な URL を持つ人は任意のグローバル IPv4 を許可できます。Discord の通知にも自己申告と表示します。
+IPv4 で開いた友人には使わず、今までどおり接続元の IP を許可します。使い分けは [NETWORK.md](NETWORK.md#cloudflare-を通す場合) を参照してください。
 
 前提として、オリジンへ直接到達できるとヘッダ詐称が可能になります。
 オリジンはプロキシの IP レンジに制限するか、トンネル等で迂回を塞いでください。
