@@ -1,4 +1,4 @@
-# 導入・アンインストール
+# 導入・更新・アンインストール
 
 game-share の導入手順です。概要は [README.md](README.md) を参照してください。
 
@@ -149,6 +149,19 @@ TUI は python3 同梱の curses を使います。表示が崩れる場合は `
 - ufw や firewalld を使っている場合は、それを既定 drop にし、転送側で `ct status dnat` を許可してください。この見本との併用は不要です。
 - Subnet Router を兼ねるホストでは、見本の forward にある `tailscale0` の行を有効にしてください。
 
+## 既存版からの更新
+
+1. `sudo game-share validate-config` で既存 config を確認する。22 などの管理ポートを登録済みの場合は、更新前に旧版で `del` と `unreserve` を行う（登録済みポートは LAN と公開側からも閉じるため、SSH が切れます）
+2. `sudo game-share suspend` で全ルールを OFF にする
+3. `/var/lib/game-share` と `/etc/game-share` をバックアップする
+4. 本体とカタログを更新する。既存の `config.json` は上書きしない
+5. systemd の場合は unit を更新し、`sudo systemctl daemon-reload` する
+6. 旧版の `game-share-expire.timer` があれば `sudo systemctl disable --now game-share-expire.timer` で止めて削除する
+7. `sudo systemctl enable game-share-expire.service game-share-guard.service` で起動時フックと起動時ガードを有効化する
+8. Alpine の場合は init スクリプトを差し替え、`rc-update add game-share-expire default` と `rc-update add game-share-guard boot` を実行する
+9. 再度 `sudo game-share suspend` で同期する
+10. 必要なプロファイルだけ `on` し直す
+
 ## アンインストール
 
 まず `sudo game-share suspend` を実行してください。起動時フックを止めてから、テーブルと状態を削除してください。
@@ -167,7 +180,7 @@ sudo systemctl stop 'game-share-expire-oneshot-*.timer' || true
 sudo nft delete table ip game_share_managed || true
 sudo nft delete table ip6 game_share_managed || true
 sudo rm -rf /var/lib/game-share /etc/game-share /usr/local/sbin/game-share
-sudo rm -f /etc/systemd/system/game-share-expire.service /etc/init.d/game-share-expire /etc/systemd/system/game-share-guard.service /etc/init.d/game-share-guard
+sudo rm -f /etc/systemd/system/game-share-expire.service /etc/systemd/system/game-share-expire.timer /etc/init.d/game-share-expire /etc/systemd/system/game-share-guard.service /etc/init.d/game-share-guard
 # bot を使っていた場合
 sudo rm -rf /var/lib/game-share-bot /opt/game-share-bot
 sudo rm -f /etc/sudoers.d/game-share-bot /etc/systemd/system/game-share-bot.service /etc/init.d/game-share-bot /etc/conf.d/game-share-bot

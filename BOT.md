@@ -49,6 +49,13 @@ rc-update add game-share-bot default
 rc-service game-share-bot start
 ```
 
+以前 root で bot を動かしていた場合は、停止してから状態ファイルを移すと、発行済みの許可の延長と前回プロファイルを引き継げます。
+
+```sh
+install -d -m 700 -o game-share-bot -g game-share-bot /var/lib/game-share-bot
+install -m 600 -o game-share-bot -g game-share-bot /var/lib/game-share/bot-tokens.json /var/lib/game-share-bot/
+```
+
 ### bot の権限
 
 bot が root で実行できるのは `game-share bot-helper` だけです。引数は取らず、標準入力の JSON で次の操作だけを受け付けます。
