@@ -2690,7 +2690,9 @@ def bot_helper(config_path, raw):
         # bot cannot be used to ban arbitrary hosts.
         name, ip = profile_arg(), ip_arg()
         if live_allow(name, ip) is None: return 0
-        return cli('unallow', name, ip, *([] if req.get('own') is True else ['--revoke']))
+        # Players ending their own allow are not banned: a ban closes every port,
+        # so they could not even open the page of a new link on this host.
+        return cli('unallow', name, ip, '--no-ban' if req.get('own') is True else '--revoke')
     if op == 'config-set':
         key, value = req.get('key'), req.get('value')
         if not isinstance(key, str) or discord_locked(disc, key): raise ValueError('bot-helper: this setting is locked')

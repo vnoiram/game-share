@@ -97,7 +97,7 @@ def main():
     if args.unallow:
         pause('\n5. Discord で /unallow を実行してください。')
         check(args.game, False, '許可の取り消しが効いていません')
-        print('この IP は 1 時間 BAN されました。/allow の URL を開き直してボタンを押すと解除されます（ページも開けない場合は、管理者に unban を頼むか 1 時間待ってください）。')
+        print('もう一度遊ぶときは、/allow で新しい URL を発行してください。')
 
     if unknown: print('\n未確認（ゲームで接続して確認）: ' + ', '.join(dict.fromkeys(unknown)))
     print('\n結果: ' + ('問題あり: ' + ', '.join(dict.fromkeys(problems)) if problems else '問題は見つかりませんでした'))

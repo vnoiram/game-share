@@ -428,7 +428,7 @@ extcheck() { # flags...
     < "$WORK/answers" > "$WORK/ext.txt" 2>&1 & extpid=$!
   exec 9> "$WORK/answers"
   extwait 1 && { [ "$EXT_ALLOW" = 0 ] || gs allow ext 9.9.9.10 --ttl 1h >/dev/null 2>&1; echo >&9; }
-  case " $* " in *" --unallow "*) extwait 2 && { gs unallow ext 9.9.9.10 >/dev/null 2>&1; echo >&9; } ;; esac
+  case " $* " in *" --unallow "*) extwait 2 && { gs unallow ext 9.9.9.10 --no-ban >/dev/null 2>&1; echo >&9; } ;; esac
   if wait $extpid; then echo rc=0 >> "$WORK/ext.txt"; else echo "rc=$?" >> "$WORK/ext.txt"; fi
   exec 9>&-; rm "$WORK/answers"
 }

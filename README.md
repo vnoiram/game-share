@@ -679,13 +679,13 @@ OFF や期限切れ時は conntrack エントリも削除します。`conntrack`
 
 - 1 つのポートへの新規接続が毎秒 `dosban_rate_pps`（既定 200）件を超えた（allow が有効なゲームポートと `dosban_ports`。ポートごとに数えます）
 - allow が有効なゲームポートへの同時接続が 50 を超えた
-- `unallow`、`revoke`
+- 管理者の `/gs revoke`、CLI の `unallow`（IP を指定した場合）
 
 前の 2 つ（自動 BAN）は、LAN（プライベート IP）、ループバック、`ignore_ips`、転送先に登録したグローバル IP には行いません。このホスト内の通信（ループバック）は、BAN と blocklist の対象外です。
 
 BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例外は、このホスト自身が始めた通信への応答だけです。送信元を詐称されて DNS サーバーなどが BAN されても、名前解決は止まりません（blocklist の IP からの応答は drop します）。
 
-revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。Discord でも CLI でも同じです。CLI では `--no-ban` で BAN を省けます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
+管理者が `/gs revoke` か CLI の `unallow` で許可を取り消すと、その IP を 1 時間 BAN します。CLI では `--no-ban` で BAN を省けます。友人が自分で実行する Discord の `/unallow` は、許可を消すだけで BAN しません。`/allow` ですぐ入り直せます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
 
 過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になり、[永続ブロックリスト](#永続ブロックリスト)に書き込まれます。
 
@@ -696,7 +696,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 | BAN の理由 | 友人が `/allow` の URL を開いてボタンを押す | 管理者が CLI で `allow` |
 |---|---|---|
 | 自動 BAN（大量の新規接続） | 解除 | 解除 |
-| Discord の `/unallow`、CLI の `unallow` | 解除 | 解除 |
+| CLI の `unallow` | 解除 | 解除 |
 | 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
 | 永久 BAN | 解除されない（`unban` か `block --remove` が必要） | 解除されない（`unban` か `block --remove` が必要） |
 
@@ -892,7 +892,7 @@ stateDiagram-v2
     NORMAL --> NORMAL: 未許可アクセス（詐称を含む）は drop だけ
     NORMAL --> BANNED: 同時接続 50 超
     NORMAL --> BANNED: 1 ポートへの新規接続が毎秒 dosban_rate_pps 超
-    NORMAL --> BANNED: unallow・revoke（Discord と CLI で共通）
+    NORMAL --> BANNED: /gs revoke・CLI の unallow
     NORMAL --> NORMAL: ignore_ips と LAN は自動 BAN しない（未許可の通信は drop）
     BANNED --> BANNED: 再描画・再起動（残り時間を引き継ぐ）
     BANNED --> NORMAL: 1時間経過 / unban
@@ -929,8 +929,8 @@ stateDiagram-v2
     GRANTED --> GRANTED: 在席・ボイス・実通信で延長 / bot 再起動
     GRANTED --> GRANTED: 別IPで償還（旧IPを取り消し）
     GRANTED --> NONE: 期限切れ
-    GRANTED --> NONE: unallow・revoke（Discord と CLI で共通）/ ②は BANNED
-    GRANTED --> NONE: suspend・del・一括 unallow・unallow --no-ban（BAN なし）
+    GRANTED --> NONE: /gs revoke・CLI の unallow / ②は BANNED
+    GRANTED --> NONE: 本人の /unallow・suspend・del・一括 unallow・unallow --no-ban（BAN なし）
 ```
 
 - サーバー側で許可を終えた場合、通信はその場で止まります。bot の記録は次の確認時（5 分ごと）に消えます。

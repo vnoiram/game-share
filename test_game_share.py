@@ -2025,7 +2025,7 @@ class BotHelperTests(unittest.TestCase):
   self.assertEqual(self.call(req)[1],[])
   _,calls,_=self.call(req,state=self.allowed(1))
   self.assertEqual(calls,[['unallow','MC','8.8.8.8','--revoke']])
-  self.assertEqual(self.call(dict(req,own=True),state=self.allowed(1))[1],[['unallow','MC','8.8.8.8']])
+  self.assertEqual(self.call(dict(req,own=True),state=self.allowed(1))[1],[['unallow','MC','8.8.8.8','--no-ban']])
   self.assertEqual(self.call(dict(req,op='unallow'))[1],[['unallow','MC','8.8.8.8','--no-ban']])
  def test_config_set_preserves_file(self):
   _,_,saved=self.call({'op':'config-set','key':'allow_ttl','value':'2h'})
