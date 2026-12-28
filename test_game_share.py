@@ -1634,6 +1634,15 @@ class SetPersistenceTests(unittest.TestCase):
   self.assertEqual(saved['blocklist'],['5.5.5.0/24']); self.assertEqual(saved['ban'][0]['ip'],'8.8.8.8')
 
 
+class ProfileMoveTests(unittest.TestCase):
+ def test_moving_the_last_rule_ends_the_allows_of_the_old_profile(self):
+  s={'next_id':3,'reserved':[['tcp',1000],['tcp',1001]],'rules':[{'id':i,'name':'','proto':'tcp','port':999+i,'target':'192.168.1.2','target_port':1,'enabled':True,'profile':'A'} for i in (1,2)],
+     'allows':[{'profile':'A','ip':'8.8.8.8','issued':1,'expires':int(time.time())+999}]}
+  for ids,left in (('1',1),('1 2',0)):
+   _,got,_,_=LeakFix631Tests.run_main(self,['profile','B',*ids.split()],copy.deepcopy(s),inspect_value=live_for(s,'100.100.10.20'))
+   self.assertEqual(len(got['s']['allows']),left)
+
+
 class PermanentListTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.d=Path(self.tmp.name)
@@ -1676,6 +1685,7 @@ class PermanentListTests(unittest.TestCase):
   for bad in ('192.168.1.1','0.0.0.0/0','8.0.0.0/7','100.64.0.1','127.0.0.1','x','2001:db8::1'):
    with self.assertRaises(ValueError,msg=bad): g.block_address(bad,self.s)
   with self.assertRaises(ValueError): g.block_address('9.9.9.0/24',self.s,True)
+  self.assertIn('block 8.8.8.9 --remove',g.unblock_hint('8.8.8.9')); self.assertIn('blocklist-exempt',g.unblock_hint('9.9.9.9'))
   (self.d/g.BLOCKLIST_EXEMPT_FILE).write_text('["8.8.8.8"]')
   with self.assertRaises(ValueError): g.block_address('8.8.8.8',self.s)
  def test_remove_lifts_a_permanent_ban(self):
@@ -1964,6 +1974,8 @@ class BotHttpTests(unittest.TestCase):
      with urllib.request.urlopen(req,timeout=5) as r: return r.status
     except urllib.error.HTTPError as e: return e.code
    self.assertEqual([post('a'),post('a:b'),post('')],[200,400,400])
+   cfg.write_text('{')
+   with patch.object(sys,'stderr',io.StringIO()): self.assertEqual(post('a'),503)
   self.run_bot(body,webhook_secret='s'*16)
 
 

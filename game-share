@@ -1566,6 +1566,9 @@ def blocklisted(ip, s):
     parts = with_permanent(_ban_element_parts(_load_persisted_set_elements().get('blocklist')), s)
     return cut_out(parts, [ip]) != parts
 
+def unblock_hint(ip):
+    return f'game-share block {ip} --remove' if permanent_list().get(f'{ip}/32') == 'manual' else f'game-share blocklist-exempt {ip}'
+
 def load_blocklist(parts):
     # Single nft transaction: flush+add commit atomically, so a failed
     # load leaves the previous blocklist intact (never empty).
@@ -1875,7 +1878,7 @@ def display(s, synced, profile=None):
     covered = {k for r in s['rules'] for k in keys(r)}
     orphan = sorted({tuple(x) for x in s['reserved']} - covered)
     if orphan and profile is None:
-        print('Guard-only reserved ports (no rule; Pi-local listeners blocked via Tailscale): '
+        print('Guard-only reserved ports (no rule; services of this host on them are blocked on every network): '
               + ', '.join(f'{p}/{n}' for p,n in orphan) + ' — release with unreserve')
     print('Kernel:', 'matching revision (not a connectivity test)' if synced else 'NOT APPLIED / MISMATCH; use apply or suspend')
 
@@ -2464,7 +2467,7 @@ def fetch_crawlers():
             nets = parse_crawler_feed(raw) if len(raw) <= BLOCKLIST_MAX_FEED_BYTES else []
             if not nets: raise ValueError('no usable entries')
             return name, {'fetched': int(time.time()), 'nets': nets}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             print(f'WARNING: crawler list {name} not updated, keeping the previous one: {e}', file=sys.stderr)
     with ThreadPoolExecutor(6) as pool: return dict(filter(None, pool.map(one, CRAWLER_FEEDS.items())))
 
@@ -2763,7 +2766,7 @@ def run_bot(config_path):
     """Discord bot: /allow issues a one-time URL; opening it records the
     visitor's global IP and allows it to the profile via `allow`.
     While the user stays logged in on Discord the allow is renewed."""
-    import asyncio, hashlib, secrets, threading
+    import asyncio, threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse, parse_qs
     try:
@@ -2930,7 +2933,10 @@ def run_bot(config_path):
             except (ValueError, KeyError, TypeError):
                 self.send_response(400); self.end_headers(); return
             allowed = [str(x) for x in (cfg.get('allowed_user_ids') or [])]
-            fresh = read_config(config_path, required=False)
+            try: fresh = read_config(config_path, required=False)
+            except ValueError as e:
+                print(f'WARNING: webhook refused, config not readable: {e}', file=sys.stderr)
+                self.reply(503, ''); return
             if (fresh.get('mode') or 'both') == 'tailscale':
                 self.send_response(403); self.end_headers(); return
             # profile may be a name or alias; omitted reuses the last
@@ -3484,7 +3490,7 @@ def main_once():
             releasing=sorted(wanted & {tuple(x) for x in pre['reserved']})
             if not releasing: raise ValueError(f'Not reserved: {args.proto}/{args.port}')
             prompt=('Release guard reservation for '+', '.join(f'{pp}/{n}' for pp,n in releasing)
-                    +'? A stale conntrack entry or a Pi-local listener on that port may become reachable via Tailscale. [y/N] ')
+                    +'? A stale conntrack entry or a Pi-local listener on that port may become reachable (Tailscale, LAN, public). [y/N] ')
         snapshot=confirm_snapshot(args,pre)
         if not confirm(prompt):
             print('Cancelled (use --yes for automation).'); return 1
@@ -3508,7 +3514,7 @@ def main_once():
         if args.cmd=='update-blocklist': print('OK: blocklist %d entries' % update_blocklist(uniq=blocklist,s=s,crawlers=crawlers)); return
         if args.cmd=='unban':
             ip=unban_ip(args.ip); print('OK: unbanned', ip)
-            if blocklisted(ip,s): print(f'WARNING: {ip} is on the blocklist and stays blocked; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            if blocklisted(ip,s): print(f'WARNING: {ip} is on the blocklist and stays blocked; to lift that: {unblock_hint(ip)}',file=sys.stderr)
             return
         if args.cmd=='block':
             if args.ip is not None:
@@ -3740,8 +3746,10 @@ def main_once():
                 ids=parsed
                 unknown=ids-{r['id'] for r in s['rules']}
                 if unknown: raise ValueError(f'Unknown IDs: {sorted(unknown)}')
+                before=[dict(r) for r in s['rules']]
                 for r in s['rules']:
                     if r['id'] in ids: r['profile']=args.name
+                drop_orphan_allows(s,before)
                 validate(s)
             elif args.cmd=='unreserve':
                 wanted={(p,args.port) for p in (('tcp','udp') if args.proto=='both' else (args.proto,))}
@@ -3751,7 +3759,7 @@ def main_once():
                     raise ValueError(f'Not reserved: {args.proto}/{args.port}')
                 s['reserved']=[x for x in s['reserved'] if tuple(x) not in wanted]
                 validate(s)
-                print('WARNING: stale conntrack or a Pi-local listener on that port may now be reachable via Tailscale',file=sys.stderr)
+                print('WARNING: stale conntrack or a Pi-local listener on that port may now be reachable (Tailscale, LAN, public)',file=sys.stderr)
             else:
                 if getattr(args,'profile',None) is not None and getattr(args,'ids',[]): raise ValueError('Use IDs or --profile, not both')
                 if args.cmd=='add':
@@ -3813,14 +3821,14 @@ def main_once():
                 raise
         lift_needless_bans(s)
         for ip in global_targets(s) if not stopping else ():
-            if blocklisted(ip,s): print(f'WARNING: the target {ip} is on the blocklist, nobody can reach it; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            if blocklisted(ip,s): print(f'WARNING: the target {ip} is on the blocklist, nobody can reach it; to lift that: {unblock_hint(ip)}',file=sys.stderr)
         if new_allow and not pardon_ip(new_allow['ip'],by_admin=not args.link):
             if args.link: print(STILL_BANNED)  # the bot tells the visitor
             print(f'WARNING: {new_allow["ip"]} is still banned; the allow has no effect until "game-share unban {new_allow["ip"]}"'
                   +(' or the ban ends' if args.link else ''),file=sys.stderr)
         if new_allow and blocklisted(new_allow['ip'],s):
             if args.link: print(STILL_BANNED)
-            print(f'WARNING: {new_allow["ip"]} is on the blocklist; the allow has no effect until "game-share blocklist-exempt {new_allow["ip"]}"',file=sys.stderr)
+            print(f'WARNING: {new_allow["ip"]} is on the blocklist; the allow has no effect until "{unblock_hint(new_allow["ip"])}"',file=sys.stderr)
         if unallow_ban:
             ban_ip(unallow_ban,args.revoke); dump_set_elements()  # the latter also saves the ban
         flush_moved(targets_before,s,live is None)

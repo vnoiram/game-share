@@ -691,12 +691,14 @@ revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL
 
 BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊べます。それまでの BAN の回数も消えます。
 
+**友人が自分で解除できるのは、BAN 中でも URL のページを開ける構成だけです。** BAN は全ポートを止めるため、URL のドメインがこのホストを直接指している場合（bot の直接待ち受けや、同じホストのリバースプロキシ）は、ページも開けません。1 時間待つか、管理者が CLI で `allow` または `unban` してください。Cloudflare のプロキシやトンネル経由なら開けます。
+
 | BAN の理由 | 友人が `/allow` の URL を開いてボタンを押す | 管理者が CLI で `allow` |
 |---|---|---|
 | 自動 BAN（大量の新規接続） | 解除 | 解除 |
 | Discord の `/unallow`、CLI の `unallow` | 解除 | 解除 |
 | 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
-| 永久 BAN | 解除されない（`unban` が必要） | 解除されない（`unban` が必要） |
+| 永久 BAN | 解除されない（`unban` か `block --remove` が必要） | 解除されない（`unban` か `block --remove` が必要） |
 
 解除されなかった場合は、ボタンを押した後の画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
 
@@ -736,6 +738,13 @@ game-share は登録済みポート以外を閉じません。使わないポー
 
 著名ブラックリスト（Spamhaus DROP、blocklist.de）を `blocklist` セットに読み込みます。初回接続時から drop できます。
 
+自動では更新しません。cron などで 1 日 1 回程度、`game-share update-blocklist` を実行してください。
+
+```text
+# /etc/cron.d/game-share-blocklist
+30 4 * * * root /usr/local/sbin/game-share update-blocklist >/dev/null
+```
+
 更新は単一の nft トランザクション（flush＋add）で原子的に行います。失敗時は旧リストを保持します。フィードは 5MB、件数は 20 万件が上限で、超過や取得失敗では更新しません。
 
 掲載された IP は、許可しても `unban` しても通りません。友人の IP が載っていた場合などは、専用のコマンドで外します。
@@ -760,7 +769,7 @@ sudo game-share blocklist-exempt 203.0.113.5 --remove   # 取り消す。次の 
 
 ```bash
 sudo game-share block                            # 一覧
-sudo game-share block 198.51.100.7               # 登録（198.51.100.0/24 のような範囲も可）
+sudo game-share block 198.51.100.7               # 登録（198.51.100.0/24 のような範囲も可。例の IP は文書用なので実際の IP に変える）
 sudo game-share block 198.51.100.7 --remove      # 外す（3 回 BAN の解除も兼ねる）
 ```
 
@@ -878,7 +887,7 @@ stateDiagram-v2
     NORMAL: NORMAL 制限なし
     BANNED: BANNED 一時BAN（1時間）
     PERMANENT: PERMANENT 永久BAN
-    BLOCKLISTED: BLOCKLISTED 公開リストに掲載
+    BLOCKLISTED: BLOCKLISTED 公開リスト・クローラー・手動登録
     [*] --> NORMAL
     NORMAL --> NORMAL: 未許可アクセス（詐称を含む）は drop だけ
     NORMAL --> BANNED: 同時接続 50 超
@@ -890,10 +899,10 @@ stateDiagram-v2
     BANNED --> NORMAL: 再度 allow（URL は revoke による BAN を除く。BAN の回数も消去）
     BANNED --> PERMANENT: 通算3回目
     PERMANENT --> PERMANENT: 再描画・再起動
-    PERMANENT --> NORMAL: unban（履歴も削除）
-    NORMAL --> BLOCKLISTED: update-blocklist で掲載
+    PERMANENT --> NORMAL: unban / block --remove（履歴も削除）
+    NORMAL --> BLOCKLISTED: update-blocklist で掲載 / block
     BLOCKLISTED --> BLOCKLISTED: 更新失敗・再起動（旧リストを維持）
-    BLOCKLISTED --> NORMAL: update-blocklist で除外 / blocklist-exempt
+    BLOCKLISTED --> NORMAL: update-blocklist で除外 / blocklist-exempt / block --remove（手動登録）
 ```
 
 - BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します（BAN 中でも、このホスト自身が始めた通信への応答は通します。`lan_ban_exempt: true` の場合は LAN の通信も除きます）。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
