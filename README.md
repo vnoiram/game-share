@@ -21,7 +21,7 @@ sudo game-share apply
 sudo game-share doctor
 ```
 
-Debian／Ubuntu（systemd）と Alpine（OpenRC）に対応しています。更新も同じスクリプトです。手動での導入、更新、アンインストールは [INSTALL.md](INSTALL.md) を参照してください。
+Debian／Ubuntu（systemd）と Alpine（OpenRC）に対応しています。更新も同じ手順です（bot を使っている場合は、最後に bot を再起動します）。手動での導入とアンインストールは [INSTALL.md](INSTALL.md) を参照してください。
 
 ### 適用する前に
 
@@ -65,7 +65,7 @@ Tailscale で遊ぶ場合は、管理画面でこのホストを友人に Node S
 
 | ファイル | 内容 |
 |---|---|
-| [INSTALL.md](INSTALL.md) | 手動導入、ファイアウォール、更新、アンインストール |
+| [INSTALL.md](INSTALL.md) | 手動導入、ファイアウォール、アンインストール |
 | [USAGE.md](USAGE.md) | TTL、alias、2 台での中継、予約ポート、制約 |
 | [BOT.md](BOT.md) | Discord bot、webhook、HTTPS と Let's Encrypt |
 | [PROTECTION.md](PROTECTION.md) | BAN、ブロックリスト、レート制限、状態遷移図 |
