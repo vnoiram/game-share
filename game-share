@@ -2597,9 +2597,8 @@ NO_IPV4 = 'IPv6で接続されたため、許可できませんでした。サ�
 ALLOW_PAGE = """<!DOCTYPE html>
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>game-share</title>
-<form method="post"><p>自動で進まない場合は、ボタンを押してください。</p>
-<button>このIPを許可する</button></form>
-<script>document.forms[0].submit()</script></html>
+<form method="post"><p>ゲームをする端末で、VPNを切ってから押してください。</p>
+<button style="font-size:1.5em;padding:.5em 1em">このIPを許可する</button></form></html>
 """
 
 
@@ -2695,9 +2694,9 @@ def run_bot(config_path):
                     self.send_response(200); self.send_header('Content-Length', str(len(data)))
                     self.end_headers(); self.wfile.write(data); return
                 self.send_response(404); self.end_headers(); return
-            # Opening the link only shows a page that submits itself: chat
-            # previews and link scanners fetch URLs too, and would use up the
-            # link and get their own address allowed.
+            # Opening the link only shows a button: chat previews and link
+            # scanners fetch URLs too, and would use up the link and get their
+            # own address allowed. Do not submit by script, some run those.
             if self.find_link(u)[1] is None: self.reply(403, LINK_DEAD); return
             if not _valid_ipv4(self.client_ip()): self.reply(400, NO_IPV4); return
             self.reply(200, ALLOW_PAGE, 'text/html')
@@ -2904,8 +2903,8 @@ def run_bot(config_path):
         save_tokens()
         url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
         await interaction.response.send_message(
-            f'{chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に、ゲームをする端末で、VPNを切って開いてください（開いたときのIPだけが許可されます）: {url}',
-            ephemeral=True)
+            f'{chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に、ゲームをする端末で、VPNを切って開き、ボタンを押してください（そのときのIPだけが許可されます）: <{url}>',
+            ephemeral=True, suppress_embeds=True)  # no preview: Discord need not fetch the link
     # Server-side lock: settings named in discord.locked (or all of them
     # when discord.config_via_discord is false) cannot be changed from
     # Discord, only by editing the server config.

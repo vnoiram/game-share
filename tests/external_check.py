@@ -4,7 +4,7 @@
   python external_check.py games.example.com --game tcp/25565 --game udp/19132
 
 1. 許可前: ゲームのポートが閉じている
-2. ワンタイム URL を開く（手動）
+2. ワンタイム URL を開き、ボタンを押す（手動）
 3. 許可後: ゲームのポートへ繋がる
 4. 使っていないはずのポートが閉じている
 5. --unallow を付けた場合: /unallow 後に再び閉じる
@@ -87,7 +87,7 @@ def main():
 
     print('\n1. 許可前: 閉じていること')
     check(args.game, False, 'すでに許可済みなら /unallow 後にやり直してください。違うなら game-share に登録されていません')
-    pause('\n2. この端末で、Discord の /allow の URL を開いてください。')
+    pause('\n2. この端末で、Discord の /allow の URL を開き、ボタンを押してください。')
     print('3. 許可後: 繋がること（ゲームサーバーは起動しておく）')
     check(args.game, True, 'ゲームサーバーの起動、クラウド側のファイアウォール、この端末と URL を開いた端末の IP が同じかを確認してください')
     print('\n4. 使っていないポート: 閉じていること')
@@ -97,7 +97,7 @@ def main():
     if args.unallow:
         pause('\n5. Discord で /unallow を実行してください。')
         check(args.game, False, '許可の取り消しが効いていません')
-        print('この IP は 1 時間 BAN されました。/allow の URL を開き直すと解除されます。')
+        print('この IP は 1 時間 BAN されました。/allow の URL を開き直してボタンを押すと解除されます。')
 
     if unknown: print('\n未確認（ゲームで接続して確認）: ' + ', '.join(dict.fromkeys(unknown)))
     print('\n結果: ' + ('問題あり: ' + ', '.join(dict.fromkeys(problems)) if problems else '問題は見つかりませんでした'))

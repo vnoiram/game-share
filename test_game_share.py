@@ -1654,7 +1654,9 @@ class BotHttpTests(unittest.TestCase):
    return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout=allow_out if req['op']=='allow' else '',stderr='')
   def invoke(name,uid=7,guild=None,**kw):
    sent=[]
-   async def send(text,**_): sent.append(text)
+   async def send(text,**kw):
+    sent.append(text)
+    if '?token=' in text: self.assertTrue(kw['suppress_embeds'] and kw['ephemeral']); self.assertRegex(text,r'<http\S+>$')
    async def defer(**_): pass
    i=types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=guild,
     response=types.SimpleNamespace(send_message=send,defer=defer,is_done=lambda:False),followup=types.SimpleNamespace(send=send))
@@ -1674,7 +1676,7 @@ class BotHttpTests(unittest.TestCase):
  @staticmethod
  def get(url,ip='8.8.8.8'):
   import urllib.request,urllib.error
-  # Like a browser: the page submits itself.
+  # Like a visitor: open the page, press the button.
   try:
    with urllib.request.urlopen(urllib.request.Request(url,headers={'X-Forwarded-For':ip}),timeout=5) as r:
     if b'method="post"' not in r.read(): return r.status
@@ -1683,7 +1685,7 @@ class BotHttpTests(unittest.TestCase):
  def test_link_redeemed_once_even_when_raced(self):
   from concurrent.futures import ThreadPoolExecutor
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    with ThreadPoolExecutor(4) as pool: codes=sorted(pool.map(self.get,[url]*4))
    self.assertEqual(codes,[200,403,403,403])
    self.assertEqual([c for c in calls if c['op']=='allow'],[{'op':'allow','profile':'MC','ip':'8.8.8.8'}])
@@ -1691,7 +1693,7 @@ class BotHttpTests(unittest.TestCase):
   self.run_bot(body,trust_forwarded_for=True)
  def test_failed_redeem_keeps_link(self):
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    self.assertEqual([self.get(url),self.get(url)],[403,403])
    self.assertEqual(sum(c['op']=='allow' for c in calls),2)
   self.run_bot(body,allow_rc=1)
@@ -1699,18 +1701,18 @@ class BotHttpTests(unittest.TestCase):
   import urllib.request
   for out,text in (('OK: allow\n','ゲームに接続できます'),('OK: allow\n'+g.STILL_BANNED+'\n','BAN中')):
    def body(invoke,calls,cfg):
-    url=invoke('allow',profile='MC').split(': ',1)[1]
+    url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
     with urllib.request.urlopen(url,data=b'',timeout=5) as r: self.assertIn(text,r.read().decode())
    self.run_bot(body,allow_out=out)
  def test_ipv6_visitor_keeps_link(self):
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    self.assertEqual(self.get(url,'2001:db8::1'),400); self.assertEqual(calls,[])
    self.assertEqual(self.get(url,'::ffff:8.8.8.8'),200); self.assertEqual(calls[0]['ip'],'8.8.8.8')
   self.run_bot(body,trust_forwarded_for=True)
  def test_rate_limit_is_per_visitor_behind_proxy(self):
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    self.assertEqual({self.get(url+'x','1.1.1.1') for _ in range(30)},{403})
    self.assertEqual(self.get(url,'1.1.1.1'),429)
    self.assertEqual(self.get(url,'8.8.8.8'),200)
@@ -1791,15 +1793,15 @@ class BotHttpTests(unittest.TestCase):
  def test_link_preview_neither_uses_nor_allows(self):
   import urllib.request
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    for _ in range(3):
-    with urllib.request.urlopen(url,timeout=5) as r: self.assertEqual((r.status,r.headers['Cache-Control']),(200,'no-store'))
+    with urllib.request.urlopen(url,timeout=5) as r: self.assertEqual((r.status,r.headers['Cache-Control']),(200,'no-store')); self.assertNotIn(b'<script',r.read())
    self.assertEqual(calls,[]); self.assertEqual(self.get(url),200); self.assertEqual(self.get(url),403)
   self.run_bot(body)
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1]
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
    for data in (None,b''):
     with self.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen(url+'x',data=data,timeout=5)
     self.assertIn('/allow',e.exception.read().decode())
@@ -1808,12 +1810,12 @@ class BotHttpTests(unittest.TestCase):
   import types
   def body(invoke,calls,cfg):
    for name,kw in (('unallow',{}),('revoke',{'user':types.SimpleNamespace(id=7)})):
-    url=invoke('allow',profile='MC').split(': ',1)[1]; other=invoke('allow',uid=8,profile='MC').split(': ',1)[1]
+    url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); other=invoke('allow',uid=8,profile='MC').split(': ',1)[1].strip('<>')
     invoke(name,**kw); self.assertEqual(self.get(url),403); self.assertEqual(self.get(other),200)
   self.run_bot(body)
  def test_own_unallow_spares_a_shared_address(self):
   def body(invoke,calls,cfg):
-   for uid in (7,8): self.assertEqual(self.get(invoke('allow',uid=uid,profile='MC').split(': ',1)[1]),200)
+   for uid in (7,8): self.assertEqual(self.get(invoke('allow',uid=uid,profile='MC').split(': ',1)[1].strip('<>')),200)
    self.assertIn('1件',invoke('unallow',uid=7)); self.assertNotIn('revoke',[c['op'] for c in calls])
    self.assertIn('1件',invoke('unallow',uid=8)); self.assertIn('revoke',[c['op'] for c in calls])
   self.run_bot(body)
@@ -1823,7 +1825,7 @@ class BotHttpTests(unittest.TestCase):
    d.update(allowed_channel_ids=[2]); cfg.write_text(json.dumps(data)); self.assertIn('チャンネル',invoke('allow',profile='MC'))
    d.update(allowed_channel_ids=[],allowed_role_id=5); cfg.write_text(json.dumps(data)); self.assertIn('権限',invoke('allow',profile='MC'))
    d.update(allowed_role_id=None,allow_ttl='6h'); cfg.write_text(json.dumps(data))
-   self.assertEqual(self.get(invoke('allow',profile='MC').split(': ',1)[1]),200)
+   self.assertEqual(self.get(invoke('allow',profile='MC').split(': ',1)[1].strip('<>')),200)
    saved=json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']['7:MC']
    self.assertEqual(saved['expires']-saved['issued'],6*3600)
   self.run_bot(body)

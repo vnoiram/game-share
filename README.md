@@ -474,7 +474,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-URL を開いたときのグローバル IPv4 だけが許可されます。開くと許可の画面が自動で送信されます（JavaScript が無効な場合はボタンを押します）。チャットのリンクプレビューなどが URL を読み込んだだけでは、許可も消費もされません。
+許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
 
 - 友人には「ゲームをする端末で、VPN を切って開く」よう伝えてください。
 - URL のドメインは IPv4 専用（A レコードのみ）にしてください。
@@ -675,14 +675,14 @@ revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL
 
 BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊べます。それまでの BAN の回数も消えます。
 
-| BAN の理由 | 友人が `/allow` の URL を開く | 管理者が CLI で `allow` |
+| BAN の理由 | 友人が `/allow` の URL を開いてボタンを押す | 管理者が CLI で `allow` |
 |---|---|---|
 | 自動 BAN（大量の新規接続） | 解除 | 解除 |
 | Discord の `/unallow`、CLI の `unallow` | 解除 | 解除 |
 | 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
 | 永久 BAN | 解除されない（`unban` が必要） | 解除されない（`unban` が必要） |
 
-解除されなかった場合は、URL を開いた画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
+解除されなかった場合は、ボタンを押した後の画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
 
 `discord.ignore_ips` の IP は BAN されません。既に BAN 中の場合は、`sync-config` で解除されます。fail2ban の ignoreip 相当です。
 
@@ -874,7 +874,7 @@ stateDiagram-v2
     [*] --> NONE
     NONE --> TOKEN: Discord の allow / webhook
     NONE --> NONE: 権限なし・回数制限・mode=tailscale で拒否
-    TOKEN --> REDEEMING: URLを開く（同時に開いても 1 件だけ）
+    TOKEN --> REDEEMING: ボタンを押す（同時に押しても 1 件だけ）
     TOKEN --> NONE: token_ttl 経過
     TOKEN --> TOKEN: bot 再起動（期限内は有効）
     REDEEMING --> GRANTED: allow 成功 / ①は AUTHORIZED
@@ -973,7 +973,7 @@ sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 python external_check.py games.example.com --game tcp/25565 --game udp/19132 --unallow
 ```
 
-許可前は閉じている、URL を開くと繋がる、使っていないポートは閉じている、`/unallow` で再び閉じる、の順に確認します。
+許可前は閉じている、URL を開いてボタンを押すと繋がる、使っていないポートは閉じている、`/unallow` で再び閉じる、の順に確認します。
 
 - 自分が管理しているサーバーだけに使ってください。
 - ドメインが Cloudflare などのプロキシを通る場合は、ドメインの代わりにサーバーのグローバル IP を指定してください。
