@@ -75,7 +75,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。受け口は `robots.txt` で、検索エンジンや AI を含むすべてのクローラーを拒否します。AI 向けの意思表示（`Content-Signal`、`Content-Usage`、`ai.txt`、`tdmrep.json`）と `X-Robots-Tag` ヘッダも返します。従うかどうかは相手次第なので、著名なクローラーは IP でも拒否します（[永続ブロックリスト](PROTECTION.md#永続ブロックリスト)）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
+許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。著名なクローラーは IP でも拒否します（[永続ブロックリスト](PROTECTION.md#永続ブロックリスト)）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
 
 - 友人には「ゲームをする端末で、VPN を切って開く」よう伝えてください。
 - URL のドメインは IPv4 専用（A レコードのみ）にしてください。
@@ -90,7 +90,7 @@ Discord でログイン中は 5 分ごとに TTL が延長されます。ログ�
 - 設定したボイスチャンネル（`discord.voice_channel_ids`）に参加している
 - 実際のゲーム通信がある（allow の forward ルールの nft カウンタが増えている）
 
-URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有効時は `X-Forwarded-For` を実 IP として使います。
+URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有効時は、`client_ip_header` で指定したヘッダ（既定は `X-Forwarded-For`）を実 IP として使います。
 
 プロキシ以外から直接届く構成では、`trust_forwarded_for` を無効にしてください。
 
@@ -191,6 +191,30 @@ bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secre
 
 その場合は `trust_forwarded_for: false` にしてください。有効なまま非ループバックに bind すると IP 詐称が可能になるため、起動時にエラーにします。
 
+### 応答するパス
+
+次のパス以外は、何も返さずに接続を切ります。`robots.txt` もありません。
+
+| パス | 応答する条件 |
+|---|---|
+| `/<起動時ランダム値>/allow/...` | 起動時ランダム値が正しい（期限切れの URL には、その旨を表示） |
+| `POST /webhook` | `webhook_secret` を設定している |
+| `/.well-known/acme-challenge/<ファイル名>` | `acme_challenge_dir` にそのファイルがある |
+
+パスは TCP と TLS の接続後に初めて分かるため、ポート自体は開いて見えます。
+
+リバースプロキシの背後では、bot が切ってもプロキシが訪問者へ 502 などを返します。訪問者との接続も切るには、プロキシ側でもパスを絞ってください。nginx の例です（`444` は応答せずに切る指定）。webhook などを使う場合は、そのパスの `location` も足します。
+
+```nginx
+location ~ "^/[0-9a-f]{32}/allow/" {
+    proxy_pass http://127.0.0.1:8765;
+    proxy_set_header X-Real-IP $remote_addr;   # client_ip_header: "X-Real-IP"
+}
+location / { return 444; }
+```
+
+プロキシのヘルスチェックで `/` を開くと失敗扱いになります。使う場合は TCP の確認にしてください。
+
 ### Let's Encrypt
 
 HTTPS をリバースプロキシやトンネルに任せる場合、この節は不要です。bot が直接 HTTPS で待ち受ける場合だけ、次のどちらかで取得します。いずれも bot の受け口を使わないので、受け口が閉じている間も自動で更新できます。
@@ -243,7 +267,7 @@ sudo certbot renew --dry-run
 
 ### Cloudflare 等のプロキシ経由
 
-`trust_forwarded_for: true` と `client_ip_header: "CF-Connecting-IP"` で実 IP を取得します。
+`trust_forwarded_for: true` と `client_ip_header: "CF-Connecting-IP"` で実 IP を取得します。他のプロキシでは、そのプロキシが実 IP を入れるヘッダ名を指定します。
 
 ただしオリジンへ直接到達できると、ヘッダ詐称が可能になります。
 

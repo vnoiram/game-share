@@ -1272,11 +1272,17 @@ class PublicHostTests(unittest.TestCase):
  def test_parse_allow_pairs_with_spaces(self):
   self.assertEqual(g.parse_allow_pairs('My Game 8.8.8.8 until 99 (5s left)\nMC 8.8.4.4 until 9 (0s left)\n'),{('My Game','8.8.8.8'):99,('MC','8.8.4.4'):9})
  def test_http_client_ip(self):
-  h={'X-Forwarded-For':'1.1.1.1, 2.2.2.2','CF-Connecting-IP':'3.3.3.3'}
+  from email.message import Message
+  h=Message(); h['X-Forwarded-For']='1.1.1.1, 2.2.2.2'; h['CF-Connecting-IP']='3.3.3.3'
   self.assertEqual(g.http_client_ip(h,'9.9.9.9',False),'9.9.9.9')
   self.assertEqual(g.http_client_ip(h,'9.9.9.9',True),'2.2.2.2')
   self.assertEqual(g.http_client_ip(h,'9.9.9.9',True,'CF-Connecting-IP'),'3.3.3.3')
-  self.assertEqual(g.http_client_ip({},'9.9.9.9',True),'9.9.9.9')
+  # The proxy's own address is never the visitor; nor is a line the visitor sent.
+  self.assertEqual(g.http_client_ip(h,'9.9.9.9',True,'X-Real-IP'),'')
+  h['X-Forwarded-For']='4.4.4.4'; self.assertEqual(g.http_client_ip(h,'9.9.9.9',True),'4.4.4.4')
+  g.validate_discord({'client_ip_header':'X-Real-IP'})
+  for bad in ('','X Real',5):
+   with self.assertRaises(ValueError): g.validate_discord({'client_ip_header':bad})
  def test_stored_profile_name_beats_config_alias(self):
   s=self.state(); s['rules'][0]['profile']='mc'
   config=json.dumps({'profiles':{'Minecraft':{'preset':'minecraft-java','aliases':['mc']}}})
@@ -1891,19 +1897,48 @@ class BotHttpTests(unittest.TestCase):
     with urllib.request.urlopen(url,timeout=5) as r: self.assertEqual((r.status,r.headers['Cache-Control']),(200,'no-store')); self.assertNotIn(b'<script',r.read())
    self.assertEqual(calls,[]); self.assertEqual(self.get(url),200); self.assertEqual(self.get(url),403)
   self.run_bot(body)
- def test_crawlers_are_told_to_stay_away(self):
+ @staticmethod
+ def raw(cfg,request):
+  import socket
+  with socket.create_connection(('127.0.0.1',json.loads(cfg.read_text())['discord']['http_port']),5) as c:
+   c.sendall(request); out=b''
+   try:
+    while (d:=c.recv(4096)): out+=d
+   except ConnectionResetError: pass
+   return out
+ def test_only_published_paths_get_an_answer(self):
+  import urllib.request
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); path='/'+url.split('/',3)[3]; seg=path.split('/')[1]
+   for line in ('GET /','GET /robots.txt','GET /ai.txt','GET /favicon.ico','GET /webhook','POST /webhook','POST /','GET /'+'0'*32+path[33:],
+                f'GET /{seg}',f'GET /{seg}/x/y','GET /.well-known/acme-challenge/x','HEAD '+path,'PUT '+path,'GARBAGE'):
+    self.assertEqual(self.raw(cfg,(line+' HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n').encode()),b'',line)
+   # None of that counts against the visitor; an old link still explains itself.
+   for _ in range(40): self.raw(cfg,b'GET / HTTP/1.0\r\n\r\n')
+   self.assertIn(b' 403 ',self.raw(cfg,f'GET /{seg}/allow/old HTTP/1.0\r\n\r\n'.encode()))
+   with urllib.request.urlopen(url,timeout=5) as r: self.assertIn('noindex',r.headers['X-Robots-Tag']); self.assertIn('noai',r.headers['X-Robots-Tag'])
+   self.assertEqual(calls,[]); self.assertEqual(self.get(url),200)
+  self.run_bot(body)
+ def test_configured_paths_are_published(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   (Path(tmp)/'abc').write_text('proof')
+   def body(invoke,calls,cfg):
+    invoke('allow',profile='MC')
+    self.assertIn(b'proof',self.raw(cfg,b'GET /.well-known/acme-challenge/abc HTTP/1.0\r\n\r\n'))
+    self.assertEqual(self.raw(cfg,b'GET /.well-known/acme-challenge/no HTTP/1.0\r\n\r\n'),b'')
+    self.assertIn(b' 403 ',self.raw(cfg,b'POST /webhook HTTP/1.0\r\n\r\n'))
+   self.run_bot(body,acme_challenge_dir=tmp,webhook_secret='s'*16)
+ def test_only_the_named_header_tells_the_visitor(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):
-   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); base='/'.join(url.split('/')[:3])
-   with urllib.request.urlopen(base+'/robots.txt',timeout=5) as r:
-    body=r.read().decode(); self.assertTrue(body.startswith('User-agent: *\n')); self.assertEqual(body.count('\nDisallow: /\n'),2); self.assertNotIn('Allow: /\n',body.replace('Disallow','')); self.assertIn('ai-train=no',body); self.assertIn('train-ai=n',body); self.assertTrue(r.headers['Content-Type'].startswith('text/plain'))
-   for path,text in (('/ai.txt','Disallow: /'),('/.well-known/tdmrep.json','"tdm-reservation": 1')):
-    with urllib.request.urlopen(base+path,timeout=5) as r: self.assertIn(text,r.read().decode())
-   for u in (url,base+'/x'):
-    try: headers=urllib.request.urlopen(u,timeout=5).headers
-    except urllib.error.HTTPError as e: headers=e.headers
-    self.assertEqual(len(headers.get_all('X-Robots-Tag')),1); self.assertIn('noindex',headers['X-Robots-Tag']); self.assertIn('noai',headers['X-Robots-Tag']); self.assertEqual(headers['tdm-reservation'],'1')
-  self.run_bot(body)
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>')
+   def post(**h):
+    try: return urllib.request.urlopen(urllib.request.Request(url,data=b'',headers={k.replace('_','-'):v for k,v in h.items()}),timeout=5).status
+    except urllib.error.HTTPError as e: return e.code
+   with patch.object(sys,'stderr',io.StringIO()) as err: self.assertEqual(post(X_Forwarded_For='1.1.1.1'),400)
+   self.assertIn('X-Real-IP',err.getvalue()); self.assertEqual(calls,[])
+   self.assertEqual(post(X_Forwarded_For='1.1.1.1',X_Real_IP='8.8.8.8'),200); self.assertEqual(calls[0]['ip'],'8.8.8.8')
+  self.run_bot(body,trust_forwarded_for=True,client_ip_header='X-Real-IP')
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):

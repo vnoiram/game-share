@@ -313,9 +313,10 @@ https://games.example.com/<起動時ランダム値>/allow/<64文字ランダム
 `http_bind` は既定でループバックのみです。リバースプロキシの背後に置く想定です。
 単体で待ち受ける場合は `"0.0.0.0"` にします。
 
-`trust_forwarded_for` が `true` のとき、実 IP は `client_ip_header` のヘッダから読みます。
-Cloudflare 経由なら `"CF-Connecting-IP"` を指定してください。
-汎用プロキシでは `X-Forwarded-For` の末尾ホップを使います。
+`trust_forwarded_for` が `true` のとき、実 IP は `client_ip_header` のヘッダだけから読みます。
+直前のプロキシが実 IP を入れるヘッダ名を指定してください（Cloudflare は `"CF-Connecting-IP"`、nginx で `proxy_set_header X-Real-IP $remote_addr;` とした場合は `"X-Real-IP"`）。
+プロキシが必ず上書きするヘッダを選びます。訪問者が送った値をそのまま通すヘッダでは、IP を詐称できます。
+値が複数ある場合は、最後の値を使います。ヘッダが無いリクエストは許可せず、bot のログに警告を出します。
 
 前提として、オリジンへ直接到達できるとヘッダ詐称が可能になります。
 オリジンはプロキシの IP レンジに制限するか、トンネル等で迂回を塞いでください。

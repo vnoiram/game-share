@@ -97,6 +97,9 @@ def validate_discord(disc):
     ignore = disc.get('ignore_ips') or []
     if not isinstance(ignore,list) or not all(isinstance(x,str) and _valid_ipv4(x) for x in ignore):
         raise ValueError('discord.ignore_ips must be a list of IPv4 addresses')
+    header = disc.get('client_ip_header')
+    if header is not None and not (isinstance(header, str) and re.fullmatch(r"[A-Za-z0-9-]+", header)):
+        raise ValueError('discord.client_ip_header must be a header name such as X-Real-IP')
     if 'reload_config' in disc and type(disc['reload_config']) is not bool:
         raise ValueError('discord.reload_config must be true or false')
     for key in ('allow_ttl','max_allow_lifetime'):
@@ -2513,15 +2516,19 @@ def make_allow_url(base_url, startup_seg, seg, tok):
     return (base_url.rstrip('/') + '/' + startup_seg + '/allow/' + seg
             + '?token=' + tok)
 
+def is_link_path(startup_seg, path):
+    """Shaped like a link of this bot, live or not."""
+    import hmac
+    parts = [x for x in path.split('/') if x]
+    return len(parts) == 3 and parts[1] == 'allow' and hmac.compare_digest(parts[0].encode(), startup_seg.encode())
+
 def verify_allow_link(tokens, startup_seg, path, query_token, now=None):
     """Return (token_hash, entry) iff startup segment, path segment and
     query token all match a live stored entry; else (None, None)."""
     import hashlib, hmac
     now = int(time.time()) if now is None else now
     parts = [x for x in path.split('/') if x]
-    if len(parts) != 3 or parts[1] != 'allow':
-        return None, None
-    if not hmac.compare_digest(parts[0].encode(), startup_seg.encode()):
+    if not is_link_path(startup_seg, path):
         return None, None
     if len(parts[2]) != 64 or not query_token or len(query_token) != 64:
         return None, None
@@ -2581,7 +2588,10 @@ def http_client_ip(headers, peer, trust_proxy, header=None):
     # directly, bypassing the proxy: lock the origin to the proxy's ranges,
     # use a tunnel, or Authenticated Origin Pulls.
     if not trust_proxy: return peer
-    ip = (headers.get(header or 'X-Forwarded-For') or '').split(',')[-1].strip() or peer
+    # Some proxies append a line of their own instead of extending the
+    # visitor's, so only the last line counts. Without the header the visitor
+    # is unknown (''): the peer is just the proxy.
+    ip = (headers.get_all(header or 'X-Forwarded-For') or [''])[-1].split(',')[-1].strip()
     return ip[7:] if ip.lower().startswith('::ffff:') else ip  # IPv4-mapped
 
 
@@ -2743,19 +2753,8 @@ class CertLoader:
 
 
 LINK_DEAD = 'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n'
+NO_CLIENT_IP = '接続元のIPを確認できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
 NO_IPV4 = 'IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
-# Ads crawlers obey only groups that name them. Content-Signal (Cloudflare) and
-# Content-Usage (IETF draft) say the same to AI crawlers.
-ROBOTS_TXT = '''User-agent: *
-Content-Signal: search=no, ai-input=no, ai-train=no
-Content-Usage: train-ai=n, ai-use=n, search=n
-Disallow: /
-
-User-agent: AdsBot-Google
-User-agent: AdsBot-Google-Mobile
-User-agent: Mediapartners-Google
-Disallow: /
-'''
 ALLOW_PAGE = """<!DOCTYPE html>
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>game-share</title>
@@ -2841,9 +2840,20 @@ def run_bot(config_path):
         def client_ip(self):
             return http_client_ip(self.headers, self.client_address[0],
                                   cfg.get('trust_forwarded_for'), cfg.get('client_ip_header'))
+        def drop(self):
+            # Close without a response: scanners learn nothing from us.
+            self.close_connection = True
+        def send_error(self, *args, **kw): self.drop()  # bad requests, other methods
+        def limited(self):
+            if not http_rate_limited(self.client_ip()): return False
+            self.send_response(429); self.end_headers(); return True
+        def bad_client_ip(self):
+            ip = self.client_ip()
+            if not ip:
+                print(f"WARNING: no {cfg.get('client_ip_header') or 'X-Forwarded-For'} header from the proxy; "
+                      'check discord.client_ip_header', file=sys.stderr)
+            return None if _valid_ipv4(ip) else NO_IPV4 if ip else NO_CLIENT_IP
         def do_GET(self):
-            if http_rate_limited(self.client_ip()):
-                self.send_response(429); self.end_headers(); return
             u = urlparse(self.path)
             if u.path.startswith('/.well-known/acme-challenge/'):
                 # Let's Encrypt HTTP-01: serve the challenge file certbot
@@ -2851,20 +2861,19 @@ def run_bot(config_path):
                 name = Path(u.path).name
                 d = cfg.get('acme_challenge_dir')
                 f = Path(d) / name if d and name else None
-                if f and f.is_file():
-                    data = f.read_bytes()
-                    self.send_response(200); self.send_header('Content-Length', str(len(data)))
-                    self.end_headers(); self.wfile.write(data); return
-                self.send_response(404); self.end_headers(); return
-            if u.path == '/robots.txt': self.reply(200, ROBOTS_TXT); return
-            if u.path == '/ai.txt': self.reply(200, 'User-Agent: *\nDisallow: /\n'); return
-            if u.path == '/.well-known/tdmrep.json':
-                self.reply(200, '[{"location": "/", "tdm-reservation": 1}]\n', 'application/json'); return
+                if not f or not f.is_file(): self.drop(); return
+                if self.limited(): return
+                data = f.read_bytes()
+                self.send_response(200); self.send_header('Content-Length', str(len(data)))
+                self.end_headers(); self.wfile.write(data); return
+            if not is_link_path(startup_seg, u.path): self.drop(); return
+            if self.limited(): return
             # Opening the link only shows a button: chat previews and link
             # scanners fetch URLs too, and would use up the link and get their
             # own address allowed. Do not submit by script, some run those.
             if self.find_link(u)[1] is None: self.reply(403, LINK_DEAD); return
-            if not _valid_ipv4(self.client_ip()): self.reply(400, NO_IPV4); return
+            bad = self.bad_client_ip()
+            if bad: self.reply(400, bad); return
             self.reply(200, ALLOW_PAGE, 'text/html')
         def end_headers(self):
             # Nothing here is for search engines, archives or AI crawlers.
@@ -2892,7 +2901,8 @@ def run_bot(config_path):
                 if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None)
             if t is None: self.reply(403, LINK_DEAD); return
             # Forwarding is IPv4 only; the link stays valid for a retry.
-            if not _valid_ipv4(client_ip): self.reply(400, NO_IPV4); return
+            bad = self.bad_client_ip()
+            if bad: self.reply(400, bad); return
             refresh_cfg()
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
             if not ok:
@@ -2910,15 +2920,16 @@ def run_bot(config_path):
             self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
                             '許可しました。ゲームに接続できます。\n')
         def do_POST(self):
-            if http_rate_limited(self.client_ip()):
-                self.send_response(429); self.end_headers(); return
             u = urlparse(self.path)
-            if u.path != '/webhook': self.redeem(u); return
+            webhook = u.path == '/webhook'
+            if webhook: refresh_cfg()
+            if not (cfg.get('webhook_secret') if webhook else is_link_path(startup_seg, u.path)): self.drop(); return
+            if self.limited(): return
+            if not webhook: self.redeem(u); return
             # Generic inbound webhook (Discord webhooks are send-only):
             # POST /webhook with X-Game-Share-Secret and JSON
             # {"user": "...", "profile": "..."} returns a one-time URL.
             import hmac
-            refresh_cfg()
             secret = cfg.get('webhook_secret')
             if not isinstance(secret, str) or len(secret) < 16 or not hmac.compare_digest(
                     self.headers.get('X-Game-Share-Secret', '').encode(), secret.encode()):
