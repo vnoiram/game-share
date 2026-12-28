@@ -1268,7 +1268,7 @@ class PublicHostTests(unittest.TestCase):
    self.assertEqual(bool(g.active_sources({k:before},{k:after})),active)
   self.assertEqual(g.active_sources({},{k:5}),set())
  def test_parse_allow_pairs_with_spaces(self):
-  self.assertEqual(g.parse_allow_pairs('My Game 8.8.8.8 until 99 (5s left)\nMC 8.8.4.4 until 9 (0s left)\n'),{('My Game','8.8.8.8'),('MC','8.8.4.4')})
+  self.assertEqual(g.parse_allow_pairs('My Game 8.8.8.8 until 99 (5s left)\nMC 8.8.4.4 until 9 (0s left)\n'),{('My Game','8.8.8.8'):99,('MC','8.8.4.4'):9})
  def test_http_client_ip(self):
   h={'X-Forwarded-For':'1.1.1.1, 2.2.2.2','CF-Connecting-IP':'3.3.3.3'}
   self.assertEqual(g.http_client_ip(h,'9.9.9.9',False),'9.9.9.9')
@@ -1819,6 +1819,25 @@ class BotHttpTests(unittest.TestCase):
    self.assertIn('1件',invoke('unallow',uid=7)); self.assertNotIn('revoke',[c['op'] for c in calls])
    self.assertIn('1件',invoke('unallow',uid=8)); self.assertIn('revoke',[c['op'] for c in calls])
   self.run_bot(body)
+ def test_server_side_edits_wait_for_a_restart_by_default(self):
+  def body(invoke,calls,cfg):
+   data=json.loads(cfg.read_text()); d=data['discord']
+   d.update(allowed_channel_ids=[2],reload_config=True); cfg.write_text(json.dumps(data)); self.assertIn('http',invoke('allow',profile='MC'))
+   d.update(allowed_user_ids=[9]); cfg.write_text(json.dumps(data)); self.assertIn('許可ユーザー',invoke('allow',profile='MC'))
+  self.run_bot(body)
+  with self.assertRaises(ValueError): g.validate_discord({'reload_config':1})
+ def test_grant_follows_the_real_expiry(self):
+  import asyncio
+  def body(invoke,calls,cfg):
+   self.assertEqual(self.get(invoke('allow',profile='MC').split(': ',1)[1].strip('<>')),200)
+   until=int(time.time())+6*3600
+   on_ready=next(c.args[0] for c in sys.modules['discord'].Client().event.call_args_list if c.args[0].__name__=='on_ready')
+   async def start(): await on_ready(); await asyncio.sleep(0.5)
+   with patch.object(g,'parse_allow_pairs',return_value={('MC','8.8.8.8'):until}),patch.object(g,'parse_enabled_profiles',return_value={'MC'}),\
+        patch.object(g,'active_sources',return_value=set()): asyncio.run(start())
+   invoke('allow',profile='MC')  # saves
+   self.assertEqual(json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']['7:MC']['expires'],until)
+  self.run_bot(body,trust_forwarded_for=True)
  def test_server_side_edits_apply_without_restart(self):
   def body(invoke,calls,cfg):
    data=json.loads(cfg.read_text()); d=data['discord']
@@ -1828,7 +1847,7 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual(self.get(invoke('allow',profile='MC').split(': ',1)[1].strip('<>')),200)
    saved=json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']['7:MC']
    self.assertEqual(saved['expires']-saved['issued'],6*3600)
-  self.run_bot(body)
+  self.run_bot(body,reload_config=True)
  def test_other_guild_is_refused(self):
   def body(invoke,calls,cfg):
    self.assertIn('使えません',invoke('allow',guild=2,profile='MC')); self.assertIn('http',invoke('allow',guild=1,profile='MC'))

@@ -399,6 +399,7 @@ bot 経由の BAN だけでなく、nft 側の DoS BAN、connlimit BAN からも
 | `guild_id` | 整数または `null` | 任意 | `null` | コマンドを即時同期するサーバー ID |
 | `config_via_discord` | 真偽値 | 任意 | `true` | Discord からの設定変更を許可するか |
 | `locked` | 文字列の配列 | 任意 | `[]` | Discord から変更できないキー名の一覧 |
+| `reload_config` | 真偽値 | 任意 | `false` | サーバー側で編集した設定を、bot の再起動なしで読み直すか（対象は「反映タイミング」） |
 | `webhook_secret` | 文字列または `null` | 任意 | `null` | 汎用 webhook の共有シークレット |
 | `token` | 文字列 | 任意 | なし | Discord bot トークン。環境変数が優先 |
 
@@ -442,11 +443,14 @@ config に書くと bot のグループからも読めるため、環境変数�
 | 対象 | 反映方法 |
 |---|---|
 | `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`lan_ban_exempt`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
-| `admin_user_ids`、`allowed_user_ids`、`allowed_role_id`、`allowed_channel_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret`、`allow_ttl`、`max_allow_lifetime`、`token_ttl`、`public_ip`、`notify_channel_id`、`voice_channel_ids` | bot がコマンド実行時と 5 分ごとに再読込。bot 再起動不要 |
+| `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時と 5 分ごとに再読込。bot 再起動不要 |
 | `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
 | `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
-| 上記以外の `discord.*` | bot 再起動 |
+| `allowed_role_id`、`allowed_channel_ids`、`allow_ttl`、`max_allow_lifetime`、`token_ttl`、`public_ip`、`notify_channel_id`、`voice_channel_ids` | bot 再起動。`reload_config: true` なら、コマンド実行時と 5 分ごとに再読込 |
+| 上記以外の `discord.*`（`reload_config` 自体を含む） | bot 再起動 |
 | Discord コマンドで変更した値 | 即時反映され、config へ保存 |
+
+allow の追加・延長では、root 側の処理が毎回その時点の config を読みます。このため `allow_ttl`、`max_allow_lifetime`、`public_ip` の変更は、bot の再起動前でも、次の許可や延長から効きます。
 
 ## 最小構成の例
 

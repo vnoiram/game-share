@@ -533,6 +533,21 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 
 サーバー側 config の `discord.locked` にキー名（例: `public_ip`）を列挙すると、その設定は Discord から変更できなくなります。
 
+#### サーバー側で config を編集したとき
+
+`discord` 節をファイルで直接編集した場合は、確認してから bot を再起動して適用します。発行済みの URL と許可は、再起動しても期限まで有効です。
+
+```sh
+sudo game-share validate-config
+sudo systemctl restart game-share-bot     # OpenRC: sudo rc-service game-share-bot restart
+```
+
+`ignore_ips` は、加えて `sudo game-share sync-config` も必要です。
+
+`admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` は、取り消しをすぐ効かせるため、再起動なしで読み直します。
+
+ロール、チャンネル、TTL なども再起動なしで反映したい場合は、`discord.reload_config` を `true` にして bot を一度再起動します。以後はコマンド実行時と 5 分ごとに読み直します。既定は `false` です。対象の一覧は [CONFIG.md](CONFIG.md) の「反映タイミング」を参照してください。
+
 `discord.config_via_discord: false` で、全設定をサーバー側のみに固定できます。
 
 `discord.public_ip` を設定すると、公開 DNAT の宛先をその IP に制限します。グローバル IP が NIC に直接付いている場合は設定を推奨します。クラウドの 1:1 NAT（NIC はプライベート IP）では一致しないため、`null` のままにしてください。

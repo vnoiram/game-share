@@ -79,6 +79,7 @@
       "Valheim"
     ],
     "config_via_discord": true,
+    "reload_config": false,
     "locked": [
       "public_ip"
     ],

@@ -95,6 +95,8 @@ def validate_discord(disc):
     ignore = disc.get('ignore_ips') or []
     if not isinstance(ignore,list) or not all(isinstance(x,str) and _valid_ipv4(x) for x in ignore):
         raise ValueError('discord.ignore_ips must be a list of IPv4 addresses')
+    if 'reload_config' in disc and type(disc['reload_config']) is not bool:
+        raise ValueError('discord.reload_config must be true or false')
     for key in ('allow_ttl','max_allow_lifetime'):
         if key not in disc: continue
         try: duration(disc[key])
@@ -2259,8 +2261,8 @@ def active_sources(previous, current):
 
 
 def parse_allow_pairs(text):
-    """{(profile, ip)} from `game-share allows`; names may contain spaces."""
-    return {(m[1], m[2]) for m in re.finditer(r'(?m)^(.+) (\S+) until \d+ \(', text or '')}
+    """{(profile, ip): expiry} from `game-share allows`; names may contain spaces."""
+    return {(m[1], m[2]): int(m[3]) for m in re.finditer(r'(?m)^(.+) (\S+) until (\d+) \(', text or '')}
 
 
 BAN_HISTORY = {}
@@ -2836,10 +2838,11 @@ def run_bot(config_path):
         # without restarting the bot.
         try: fresh = read_config(config_path, required=True).get('discord') or {}
         except Exception: return
-        # The helper decides by the current file as well, so both agree.
-        for k in ('admin_user_ids','allowed_user_ids','allowed_role_id','allowed_channel_ids','rate_limit','locked',
-                  'config_via_discord','webhook_secret','allow_ttl','max_allow_lifetime','token_ttl','public_ip',
-                  'notify_channel_id','voice_channel_ids'):
+        keys = ['admin_user_ids','allowed_user_ids','rate_limit','locked','config_via_discord','webhook_secret']
+        if cfg.get('reload_config') is True:  # otherwise a restart applies these
+            keys += ['allowed_role_id','allowed_channel_ids','allow_ttl','max_allow_lifetime','token_ttl',
+                     'public_ip','notify_channel_id','voice_channel_ids']
+        for k in keys:
             if k in fresh: cfg[k] = fresh[k]
             else: cfg.pop(k, None)  # removing a key (e.g. a secret) must revoke it
     @tree.error
@@ -3140,6 +3143,8 @@ def run_bot(config_path):
                 if live_allow_pairs is not None and (profile, ip) not in live_allow_pairs:
                     # suspend/CLI unallow removed it: do not resurrect.
                     granted.pop((user, profile), None); save_tokens(); continue
+                # The helper sets the real expiry, from the config as it is now.
+                if live_allow_pairs is not None and isinstance(g, dict): g['expires'] = live_allow_pairs[(profile, ip)]
                 if isinstance(g, dict) and g.get('expires', 0) <= int(time.time()):
                     granted.pop((user, profile), None); save_tokens(); continue
                 issued = g.get('issued', 0) if isinstance(g, dict) else 0
