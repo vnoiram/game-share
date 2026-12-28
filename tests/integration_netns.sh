@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict|compat|paths|lists|matrix|robust|damaged|
+# GSIT_ONLY=core|public|relay|conflict|compat|paths|permanent|lists|matrix|robust|damaged|
 # random runs one part; parts are independent and may
 # run at the same time.
 #
@@ -93,6 +93,7 @@ if (work / 'old_nft').exists():  # stand-in for a kernel/nft without dynset dele
         return real_run(args, data)
     g.run = old_run
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
+g.CRAWLER_FILE = Path(gs_path).resolve().with_name('crawler-ips.json')
 real = g.cmd_path
 g.self_command = lambda: [sys.executable, '-I', __file__, gs_path, str(work)]
 g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') or (work / 'bin' / n).exists() else real(n)
@@ -465,6 +466,7 @@ expect "banned source cannot reach other ports" "$(wprobe tcp 9.9.9.1 2222 9.9.9
 expect "unrelated source can" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
 python3 -I -c 'import json,sys
 json.dump({"ban":[],"blocklist":["20.%d.%d.%d"%(a,b,c) for a in range(2) for b in range(100) for c in range(0,200,2)]},open(sys.argv[1],"w"))' "$WORK/state/ban-elements.json"
+inp nft flush set ip game_share_managed blocklist  # empty: the saved copy comes back
 run_ok "re-render with a large blocklist" gs apply
 expect "large blocklist restored" "$(inp nft list set ip game_share_managed blocklist)" "*20.1.99.198*"
 expect "ban survives the re-render" "$(inp nft list set ip game_share_managed ban)" "*9.9.9.11*"
@@ -641,6 +643,60 @@ cut() {
   expect "$name" "$(cat "$WORK/fl.out")" "CUT"
 }
 elem() { inp nft "$1" element ip game_share_managed "$2" "{ 9.9.9.10 }"; }
+
+if want permanent; then
+fresh
+echo "== permanent list and crawlers: every port, until removed"
+conf() { echo "$1" > "$WORK/etc/config.json"; run_ok "sync-config $1" gs sync-config; }
+bl() { inp nft list set ip game_share_managed blocklist; }
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+run_ok "add target" gs add udp 30000 "$LANIP" 3000 --profile perm
+spawn "$L" push 3000 "$LANIP"; sleep 0.4
+gpt=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sources"]["openai-gptbot"]["nets"][0].split("/")[0])' "$(dirname "$GS")/crawler-ips.json")
+has() { inp nft get element ip game_share_managed blocklist "{ $1 }" >/dev/null 2>&1 && echo yes || echo no; }
+expect "shipped crawlers are blocked from the first rule on" "$(has "$gpt")" "yes"
+expect "an ordinary visitor reaches other ports" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "[!T]*"
+gs allow perm 9.9.9.10 --ttl 1h >/dev/null 2>&1
+expect "an allowed visitor gets in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+echo '{"sources":{"bing":{"fetched":99999999999,"nets":["9.9.9.10/32"]}}}' > "$WORK/state/crawler-ips.json"
+run_ok "redraw with a newer crawler list" gs apply
+expect "a crawler is out on the game port" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "and on every other port" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
+expect "others are not" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "[!T]*"
+conf '{"mode":"both","block_crawlers":false}'
+expect "option off: it gets in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+expect "option off: shipped ones are gone" "$(has "$gpt")" "no"
+expect "kernel matches" "$(kernel_line)" "*matching revision*"
+conf '{"mode":"both"}'
+expect "option on again: out" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+run_ok "exempt it" gs blocklist-exempt 9.9.9.10
+expect "exempt: in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+run_ok "end the exemption" gs blocklist-exempt 9.9.9.10 --remove
+rm "$WORK/state/crawler-ips.json"; inp nft flush set ip game_share_managed blocklist; echo '{}' > "$WORK/state/ban-elements.json"
+run_ok "redraw" gs apply
+expect "back in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+run_ok "block a network by hand" gs block 9.9.9.10/31
+expect "blocked at once" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "on every port" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
+inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+run_ok "reboot" gs expire --boot
+expect "after a reboot too" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
+expect "listed" "$(gs block)" "9.9.9.10/31  manual*Crawlers: *bing*"
+expect "the LAN cannot be blocked" "$(gs block 192.168.77.0/24 2>&1)" "*Only public addresses*"
+run_ok "remove it" gs block 9.9.9.10/31 --remove
+expect "in again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+expect "crawlers stay blocked" "$(has "$gpt")" "yes"
+for i in 1 2 3; do gs allow perm 9.9.9.10 --ttl 1h >/dev/null 2>&1; echo "{\"history\":{\"9.9.9.10\":2}}" > "$WORK/state/ban-history.json"; done
+gs unallow perm 9.9.9.10 >/dev/null 2>&1
+expect "the third ban is on the list" "$(gs block)" "9.9.9.10  3 bans*"
+expect "and out" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
+rm -f "$WORK/state/ban-history.json" "$WORK/state/ban-elements.json"
+inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+run_ok "reboot without the history" gs expire --boot
+expect "still out" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
+run_ok "remove the ban from the list" gs block 9.9.9.10 --remove
+expect "not blocked any more" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "[!T]*"
+fi
 
 if want lists; then
 fresh

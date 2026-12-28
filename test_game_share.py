@@ -9,6 +9,7 @@ spec=importlib.util.spec_from_loader(loader.name,loader); g=importlib.util.modul
 # /etc/game-share. Every test sees private, empty paths instead.
 _ISOLATED=tempfile.TemporaryDirectory(prefix='game-share-test-')
 g.DIR=Path(_ISOLATED.name)/'state'; g.DB=g.DIR/'rules.json'
+g.crawler_nets,REAL_CRAWLER_NETS=(lambda s:{}),g.crawler_nets
 g.CONFIG=Path(_ISOLATED.name)/'config.json'; g.PRESET_FILE=Path(_ISOLATED.name)/'game-presets.json'
 # main() insists on root, but everything it would touch is redirected above.
 g.os.geteuid=lambda: 0
@@ -959,6 +960,7 @@ class LeakFix631Tests(unittest.TestCase):
          import tempfile
          with tempfile.TemporaryDirectory() as d, patch.object(g,'DIR',Path(d)):
              self.assertEqual(g.update_blocklist(feeds=['https://example.invalid/x']),1)
+             self.assertNotIn('Python',urllib.request.urlopen.call_args[0][0].get_header('User-agent'))
          batch=run.call_args[1]['input']
          self.assertIn('flush set',batch); self.assertIn('add element',batch)
          self.assertEqual(run.call_count,1)
@@ -1379,10 +1381,10 @@ class ProfileRemovalTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d,patch.object(g,'DIR',Path(d)),patch.object(g,'nft_script',return_value='') as nft:
    live={'blocklist':[{'prefix':{'addr':'8.8.8.0','len':30}},'9.9.9.9']}
    g._persist_set_elements(live)
-   self.assertTrue(g.blocklisted('8.8.8.1'))
+   self.assertTrue(g.blocklisted('8.8.8.1',{'rules':[]}))
    with patch.object(g,'dump_set_elements',return_value=live): g.exempt_from_blocklist('8.8.8.1')
    self.assertIn('{ 8.8.8.0, 8.8.8.2-8.8.8.3, 9.9.9.9 }',nft.call_args[0][0])
-   self.assertFalse(g.blocklisted('8.8.8.1')); self.assertTrue(g.blocklisted('8.8.8.2'))
+   self.assertFalse(g.blocklisted('8.8.8.1',{'rules':[]})); self.assertTrue(g.blocklisted('8.8.8.2',{'rules':[]}))
    g.restore_set_elements({'blocklist':['8.8.8.1','9.9.9.9']}); self.assertIn('{ 9.9.9.9 }',nft.call_args[0][0])
    g.update_blocklist(uniq=['8.8.8.0/31']); self.assertIn('{ 8.8.8.0 }',nft.call_args[0][0])
    with self.assertRaises(ValueError): g.exempt_from_blocklist('8.8.8.2',remove=True)
@@ -1632,6 +1634,87 @@ class SetPersistenceTests(unittest.TestCase):
   self.assertEqual(saved['blocklist'],['5.5.5.0/24']); self.assertEqual(saved['ban'][0]['ip'],'8.8.8.8')
 
 
+class PermanentListTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.d=Path(self.tmp.name)
+  self.nft=[]
+  for p in (patch.object(g,'DIR',self.d),patch.object(g,'BAN_HISTORY',{}),patch.object(g,'inspect',lambda:None),
+            patch.object(g,'nft_script',lambda t,timeout=60:self.nft.append(t) or ''),
+            patch.object(g.subprocess,'run',lambda *a,**k:subprocess.CompletedProcess(a,1,'',''))):
+   p.start(); self.addCleanup(p.stop)
+  self.s={'rules':[]}
+ def test_cut_out_networks_matches_a_model(self):
+  import random,ipaddress
+  r=random.Random(5); ip=lambda n:str(ipaddress.IPv4Address(0x08080800+n))
+  def members(parts): return {x for p in parts for x in range(g._bounds(p)[0],g._bounds(p)[1]+1)}
+  def pick():
+   k=r.choice('inr')
+   if k=='i': return ip(r.randrange(64))
+   if k=='n': b=r.randrange(27,33); return f'{ip(r.randrange(64)&-(1<<(32-b)))}/{b}'
+   a,b=sorted(r.sample(range(64),2)); return f'{ip(a)}-{ip(b)}'
+  for _ in range(3000):
+   parts=[pick() for _ in range(r.randrange(4))]; holes=[pick() for _ in range(r.randrange(5))]
+   self.assertEqual(members(g.cut_out(parts,holes)),members(parts)-members(holes),(parts,holes))
+ def test_third_ban_is_written_down_and_outlives_the_history(self):
+  with redirect_stderr(io.StringIO()):
+   for _ in range(2): g.ban_ip('8.8.8.8')
+   self.assertEqual(g.permanent_list(),{}); g.ban_ip('8.8.8.8'); self.assertEqual(g.permanent_list(),{'8.8.8.8':'ban'})
+   (self.d/g.BAN_STATE_FILE).unlink(); g.BAN_HISTORY.clear()
+   self.assertIn({'ip':'8.8.8.8','expires_at':None},g._load_persisted_set_elements()['ban'])
+   self.assertFalse(g.pardon_ip('8.8.8.8',True))
+   # Replies to this host must keep working: never in the blocklist set.
+   self.assertEqual(g.with_permanent([],self.s),[])
+   g.unban_ip('8.8.8.8'); self.assertEqual(g.permanent_list(),{}); self.assertFalse(g._load_persisted_set_elements().get('ban'))
+ def test_older_permanent_bans_are_added(self):
+  g.save_ban_state({'history':{'8.8.8.8':3,'8.8.4.4':1},'seen':{},'manual':{}}); g.sync_ban_history([])
+  self.assertEqual(g.permanent_list(),{'8.8.8.8':'ban'})
+ def test_block_and_remove(self):
+  self.assertEqual(g.block_address('8.8.8.9',self.s),'8.8.8.9'); g.block_address('9.9.9.7/24',self.s)
+  self.assertEqual(g.permanent_list(),{'8.8.8.9/32':'manual','9.9.9.0/24':'manual'})
+  self.assertTrue(g.blocklisted('9.9.9.50',self.s)); g.block_address('9.9.9.0/24',self.s,True); self.assertFalse(g.blocklisted('9.9.9.50',self.s))
+  self.assertTrue(g.blocklisted('8.8.8.9',self.s))
+  for bad in ('192.168.1.1','0.0.0.0/0','8.0.0.0/7','100.64.0.1','127.0.0.1','x','2001:db8::1'):
+   with self.assertRaises(ValueError,msg=bad): g.block_address(bad,self.s)
+  with self.assertRaises(ValueError): g.block_address('9.9.9.0/24',self.s,True)
+  (self.d/g.BLOCKLIST_EXEMPT_FILE).write_text('["8.8.8.8"]')
+  with self.assertRaises(ValueError): g.block_address('8.8.8.8',self.s)
+ def test_remove_lifts_a_permanent_ban(self):
+  g.save_ban_state({'history':{'8.8.8.8':3},'seen':{},'manual':{}}); g.sync_ban_history([])
+  g.block_address('8.8.8.8',self.s,True); self.assertEqual(g.permanently_banned(),set())
+ def test_damaged_file_is_neither_fatal_nor_overwritten(self):
+  f=self.d/g.PERMANENT_FILE
+  for bad in ('{','[]'):
+   f.write_text(bad)
+   with redirect_stderr(io.StringIO()):
+    self.assertEqual(g.permanent_list(),{}); g.record_permanent(['8.8.8.8']); g.unban_ip('8.8.8.8')
+    with self.assertRaises(ValueError): g.block_address('8.8.8.8',self.s)
+   self.assertEqual(f.read_text(),bad)
+  f.write_text('{"8.8.8.8":"ban","x":"ban","10.0.0.0/8":"manual","9.9.9.9/32":5}'); self.assertEqual(g.permanent_list(),{'8.8.8.8':'ban'})
+ def test_crawlers(self):
+  with patch.object(g,'crawler_nets',REAL_CRAWLER_NETS):
+   shipped=g.crawler_nets({}); self.assertEqual(set(shipped),set(g.CRAWLER_FEEDS)); self.assertTrue(all(v['nets'] for v in shipped.values()))
+   net=shipped['openai-gptbot']['nets'][0]; ip=net.split('/')[0]
+   self.assertIn(net,g.with_permanent([],{'rules':[]}))
+   self.assertEqual(g.with_permanent([net,'8.8.8.8'],{'rules':[],'block_crawlers':False}),['8.8.8.8'])
+   # A newer download replaces its source only; an older or damaged one does not.
+   mine=self.d/g.CRAWLER_FILE.name
+   for fetched,used in ((10**11,True),(1,False)):
+    mine.write_text(json.dumps({'sources':{'bing':{'fetched':fetched,'nets':['8.8.8.0/24','10.0.0.0/8','9.0.0.0/8']}}}))
+    now=g.crawler_nets({}); self.assertEqual(now['bing']['nets']==['8.8.8.0/24'],used); self.assertEqual(now['apple'],shipped['apple'])
+   mine.write_text('{')
+   with redirect_stderr(io.StringIO()): self.assertEqual(g.crawler_nets({}),shipped)
+ def test_failed_crawler_source_keeps_the_others(self):
+  import urllib.request
+  class R(io.BytesIO): pass
+  def fake(req,timeout):
+   self.assertNotIn('Python',req.get_header('User-agent'))
+   if 'bing' in req.full_url: raise OSError('down')
+   if 'apple' in req.full_url: return R(b'{"prefixes":[{"ipv4Prefix":"0.0.0.0/1"}]}')
+   return R(b'{"prefixes":[{"ipv4Prefix":"8.8.8.0/24"},{"ipv6Prefix":"2001:db8::/32"}]}')
+  with patch.object(urllib.request,'urlopen',fake),redirect_stderr(io.StringIO()) as err: got=g.fetch_crawlers()
+  self.assertEqual(set(g.CRAWLER_FEEDS)-set(got),{'bing','apple'}); self.assertEqual(got['mistral']['nets'],['8.8.8.0/24']); self.assertEqual(err.getvalue().count('keeping'),2)
+
+
 class BotHttpTests(unittest.TestCase):
  """run_bot with a stand-in discord module and the real HTTP endpoint."""
  def run_bot(self,body,allow_rc=0,allow_out='',**disc):
@@ -1803,11 +1886,13 @@ class BotHttpTests(unittest.TestCase):
   def body(invoke,calls,cfg):
    url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); base='/'.join(url.split('/')[:3])
    with urllib.request.urlopen(base+'/robots.txt',timeout=5) as r:
-    self.assertEqual(r.read(),b'User-agent: *\nDisallow: /\n'); self.assertTrue(r.headers['Content-Type'].startswith('text/plain'))
+    body=r.read().decode(); self.assertTrue(body.startswith('User-agent: *\n')); self.assertEqual(body.count('\nDisallow: /\n'),2); self.assertNotIn('Allow: /\n',body.replace('Disallow','')); self.assertIn('ai-train=no',body); self.assertIn('train-ai=n',body); self.assertTrue(r.headers['Content-Type'].startswith('text/plain'))
+   for path,text in (('/ai.txt','Disallow: /'),('/.well-known/tdmrep.json','"tdm-reservation": 1')):
+    with urllib.request.urlopen(base+path,timeout=5) as r: self.assertIn(text,r.read().decode())
    for u in (url,base+'/x'):
     try: headers=urllib.request.urlopen(u,timeout=5).headers
     except urllib.error.HTTPError as e: headers=e.headers
-    self.assertEqual(len(headers.get_all('X-Robots-Tag')),1); self.assertIn('noindex',headers['X-Robots-Tag']); self.assertIn('noai',headers['X-Robots-Tag'])
+    self.assertEqual(len(headers.get_all('X-Robots-Tag')),1); self.assertIn('noindex',headers['X-Robots-Tag']); self.assertIn('noai',headers['X-Robots-Tag']); self.assertEqual(headers['tdm-reservation'],'1')
   self.run_bot(body)
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error

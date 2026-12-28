@@ -104,5 +104,6 @@
   ],
   "dosban_profile_ports": true,
   "dosban_rate_pps": 200,
-  "lan_ban_exempt": false
+  "lan_ban_exempt": false,
+  "block_crawlers": true
 }

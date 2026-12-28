@@ -4,6 +4,7 @@ import argparse
 import copy
 import datetime
 import fcntl
+import bisect
 import hashlib
 import ipaddress
 import json
@@ -28,6 +29,7 @@ TABLE = 'game_share_managed'
 TS_IF = 'tailscale0'
 CONFIG = Path('/etc/game-share/config.json')
 PRESET_FILE = Path('/etc/game-share/game-presets.json')
+CRAWLER_FILE = Path('/etc/game-share/crawler-ips.json')
 
 VERSION = '6.34'
 MANAGEMENT_PORTS = {22,53,80,443,3389,5900,8080,8443}
@@ -115,7 +117,7 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
             return {}
         raise ValueError(f'Cannot read config file: {path} (run with sudo?)')
     c = read_json(path)
-    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file','discord','mode','dosban_ports','dosban_profile_ports','dosban_rate_pps','allow_global_targets','lan_ban_exempt'}:
+    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file','discord','mode','dosban_ports','dosban_profile_ports','dosban_rate_pps','allow_global_targets','lan_ban_exempt','block_crawlers'}:
         raise ValueError('Invalid config keys')
     if c.get('mode') not in (None,'tailscale','public','both'):
         raise ValueError('mode must be tailscale, public, or both')
@@ -123,6 +125,8 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
         raise ValueError('allow_global_targets must be true or false')
     if 'lan_ban_exempt' in c and type(c['lan_ban_exempt']) is not bool:
         raise ValueError('lan_ban_exempt must be true or false')
+    if 'block_crawlers' in c and type(c['block_crawlers']) is not bool:
+        raise ValueError('block_crawlers must be true or false')
     if 'dosban_rate_pps' in c and (type(c['dosban_rate_pps']) is not int or not 1 <= c['dosban_rate_pps'] <= 100000):
         raise ValueError('dosban_rate_pps must be an integer from 1 to 100000')
     if 'dosban_profile_ports' in c and type(c['dosban_profile_ports']) is not bool:
@@ -813,19 +817,28 @@ def off_limits(part, nets):
     return any(lo <= int(n.broadcast_address) and hi >= int(n.network_address) for n in nets)
 
 
-def cut_out(parts, ips):
-    """Set elements (address, network or a-b range) without the given addresses."""
-    holes = sorted({int(ipaddress.IPv4Address(x)) for x in ips})
-    if not holes: return list(parts)
+def cut_out(parts, holes):
+    """Set elements (address, network or a-b range) without the given
+    addresses or networks."""
+    merged = []
+    for lo, hi in sorted(_bounds(str(x)) for x in holes):
+        if merged and lo <= merged[-1][1] + 1: merged[-1][1] = max(hi, merged[-1][1])
+        else: merged.append([lo, hi])
+    if not merged: return list(parts)
+    ends = [hi for _, hi in merged]
     out = []
     for part in parts:
         try: lo, hi = _bounds(part)
         except (ValueError, OSError): out.append(part); continue  # nft reports it
-        inside = [x for x in holes if lo <= x <= hi]
-        if not inside: out.append(part); continue
-        for x in [*inside, hi+1]:
-            if lo < x: out.append(str(ipaddress.IPv4Address(lo)) + (f'-{ipaddress.IPv4Address(x-1)}' if lo < x-1 else ''))
-            lo = x+1
+        n = bisect.bisect_left(ends, lo)
+        if n == len(merged) or merged[n][0] > hi: out.append(part); continue
+        while lo <= hi:
+            a, b = merged[n] if n < len(merged) else (hi+1, hi)
+            if lo < a:
+                end = min(a-1, hi)
+                out.append(str(ipaddress.IPv4Address(lo)) + (f'-{ipaddress.IPv4Address(end)}' if lo < end else ''))
+            if a > hi: break
+            lo = b+1; n += 1
     return out
 
 
@@ -1155,6 +1168,7 @@ def render(s, ts, guard_only=False):
 BAN_ELEMENTS_FILE = 'ban-elements.json'
 BAN_STATE_FILE = 'ban-history.json'
 BLOCKLIST_EXEMPT_FILE = 'blocklist-exempt.json'
+PERMANENT_FILE = 'permanent-blocklist.json'
 BLOCKLIST_MAX_FEED_BYTES = 5_000_000
 BLOCKLIST_MAX_ENTRIES = 200_000
 
@@ -1254,8 +1268,7 @@ def _load_persisted_set_elements(now=None):
                 hist[ip] = max(int(hist.get(ip, 0)), int(n))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
-    perm = [ip for ip, n in hist.items()
-            if int(n) >= BAN_PERMANENT_AFTER and _valid_ipv4(ip)]
+    perm = sorted(ip for ip in permanently_banned({'history': hist}) if _valid_ipv4(ip))
     if perm:
         have = {(e.get('ip') if isinstance(e, dict) else e) for e in out.get('ban', [])}
         out['ban'] = list(out.get('ban', [])) + [
@@ -1337,9 +1350,94 @@ def remove_allows_for_banned(s, episodes, now=None):
         s['allows'] = kept
     return removed
 
+def permanent_list(strict=False):
+    """{address or network: 'ban' or 'manual'}: blocked until an admin removes
+    it. "ban" entries come from repeated bans and stay in the ban set, which
+    lets replies to this host through: a forged source must not be able to cut
+    off its DNS. "manual" ones go to the blocklist set."""
+    try:
+        data = json.loads((DIR / PERMANENT_FILE).read_text())
+        if not isinstance(data, dict): raise ValueError('not an object')
+    except FileNotFoundError: return {}
+    except (OSError, ValueError) as e:
+        if strict: raise ValueError(f'Cannot read {DIR / PERMANENT_FILE}; repair or delete it first: {e}') from None
+        print(f'WARNING: cannot read {PERMANENT_FILE}, its entries do not apply: {e}', file=sys.stderr)
+        return {}
+    return {k: v for k, v in data.items() if (v == 'ban' and _valid_ipv4(k)) or (v == 'manual' and parse_blocklist_text(k) == [k])}
+
+def record_permanent(ips):
+    try:
+        known = permanent_list(strict=True)
+        new = {ip: 'ban' for ip in ips if ip not in known}
+        if new: write_private(DIR / PERMANENT_FILE, json.dumps({**known, **new}, indent=1))
+    except (OSError, ValueError) as e:
+        print(f'WARNING: could not update the permanent list: {e}', file=sys.stderr)
+
+def permanently_banned(state=None):
+    history = (state or load_ban_state())['history']
+    return {ip for ip, n in history.items() if int(n) >= BAN_PERMANENT_AFTER} | \
+           {ip for ip, why in permanent_list().items() if why == 'ban'}
+
+def crawler_nets(s):
+    """Published addresses of well-known crawlers: shipped with the program,
+    renewed by update-blocklist; the newer copy of each source counts."""
+    best = {}
+    for path in (CRAWLER_FILE if CRAWLER_FILE.exists() else Path(__file__).resolve().with_name(CRAWLER_FILE.name), DIR / CRAWLER_FILE.name):
+        try:
+            for name, x in json.loads(path.read_text())['sources'].items():
+                if name in CRAWLER_FEEDS and x['fetched'] >= best.get(name, {'fetched': 0})['fetched']:
+                    best[name] = {'fetched': int(x['fetched']), 'nets': crawler_parts(x['nets'])}
+        except FileNotFoundError: pass
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            print(f'WARNING: cannot read {path}: {e}', file=sys.stderr)
+    return best
+
+def crawler_parts(values):
+    # Nothing wider than /16: a broken source must not cut off the internet.
+    return sorted({x for x in parse_blocklist_text('\n'.join(v for v in values if isinstance(v, str)))
+                   if int(x.split('/')[1]) >= 16})
+
+def with_permanent(parts, s):
+    """The public lists plus everything that is blocked on purpose."""
+    crawlers = {x for c in crawler_nets(s).values() for x in c['nets']}
+    if not s.get('block_crawlers', True): parts, crawlers = cut_out(parts, crawlers), set()
+    own = {k for k, v in permanent_list().items() if v == 'manual'}
+    return cut_out([*parts, *sorted((crawlers | own) - set(parts))], blocklist_exempt() | set(global_targets(s)))
+
+def block_address(text, s, remove=False):
+    """Add to or remove from the permanent list, now and for good."""
+    try: net = ipaddress.IPv4Network(text, strict=False)
+    except ValueError: raise ValueError(f'invalid IPv4 address or network: {text!r}') from None
+    key = str(net); ip = str(net.network_address) if net.prefixlen == 32 else None
+    known = permanent_list(strict=True)  # never overwrite what cannot be read
+    if remove:
+        banned = ip in permanently_banned()
+        if key not in known and not banned: raise ValueError(f'Not on the permanent list: {text}')
+        known.pop(key, None)
+    else:
+        if net.prefixlen < 8 or parse_blocklist_text(key) != [key]:
+            raise ValueError(f'Only public addresses, at most a /8, can be blocked: {text}')
+        clash = [x for x in sorted(blocklist_exempt() | set(global_targets(s))) if ipaddress.IPv4Address(x) in net]
+        if clash and ip: raise ValueError(f'{ip} is a forward target or exempt (see blocklist-exempt)')
+        if clash: print(f'NOTE: not blocked within {key}: {", ".join(clash)} (forward target or exempt)', file=sys.stderr)
+        known[key] = 'manual'
+    write_private(DIR / PERMANENT_FILE, json.dumps(known, indent=1))
+    if remove and banned: unban_ip(ip)
+    live = dump_set_elements().get('blocklist')
+    saved = _load_persisted_set_elements()
+    parts = _ban_element_parts(live or saved.get('blocklist'))
+    parts = with_permanent(cut_out(parts, [key]) if remove else parts, s)
+    if live is not None:
+        err = load_blocklist(parts)
+        if err: raise RuntimeError(f'The list is saved, but the kernel does not follow it yet; run apply: {err[:200]}')
+    elif inspect() is not None: raise RuntimeError('The list is saved, but the kernel set could not be read; run apply')
+    saved['blocklist'] = parts; _persist_set_elements(saved)
+    return ip or key
+
 def ban_permanently(ip):
     # A plain add leaves the timeout of an existing element on older kernels.
     # The first add keeps the delete from failing when it is absent.
+    record_permanent([ip])
     elem = f'element ip {TABLE} ban {{ {ip} }}\n'
     return nft_script('add '+elem+'delete '+elem+'add '+elem)
 
@@ -1379,6 +1477,7 @@ def sync_ban_history(elems=None, now=None, state_dict=None):
         if ip not in live and seen[ip] is not None and int(seen[ip]) <= now:
             del seen[ip]
     save_ban_state(state)
+    record_permanent([ip for ip, n in history.items() if int(n) >= BAN_PERMANENT_AFTER])  # also older ones
     BAN_HISTORY.update(history)
     for ip in promoted:
         ban_permanently(ip)
@@ -1407,7 +1506,7 @@ def pardon_ip(ip, by_admin=False):
     unless an admin allows the address (not a player with a new link)."""
     state = load_ban_state()
     manual = state['manual'].get(ip) or {}
-    if int(state['history'].get(ip, 0)) >= BAN_PERMANENT_AFTER: return False
+    if ip in permanently_banned(state): return False
     if manual.get('until', 0) > time.time():
         if not by_admin: return False
         manual['until'] = 0
@@ -1425,6 +1524,11 @@ def unban_ip(ip):
     state = load_ban_state()
     state['history'].pop(ip, None); state['seen'].pop(ip, None); state['manual'].pop(ip, None)
     save_ban_state(state)
+    try:
+        known = permanent_list(strict=True)
+        if known.pop(ip, None): write_private(DIR / PERMANENT_FILE, json.dumps(known, indent=1))
+    except (OSError, ValueError) as e:
+        print(f'WARNING: could not update the permanent list: {e}', file=sys.stderr)
     BAN_HISTORY.pop(ip, None)
     forget_ban_element(ip)
     try:
@@ -1442,7 +1546,7 @@ def lift_needless_bans(s):
     extended, or the address became a target."""
     never = {str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or []) if _valid_ipv4(x)} | set(global_targets(s))
     if not never: return
-    known = {ip for ip,_ in _ban_episodes(_load_persisted_set_elements().get('ban'))} | set(load_ban_state()['history'])
+    known = {ip for ip,_ in _ban_episodes(_load_persisted_set_elements().get('ban'))} | set(load_ban_state()['history']) | permanently_banned()
     for ip in sorted(never & known):
         unban_ip(ip); print(f'NOTE: lifted the ban of {ip}, which is in ignore_ips or a forward target', file=sys.stderr)
 
@@ -1458,8 +1562,8 @@ def blocklist_exempt(strict=False):
         return set()
     return {x for x in data if isinstance(x,str) and _valid_ipv4(x)}
 
-def blocklisted(ip):
-    parts = _ban_element_parts(_load_persisted_set_elements().get('blocklist'))
+def blocklisted(ip, s):
+    parts = with_permanent(_ban_element_parts(_load_persisted_set_elements().get('blocklist')), s)
     return cut_out(parts, [ip]) != parts
 
 def load_blocklist(parts):
@@ -1507,7 +1611,7 @@ def dump_set_elements():
         _persist_set_elements({n: out.get(n) or kept.get(n, []) for n in ('ban','blocklist')})
     return out
 
-def restore_set_elements(saved, now=None):
+def restore_set_elements(saved, now=None, s=None):
     now = int(time.time()) if now is None else now
     if not saved or not any(saved.values()):
         saved = _load_persisted_set_elements(now)
@@ -1515,12 +1619,13 @@ def restore_set_elements(saved, now=None):
         for name, elems in _load_persisted_set_elements(now).items():
             if elems and not saved.get(name):
                 saved[name] = elems
+    if s is not None: saved = {**saved, 'blocklist': saved.get('blocklist') or []}
     for name, elems in saved.items():
         # Earlier versions also banned LAN and loopback addresses, and an old or
         # hand-made list may contain them.
         own = (*LAN_NETS, *SELF_NETS, *([TS_NET] if name == 'blocklist' else []))
         parts = [x for x in _ban_element_parts(elems, now) if not off_limits(x.split(' ')[0], own)]
-        if name == 'blocklist': parts = cut_out(parts, blocklist_exempt())
+        if name == 'blocklist': parts = with_permanent(parts, s) if s is not None else cut_out(parts, blocklist_exempt())
         if parts:
             err = nft_script(f'add element ip {TABLE} {name} {{ {", ".join(parts)} }}\n')
             if err: print(f'WARNING: could not restore the {name} set: {err[:200]}', file=sys.stderr)
@@ -1697,7 +1802,7 @@ def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_fore
     saved_sets = dump_set_elements()
     try:
         run(['nft','-f','-'],data)
-        restore_set_elements(saved_sets)
+        restore_set_elements(saved_sets,s=s)
     except (RuntimeError,OSError,subprocess.SubprocessError) as exc:
         raise RuntimeError(f'Apply failed; OLD kernel rules may still be active. Saved desired state may differ. Run list/apply; revoke sharing if stopping urgently. {exc}') from exc
 
@@ -1835,7 +1940,7 @@ def apply_expiry(s, now, boot=False):
 
 
 def sync_profiles(s, config):
-    s = dict(s); s['mode'] = config.get('mode') or 'both'; s['dosban_ports'] = config.get('dosban_ports'); s['dosban_profile_ports'] = config.get('dosban_profile_ports', True); s['dosban_rate_pps'] = config.get('dosban_rate_pps', 200); s['ignore_ips'] = (config.get('discord') or {}).get('ignore_ips') or []; s['allow_global_targets'] = bool(config.get('allow_global_targets')); s['lan_ban_exempt'] = bool(config.get('lan_ban_exempt'))
+    s = dict(s); s['mode'] = config.get('mode') or 'both'; s['dosban_ports'] = config.get('dosban_ports'); s['dosban_profile_ports'] = config.get('dosban_profile_ports', True); s['dosban_rate_pps'] = config.get('dosban_rate_pps', 200); s['ignore_ips'] = (config.get('discord') or {}).get('ignore_ips') or []; s['allow_global_targets'] = bool(config.get('allow_global_targets')); s['lan_ban_exempt'] = bool(config.get('lan_ban_exempt')); s['block_crawlers'] = config.get('block_crawlers', True)
     # Update declared profiles only; never delete undeclared profiles or enable new ports.
     new=copy.deepcopy(s)
     for name,item in config.get('profiles',{}).items():
@@ -2307,12 +2412,16 @@ def parse_blocklist_text(text):
             nets.append(str(net))
     return nets
 
-def fetch_blocklist(feeds=None):
+def open_feed(url, timeout):
+    # Several publishers answer 403 to the default name of Python's client.
     import urllib.request
+    return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'blocklist-update/1.0'}), timeout=timeout)
+
+def fetch_blocklist(feeds=None):
     nets = []
     for url in (feeds or BLOCKLIST_FEEDS):
         try:
-            with urllib.request.urlopen(url, timeout=30) as r:
+            with open_feed(url, 30) as r:
                 raw = r.read(BLOCKLIST_MAX_FEED_BYTES + 1)
         except OSError as e:
             # Keep the old list: a partial feed set would silently shrink it.
@@ -2327,9 +2436,43 @@ def fetch_blocklist(feeds=None):
         raise ValueError(f'blocklist too many entries ({len(uniq)} > {BLOCKLIST_MAX_ENTRIES})')
     return uniq
 
-def update_blocklist(feeds=None, uniq=None):
+CRAWLER_FEEDS = {
+    'google-common': 'https://developers.google.com/static/crawling/ipranges/common-crawlers.json',
+    'google-special': 'https://developers.google.com/static/crawling/ipranges/special-crawlers.json',
+    'bing': 'https://www.bing.com/toolbox/bingbot.json',
+    'apple': 'https://search.developer.apple.com/applebot.json',
+    'duckduckgo': 'https://duckduckgo.com/duckduckbot.json',
+    'openai-gptbot': 'https://openai.com/gptbot.json',
+    'openai-search': 'https://openai.com/searchbot.json',
+    'openai-user': 'https://openai.com/chatgpt-user.json',
+    'anthropic': 'https://claude.com/crawling/bots.json',
+    'mistral': 'https://mistral.ai/mistralai-user-ips.json',
+    'commoncrawl': 'https://index.commoncrawl.org/ccbot.json',
+    'ahrefs': 'https://api.ahrefs.com/v3/public/crawler-ip-ranges',
+}
+def parse_crawler_feed(raw):
+    return crawler_parts(v for x in json.loads(raw)['prefixes'] for v in x.values())
+
+def fetch_crawlers():
+    """{source: {fetched, nets}}. Each source stands alone: a failed one keeps
+    its previous addresses."""
+    from concurrent.futures import ThreadPoolExecutor
+    def one(item):
+        name, url = item
+        try:
+            with open_feed(url, 15) as r: raw = r.read(BLOCKLIST_MAX_FEED_BYTES + 1)
+            nets = parse_crawler_feed(raw) if len(raw) <= BLOCKLIST_MAX_FEED_BYTES else []
+            if not nets: raise ValueError('no usable entries')
+            return name, {'fetched': int(time.time()), 'nets': nets}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            print(f'WARNING: crawler list {name} not updated, keeping the previous one: {e}', file=sys.stderr)
+    with ThreadPoolExecutor(6) as pool: return dict(filter(None, pool.map(one, CRAWLER_FEEDS.items())))
+
+def update_blocklist(feeds=None, uniq=None, s=None, crawlers=None):
     if uniq is None: uniq = fetch_blocklist(feeds)
-    uniq = cut_out(uniq, blocklist_exempt())
+    if crawlers:
+        write_private(DIR / CRAWLER_FILE.name, json.dumps({'sources': {**crawler_nets(s or {}), **crawlers}}))
+    uniq = with_permanent(uniq, s) if s is not None else cut_out(uniq, blocklist_exempt())
     err = load_blocklist(uniq)
     if err: raise ValueError('nft blocklist load failed (old list kept): ' + err[:200])
     saved = _load_persisted_set_elements(); saved['blocklist'] = uniq
@@ -2596,6 +2739,18 @@ class CertLoader:
 
 LINK_DEAD = 'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n'
 NO_IPV4 = 'IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
+# Ads crawlers obey only groups that name them. Content-Signal (Cloudflare) and
+# Content-Usage (IETF draft) say the same to AI crawlers.
+ROBOTS_TXT = '''User-agent: *
+Content-Signal: search=no, ai-input=no, ai-train=no
+Content-Usage: train-ai=n, ai-use=n, search=n
+Disallow: /
+
+User-agent: AdsBot-Google
+User-agent: AdsBot-Google-Mobile
+User-agent: Mediapartners-Google
+Disallow: /
+'''
 ALLOW_PAGE = """<!DOCTYPE html>
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>game-share</title>
@@ -2696,7 +2851,10 @@ def run_bot(config_path):
                     self.send_response(200); self.send_header('Content-Length', str(len(data)))
                     self.end_headers(); self.wfile.write(data); return
                 self.send_response(404); self.end_headers(); return
-            if u.path == '/robots.txt': self.reply(200, 'User-agent: *\nDisallow: /\n'); return
+            if u.path == '/robots.txt': self.reply(200, ROBOTS_TXT); return
+            if u.path == '/ai.txt': self.reply(200, 'User-Agent: *\nDisallow: /\n'); return
+            if u.path == '/.well-known/tdmrep.json':
+                self.reply(200, '[{"location": "/", "tdm-reservation": 1}]\n', 'application/json'); return
             # Opening the link only shows a button: chat previews and link
             # scanners fetch URLs too, and would use up the link and get their
             # own address allowed. Do not submit by script, some run those.
@@ -2706,6 +2864,8 @@ def run_bot(config_path):
         def end_headers(self):
             # Nothing here is for search engines, archives or AI crawlers.
             self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai')
+            self.send_header('Content-Usage', 'train-ai=n, ai-use=n, search=n')
+            self.send_header('tdm-reservation', '1')
             super().end_headers()
         def reply(self, code, text, kind='text/plain'):
             data = text.encode()
@@ -3205,6 +3365,7 @@ def main_once():
     sub.add_parser('allows',help='List source-IP allows')
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
+    p=sub.add_parser('block',help='Block an IP or network on all ports for good (without IP: list them)'); p.add_argument('ip',nargs='?'); p.add_argument('--remove',action='store_true',help='Remove it from the permanent list')
     p=sub.add_parser('blocklist-exempt',help='Take an IP off the blocklist for good (without IP: list them)')
     p.add_argument('ip',nargs='?'); p.add_argument('--remove',action='store_true',help='end the exemption, from the next update-blocklist on')
     sub.add_parser('nft-check',help='Show which rule set this host supports (changes nothing)')
@@ -3293,6 +3454,7 @@ def main_once():
                 resolve_target(spec,pre_config)
     # Same for the feeds: a slow download must not block expiry.
     blocklist = fetch_blocklist() if args.cmd=='update-blocklist' else None
+    crawlers = fetch_crawlers() if blocklist and (not DB.exists() or load().get('block_crawlers',True)) else None
     # Confirmations happen before taking the lock: an idle prompt must not
     # block expiry.
     # The confirmed set is snapshotted and re-checked under the lock, so a
@@ -3343,10 +3505,22 @@ def main_once():
             raise RuntimeError('State changed while confirming; nothing was done. Re-run the command.')
         if args.cmd=='list' and args.profile is not None and not any(r.get('profile','')==args.profile for r in s['rules']):
             raise ValueError(f'Unknown profile: {args.profile!r}')
-        if args.cmd=='update-blocklist': print('OK: blocklist %d entries' % update_blocklist(uniq=blocklist)); return
+        if args.cmd=='update-blocklist': print('OK: blocklist %d entries' % update_blocklist(uniq=blocklist,s=s,crawlers=crawlers)); return
         if args.cmd=='unban':
             ip=unban_ip(args.ip); print('OK: unbanned', ip)
-            if blocklisted(ip): print(f'WARNING: {ip} is on the blocklist and stays blocked; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            if blocklisted(ip,s): print(f'WARNING: {ip} is on the blocklist and stays blocked; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            return
+        if args.cmd=='block':
+            if args.ip is not None:
+                done=block_address(args.ip,s,args.remove); print('OK: no longer blocked:' if args.remove else 'OK: blocked for good:',done)
+                if args.remove and '/' not in done and blocklisted(done,s): print(f'WARNING: {done} is still on another list; to lift that: game-share blocklist-exempt {done}',file=sys.stderr)
+                return
+            if args.remove: raise ValueError('Specify an address: block IP --remove')
+            entries={**{ip:'ban' for ip in permanently_banned()},**permanent_list()}
+            for x in sorted(entries,key=ipaddress.IPv4Network): print(f"{x.removesuffix('/32')}  {'3 bans' if entries[x]=='ban' else 'manual'}")
+            if not entries: print('No permanent entries')
+            if s.get('block_crawlers',True): print('Crawlers: '+(', '.join(f"{k} {len(v['nets'])}" for k,v in sorted(crawler_nets(s).items())) or 'none'))
+            else: print('Crawlers: not blocked (block_crawlers is false)')
             return
         if args.cmd=='blocklist-exempt':
             if args.ip is None:
@@ -3639,12 +3813,12 @@ def main_once():
                 raise
         lift_needless_bans(s)
         for ip in global_targets(s) if not stopping else ():
-            if blocklisted(ip): print(f'WARNING: the target {ip} is on the blocklist, nobody can reach it; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            if blocklisted(ip,s): print(f'WARNING: the target {ip} is on the blocklist, nobody can reach it; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
         if new_allow and not pardon_ip(new_allow['ip'],by_admin=not args.link):
             if args.link: print(STILL_BANNED)  # the bot tells the visitor
             print(f'WARNING: {new_allow["ip"]} is still banned; the allow has no effect until "game-share unban {new_allow["ip"]}"'
                   +(' or the ban ends' if args.link else ''),file=sys.stderr)
-        if new_allow and blocklisted(new_allow['ip']):
+        if new_allow and blocklisted(new_allow['ip'],s):
             if args.link: print(STILL_BANNED)
             print(f'WARNING: {new_allow["ip"]} is on the blocklist; the allow has no effect until "game-share blocklist-exempt {new_allow["ip"]}"',file=sys.stderr)
         if unallow_ban:

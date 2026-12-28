@@ -34,6 +34,7 @@ sudo sh install.sh             # bot も使う場合は --bot を付ける
 install -m 755 game-share /usr/local/sbin/game-share
 install -d -m 755 /etc/game-share
 install -m 644 game-presets.json /etc/game-share/game-presets.json
+install -m 644 crawler-ips.json /etc/game-share/crawler-ips.json
 [ -e /etc/game-share/config.json ] || install -m 600 game-share-config.example.json /etc/game-share/config.json
 vi /etc/game-share/config.json
 game-share validate-config
@@ -474,7 +475,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。受け口は `robots.txt` と `X-Robots-Tag` ヘッダで、検索エンジンや AI を含むすべてのクローラーを拒否します（従うかどうかは相手次第です）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
+許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。受け口は `robots.txt` で、検索エンジンや AI を含むすべてのクローラーを拒否します。AI 向けの意思表示（`Content-Signal`、`Content-Usage`、`ai.txt`、`tdmrep.json`）と `X-Robots-Tag` ヘッダも返します。従うかどうかは相手次第なので、著名なクローラーは IP でも拒否します（[永続ブロックリスト](#永続ブロックリスト)）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
 
 - 友人には「ゲームをする端末で、VPN を切って開く」よう伝えてください。
 - URL のドメインは IPv4 専用（A レコードのみ）にしてください。
@@ -686,7 +687,7 @@ BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例�
 
 revoke と unallow の時も、その IP を 1 時間 BAN します。偶然 URL を叩かれた場合の後始末です。Discord でも CLI でも同じです。CLI では `--no-ban` で BAN を省けます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
 
-過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になります。
+過去 BAN された IP は履歴を保持します。3 回目で永久 BAN になり、[永続ブロックリスト](#永続ブロックリスト)に書き込まれます。
 
 BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊べます。それまでの BAN の回数も消えます。
 
@@ -746,6 +747,28 @@ sudo game-share blocklist-exempt 203.0.113.5 --remove   # 取り消す。次の 
 ```
 
 範囲で載っている場合も、指定した 1 つの IP だけを外します。掲載中の IP を `allow` や `unban` すると、このコマンドを案内します。外しても BAN は別に判定します。
+
+### 永続ブロックリスト
+
+管理者が外すまで、全ポートで拒否し続ける IP の一覧です。公開ブラックリストとは別に管理します。
+
+| 種類 | 内容 | 保存先 |
+|---|---|---|
+| 3 回 BAN | 3 回目の BAN で自動登録 | `/var/lib/game-share/permanent-blocklist.json` |
+| 手動 | `block` で登録した IP やネットワーク | 同上 |
+| クローラー | 各社が公式に公開しているクローラーの IP。最初から同梱 | `/etc/game-share/crawler-ips.json`（更新分は `/var/lib/game-share/`） |
+
+```bash
+sudo game-share block                            # 一覧
+sudo game-share block 198.51.100.7               # 登録（198.51.100.0/24 のような範囲も可）
+sudo game-share block 198.51.100.7 --remove      # 外す（3 回 BAN の解除も兼ねる）
+```
+
+手動とクローラーの IP とは、往復とも通信を止めます（Tailscale 経由を除く）。3 回 BAN の IP は BAN と同じ判定で、このホスト自身が始めた通信への応答だけは通します。送信元を詐称されて DNS サーバーが載っても、名前解決を止めないためです。
+
+クローラーの対象は Google、Bing、Apple、DuckDuckGo、OpenAI、Anthropic、Mistral、Common Crawl、Ahrefs です。`update-blocklist` のたびに公式の一覧から更新し、取得できない分は前の一覧を使い続けます。公式の一覧が無いもの（Discord のプレビューなど）や、一覧に載らない IP から来るものは対象外です。
+
+このホストで検索に載せたい Web サイトも公開している場合は、config の `block_crawlers` を `false` にして `sync-config` してください。Cloudflare などのプロキシ経由では、接続元がプロキシの IP になるため効きません。プロキシ側の機能で拒否してください。
 
 FireHOL level1 は採用しません。bogon（私設帯、Tailscale 帯）を含むためです。
 
@@ -974,7 +997,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / lists / matrix / robust / damaged / random（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / permanent / lists / matrix / robust / damaged / random（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 

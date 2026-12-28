@@ -74,6 +74,7 @@ if [ -e "$DEST/usr/local/sbin/game-share" ] && ! cmp -s "$HERE/game-share" "$DES
 fi
 put 755 game-share /usr/local/sbin/game-share
 put 644 game-presets.json /etc/game-share/game-presets.json
+put 644 crawler-ips.json /etc/game-share/crawler-ips.json
 if [ -e "$DEST/etc/game-share/config.json" ]; then echo "config.json kept"
 else put 600 game-share-config.example.json /etc/game-share/config.json; fi
 

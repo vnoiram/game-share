@@ -32,6 +32,7 @@ Discord bot の設定変更コマンドで変えた値は、config へ自動で�
 | `dosban_profile_ports` | 真偽値 | 任意 | `true` | プロファイルのポートを DoS BAN 対象にするか |
 | `dosban_rate_pps` | 整数 | 任意 | `200` | DoS BAN 判定レート（毎秒の新規接続数、burst は 2 倍） |
 | `lan_ban_exempt` | 真偽値 | 任意 | `false` | LAN（ローカル IP）の通信を BAN・blocklist の対象外にするか |
+| `block_crawlers` | 真偽値 | 任意 | `true` | 著名なクローラーの IP を全ポートで拒否するか |
 | `allow_global_targets` | 真偽値 | 任意 | `false` | グローバル IP を転送先に許可するか（CGNAT は別条件、下記参照） |
 
 トップレベルのキーは Discord から変更できません。すべてサーバー側設定です。
@@ -223,6 +224,16 @@ game-share 管理テーブル内の判定にだけ使います。
 
 ```json
 "lan_ban_exempt": true
+```
+
+### `block_crawlers`
+
+`true`（既定）では、著名なクローラーが公式に公開している IP を、全ポートで拒否します。
+`false` にすると、これらの IP は公開 blocklist に載っていても拒否しません。
+変更は `sync-config` で反映します。
+
+```json
+"block_crawlers": true
 ```
 
 ### `dosban_rate_pps`
@@ -442,7 +453,7 @@ config に書くと bot のグループからも読めるため、環境変数�
 
 | 対象 | 反映方法 |
 |---|---|
-| `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`lan_ban_exempt`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
+| `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`lan_ban_exempt`、`block_crawlers`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
 | `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時と 5 分ごとに再読込。bot 再起動不要 |
 | `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
 | `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
