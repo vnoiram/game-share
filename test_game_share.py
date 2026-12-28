@@ -1798,6 +1798,17 @@ class BotHttpTests(unittest.TestCase):
     with urllib.request.urlopen(url,timeout=5) as r: self.assertEqual((r.status,r.headers['Cache-Control']),(200,'no-store')); self.assertNotIn(b'<script',r.read())
    self.assertEqual(calls,[]); self.assertEqual(self.get(url),200); self.assertEqual(self.get(url),403)
   self.run_bot(body)
+ def test_crawlers_are_told_to_stay_away(self):
+  import urllib.request,urllib.error
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); base='/'.join(url.split('/')[:3])
+   with urllib.request.urlopen(base+'/robots.txt',timeout=5) as r:
+    self.assertEqual(r.read(),b'User-agent: *\nDisallow: /\n'); self.assertTrue(r.headers['Content-Type'].startswith('text/plain'))
+   for u in (url,base+'/x'):
+    try: headers=urllib.request.urlopen(u,timeout=5).headers
+    except urllib.error.HTTPError as e: headers=e.headers
+    self.assertEqual(len(headers.get_all('X-Robots-Tag')),1); self.assertIn('noindex',headers['X-Robots-Tag']); self.assertIn('noai',headers['X-Robots-Tag'])
+  self.run_bot(body)
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):

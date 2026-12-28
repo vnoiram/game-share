@@ -2696,12 +2696,17 @@ def run_bot(config_path):
                     self.send_response(200); self.send_header('Content-Length', str(len(data)))
                     self.end_headers(); self.wfile.write(data); return
                 self.send_response(404); self.end_headers(); return
+            if u.path == '/robots.txt': self.reply(200, 'User-agent: *\nDisallow: /\n'); return
             # Opening the link only shows a button: chat previews and link
             # scanners fetch URLs too, and would use up the link and get their
             # own address allowed. Do not submit by script, some run those.
             if self.find_link(u)[1] is None: self.reply(403, LINK_DEAD); return
             if not _valid_ipv4(self.client_ip()): self.reply(400, NO_IPV4); return
             self.reply(200, ALLOW_PAGE, 'text/html')
+        def end_headers(self):
+            # Nothing here is for search engines, archives or AI crawlers.
+            self.send_header('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai')
+            super().end_headers()
         def reply(self, code, text, kind='text/plain'):
             data = text.encode()
             self.send_response(code)
