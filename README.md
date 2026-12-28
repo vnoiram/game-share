@@ -61,6 +61,31 @@ sudo game-share blocklist-exempt 203.0.113.5   # 公開ブラックリストか�
 
 Tailscale で遊ぶ場合は、管理画面でこのホストを友人に Node Sharing し、Grants でゲーム用ポートだけを許可してください。
 
+## 構成例: Cloudflare Tunnel を bot の前段に置く
+
+友人が開く URL のページだけを Cloudflare Tunnel（`cloudflared`）で公開する例です。証明書の用意と、80／443 番の開放が要りません。
+
+```text
+/allow の URL:  友人 → Cloudflare → cloudflared → bot（127.0.0.1:8765）
+ゲーム:         友人 → このホストのグローバル IP（Tunnel は通らない）
+```
+
+1. Cloudflare の管理画面で Tunnel を作り、表示されるコマンドをこのホストで実行します（[公式手順](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)）。
+2. Tunnel に「Published application」を追加します。ホスト名は `games.example.com`、Service URL は `http://127.0.0.1:8765` です。
+3. `config.json` の `discord` を次のようにして、bot を再起動します。
+
+   ```json
+   "public_base_url": "https://games.example.com",
+   "http_bind": "127.0.0.1",
+   "http_port": 8765,
+   "trust_forwarded_for": true,
+   "client_ip_header": "CF-Connecting-IP"
+   ```
+
+4. **IPv6 での受け付けを止めます。** 止めないと、IPv6 で開いた友人を許可できません（[方法と注意](NETWORK.md#cloudflare-を通す場合)）。
+
+友人にゲームの接続先として渡すのは、`games.example.com` ではなくグローバル IP です。設定ファイルで管理する方法などは [BOT.md](BOT.md#cloudflare-tunnelcloudflared) を参照してください。
+
 ## 詳しい説明
 
 | ファイル | 内容 |

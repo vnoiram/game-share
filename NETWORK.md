@@ -22,10 +22,28 @@ BAN されても、ゲームをする端末で新しい URL を開いてボタ�
 転送は IPv4 だけです。IPv6 で URL を開かれると許可できません。友人の側で IPv4 を選ぶのは難しいため、サーバー側で IPv4 専用にします。
 
 - ドメインには A レコードだけを付け、AAAA レコードは付けません。ブラウザは自動的に IPv4 で接続します。
-- Cloudflare のプロキシは、A レコードだけでも IPv6 で受け付けます。Cloudflare 側の IPv6 を無効にするか、プロキシを通さない「DNS のみ」にしてください。
+- Cloudflare のプロキシは、A レコードだけでも IPv6 で受け付けます。下の「Cloudflare を通す場合」を参照してください。
 - ゲームの接続先として友人に渡すのも、IPv4 アドレスか、A レコードだけのドメインにします。
 
 IPv6 が有効な回線でも、IPv4 も使えれば問題ありません。
+
+### Cloudflare を通す場合
+
+Cloudflare のプロキシや Tunnel は、既定で IPv6 でも受け付けます。IPv6 が有効な回線の友人は IPv6 で開くことが多く、その場合は許可できません。次のどちらかにしてください。
+
+- **プロキシだけの場合**: 「DNS のみ」にします。Tunnel ではこの方法は使えません。
+- **Tunnel の場合**: ドメインの IPv6 Compatibility をオフにします。ドメイン全体に効くので、他のサイトにも影響します。
+
+[公式資料](https://developers.cloudflare.com/network/ipv6-compatibility/)では、オフにできるのは Enterprise プランだけです。他のプランでも API なら変更できたという報告がありますが、公式には保証されていません。使う前に確認してください。
+
+```sh
+# CF_API_TOKEN は、対象ドメインの Zone Settings の編集権限を持つトークン
+curl -X PATCH "https://api.cloudflare.com/client/v4/zones/<Zone ID>/settings/ipv6" \
+  -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" --data '{"value":"off"}'
+dig +short AAAA games.example.com    # 何も出なければ成功（反映に時間がかかることがあります）
+```
+
+オフにできない場合は、Tunnel を使わず、A レコードだけのドメインで bot を直接公開してください（[HTTPS の設定](BOT.md#lets-encrypt)）。Pseudo IPv4 は代わりになりません。実在しない IPv4 に置き換わるだけで、友人の IP は分からないためです。
 
 ## 友人の回線が IPoE の場合
 

@@ -272,3 +272,39 @@ sudo certbot renew --dry-run
 ただしオリジンへ直接到達できると、ヘッダ詐称が可能になります。
 
 オリジンはプロキシの IP レンジに制限してください。またはトンネルや Authenticated Origin Pulls で迂回を塞いでください。
+
+### Cloudflare Tunnel（cloudflared）
+
+基本の手順は [README.md](README.md#構成例-cloudflare-tunnel-を-bot-の前段に置く) にあります。`cloudflared` は bot と同じホストで動かしてください。
+
+- `cloudflared` からは外へ接続するだけなので、受信ポートの開放は不要です。外向きを制限している場合は、7844 番の TCP と UDP を許可します（[公式の一覧](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)）。
+- BAN 中の友人もページを開けるので、対象の BAN なら自分で解除できます（[BAN](PROTECTION.md#ban)）。
+- 発行済みの URL が無い間は受け口が閉じているため、開くと 502 になります。異常ではありません。
+
+管理画面の代わりに、設定ファイルでも管理できます。`path` で公開するパスを絞ると、それ以外は `cloudflared` が 404 を返し、bot には届きません。
+
+```yaml
+# /etc/cloudflared/config.yml
+tunnel: <Tunnel の UUID>
+credentials-file: /etc/cloudflared/<Tunnel の UUID>.json
+ingress:
+  - hostname: games.example.com
+    path: ^/[0-9a-f]{32}/allow/
+    service: http://127.0.0.1:8765
+  - service: http_status:404
+```
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create game-share      # UUID と認証情報ファイルの場所が表示される
+sudo install -d -m 755 /etc/cloudflared
+sudo install -m 600 ~/.cloudflared/<Tunnel の UUID>.json /etc/cloudflared/
+sudo vi /etc/cloudflared/config.yml       # 上の内容
+cloudflared tunnel route dns game-share games.example.com
+sudo cloudflared --config /etc/cloudflared/config.yml tunnel ingress validate
+sudo cloudflared --config /etc/cloudflared/config.yml service install
+```
+
+`cloudflared` と bot の間に nginx などを挟む場合も、`client_ip_header` は `CF-Connecting-IP` のままにします。nginx の `$remote_addr` は `cloudflared` のアドレスになるので、`X-Real-IP` には使えません。
+
+公式資料: [インストール](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)、[CLI での作成](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)、[設定ファイル](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/configuration-file/)、[サービス化](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/as-a-service/linux/)、[CF-Connecting-IP](https://developers.cloudflare.com/fundamentals/reference/http-headers/)
