@@ -577,17 +577,53 @@ bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secre
 
 ### Let's Encrypt
 
-certbot の webroot モードと組み合わせます。
+HTTPS をリバースプロキシやトンネルに任せる場合、この節は不要です。bot が直接 HTTPS で待ち受ける場合だけ、次のどちらかで取得します。いずれも bot の受け口を使わないので、受け口が閉じている間も自動で更新できます。
 
-`discord.acme_challenge_dir` を設定すると、`/.well-known/acme-challenge/` を配信します。
+| 方式 | 外から届く必要があるポート | 向いている場合 |
+|---|---|---|
+| DNS-01 | なし | DNS 事業者の API を certbot のプラグインなどで操作できる |
+| HTTP-01（standalone） | 80 | DNS を自動で操作できない |
+
+確認に使うポートは 80 に固定で、変更できません。取得した証明書は、どのポートの HTTPS でも使えます（例: `https://games.example.com:8765`）。
+
+DNS-01 の例です。プラグイン名と認証情報の書き方は、DNS 事業者ごとに違います。
 
 ```sh
-certbot certonly --webroot -w <dir> -d games.example.com
+certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/dns.ini -d games.example.com
 ```
 
-bot は非 root なので、`/etc/letsencrypt` の秘密鍵を直接は読めません。certbot の deploy hook で `fullchain.pem` と `privkey.pem` を bot だけが読める場所へコピーし、`tls_cert` と `tls_key` に指定してください。1024 未満のポートでも待ち受けられません。どちらもリバースプロキシを使えば不要です。
+DNS-01 では更新のたびに TXT レコードの値が変わります。手作業（`--manual`）では自動更新できないので、API で書き換えられない場合は standalone を使ってください。
 
-証明書の更新後は、bot を再起動して新しい証明書を読み直してください。
+standalone では、certbot が確認の間だけ自分で待ち受けます。ルーターで外の 80 をこのホストの 8080 へ転送する例です。ホストの 80 に直接届く場合は `--http-01-port` を外してください。
+
+```sh
+certbot certonly --standalone --http-01-port 8080 -d games.example.com
+```
+
+確認元の IP は決まっていないので、80 への転送は送信元を絞らず、常に有効にしておきます。更新時以外は待ち受けるものがありません。ホスト側の FW を使っている場合は、そのポートも許可してください。公開側の IPv6 は game-share が閉じるため、ドメインに AAAA レコードは付けません。
+
+bot は非 root なので、`/etc/letsencrypt` の秘密鍵を直接は読めません。次の内容を `/etc/letsencrypt/renewal-hooks/deploy/game-share` に置き、`chmod 755` してください。更新のたびに bot が読める場所へコピーします。
+
+```sh
+#!/bin/sh
+set -eu
+[ "${RENEWED_LINEAGE##*/}" = games.example.com ] || exit 0
+d=/etc/game-share/tls
+install -d -o root -g game-share-bot -m 750 "$d"
+install -o root -g game-share-bot -m 640 "$RENEWED_LINEAGE/privkey.pem" "$d/privkey.pem"
+install -o root -g game-share-bot -m 640 "$RENEWED_LINEAGE/fullchain.pem" "$d/fullchain.pem"
+```
+
+初回は手動で一度実行し、`tls_cert` に `/etc/game-share/tls/fullchain.pem`、`tls_key` に `/etc/game-share/tls/privkey.pem` を指定して bot を再起動します。
+
+```sh
+sudo env RENEWED_LINEAGE=/etc/letsencrypt/live/games.example.com /etc/letsencrypt/renewal-hooks/deploy/game-share
+sudo certbot renew --dry-run
+```
+
+以後の更新では bot の再起動は不要です。新しい証明書は次の接続から使います。読めない場合や、証明書と鍵が合わない場合は、前の証明書を使い続けて警告を出します。
+
+`discord.acme_challenge_dir` は、certbot の webroot モード用に `/.well-known/acme-challenge/` を配信する設定です。配信するのは受け口が開いている間だけで、`tls_cert` を設定すると HTTPS になり確認に使えないため、自動更新には向きません。使う場合は `-w <dir>` に対して `<dir>/.well-known/acme-challenge` を指定します。
 
 ### Cloudflare 等のプロキシ経由
 

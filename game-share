@@ -2557,6 +2557,40 @@ def bot_helper(config_path, raw):
     raise ValueError('bot-helper: unknown operation')
 
 
+class CertLoader:
+    """TLS context that follows the certificate files. A renewed pair is used
+    from the next connection on; while the files are missing, unreadable or do
+    not match yet (halfway through a copy), the previous pair stays in use."""
+    def __init__(self, cert, key):
+        self.paths = (cert, key)
+        self.seen = self.stamp()
+        try: self.context = self.load()
+        except (OSError, ValueError) as e:
+            raise ValueError(f'cannot load discord.tls_cert / tls_key: {e}') from None
+
+    def stamp(self):
+        out = []
+        for p in self.paths:
+            try: st = os.stat(p); out.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            except OSError: out.append(None)
+        return out
+
+    def load(self):
+        import ssl
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*self.paths)
+        return ctx
+
+    def current(self):
+        stamp = self.stamp()  # before loading: a change during it is seen next time
+        if stamp != self.seen:
+            self.seen = stamp
+            try: self.context = self.load()
+            except (OSError, ValueError) as e:
+                print(f'WARNING: renewed certificate not usable, keeping the previous one: {e}', file=sys.stderr)
+        return self.context
+
+
 def run_bot(config_path):
     """Discord bot: /allow issues a one-time URL; opening it records the
     visitor's global IP and allows it to the profile via `allow`.
@@ -2737,13 +2771,18 @@ def run_bot(config_path):
             raise ValueError('trust_forwarded_for with a non-loopback http_bind '
                              'allows IP spoofing; bind loopback behind a proxy '
                              'or disable trust_forwarded_for')
-        srv = ThreadingHTTPServer((bind, cfg.get('http_port', 8765)), Handler)
-        if cfg.get('tls_cert') and cfg.get('tls_key'):
-            import ssl
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(cfg['tls_cert'], cfg['tls_key'])
-            srv.socket = ctx.wrap_socket(srv.socket, server_side=True,
-                                         do_handshake_on_connect=False)  # handshake in the handler thread, not accept()
+        # Before binding: a bad certificate must not leave the port taken.
+        certs = CertLoader(cfg['tls_cert'], cfg['tls_key']) if cfg.get('tls_cert') and cfg.get('tls_key') else None
+        class Server(ThreadingHTTPServer):
+            def get_request(self):
+                conn, addr = super().get_request()
+                if certs is None: return conn, addr
+                try:
+                    return certs.current().wrap_socket(
+                        conn, server_side=True,
+                        do_handshake_on_connect=False), addr  # handshake in the handler thread, not here
+                except BaseException: conn.close(); raise
+        srv = Server((bind, cfg.get('http_port', 8765)), Handler)
         server_holder['server'] = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         def reaper():
@@ -2808,7 +2847,10 @@ def run_bot(config_path):
                 f'試行回数制限中です（{window}秒に{limit}回まで）', ephemeral=True); return
         seg, tok = issue_token(tokens, str(interaction.user.id), chosen,
                                clamp_token_ttl(cfg.get('token_ttl', 300)))
-        ensure_server()
+        try: ensure_server()
+        except (OSError, ValueError) as e:
+            print(f'WARNING: web endpoint not started: {e}', file=sys.stderr)
+            await interaction.response.send_message('URLの受け口を開始できませんでした。管理者に連絡してください', ephemeral=True); return
         record_last_profile(last_profiles, str(interaction.user.id), chosen)
         save_tokens()
         url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
@@ -2993,8 +3035,12 @@ def run_bot(config_path):
     async def on_ready():
         import asyncio
         loop_holder['loop'] = asyncio.get_running_loop()
-        if cfg.get('webhook_secret') or any(t['expires'] > int(time.time()) for t in tokens.values()):
-            ensure_server()
+        def reopen_server():
+            # A bad certificate must not stop the renewals; tried again every round.
+            if cfg.get('webhook_secret') or any(t['expires'] > int(time.time()) for t in list(tokens.values())):
+                try: ensure_server()
+                except (OSError, ValueError) as e: print(f'WARNING: web endpoint not started: {e}', file=sys.stderr)
+        reopen_server()
         prev_counters = {}
         if loop_holder.get('ticker'): return
         async def tick():
@@ -3054,6 +3100,7 @@ def run_bot(config_path):
                 except Exception as e:  # one bad round must not end all renewals
                     print(f'WARNING: renewal round failed: {e}', file=sys.stderr)
                 await asyncio.sleep(300)
+                reopen_server()
         loop_holder['ticker'] = asyncio.create_task(ticker())  # keep a reference
     token = os.environ.get('DISCORD_TOKEN') or cfg.get('token')
     if not token: raise ValueError('DISCORD_TOKEN env or config discord.token is required')

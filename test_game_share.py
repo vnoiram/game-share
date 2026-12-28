@@ -1,4 +1,4 @@
-import unittest, importlib.machinery, importlib.util, argparse, copy, tempfile, sys, io, json, subprocess, time
+import unittest, importlib.machinery, importlib.util, argparse, copy, tempfile, sys, io, json, shutil, subprocess, time
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -1711,6 +1711,53 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual(self.get(url,'1.1.1.1'),429)
    self.assertEqual(self.get(url,'8.8.8.8'),200)
   self.run_bot(body,trust_forwarded_for=True)
+ @staticmethod
+ def make_cert(d,name):
+  subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','2','-subj','/CN='+name,
+   '-keyout',str(d/(name+'.key')),'-out',str(d/(name+'.pem'))],check=True,capture_output=True)
+  return (d/(name+'.pem')).read_bytes(),(d/(name+'.key')).read_bytes()
+ @staticmethod
+ def served(cfg):
+  import socket,ssl
+  port=json.loads(cfg.read_text())['discord']['http_port']
+  ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+  with socket.create_connection(('127.0.0.1',port),5) as c, ctx.wrap_socket(c) as t:
+   return ssl.DER_cert_to_PEM_cert(t.getpeercert(True)).encode()
+ @unittest.skipUnless(shutil.which('openssl'),'openssl not installed')
+ def test_renewed_certificate_is_used_without_restart(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp=Path(tmp); (ac,ak),(bc,bk)=self.make_cert(tmp,'a'),self.make_cert(tmp,'b')
+   cert,key=tmp/'live.pem',tmp/'live.key'; cert.write_bytes(ac); key.write_bytes(ak)
+   def body(invoke,calls,cfg):
+    invoke('allow',profile='MC'); self.assertEqual(self.served(cfg),ac)
+    err=io.StringIO()
+    with patch.object(sys,'stderr',err):
+     key.write_bytes(bk); self.assertEqual(self.served(cfg),ac)   # copied halfway
+     self.assertEqual(self.served(cfg),ac)
+     self.assertEqual(err.getvalue().count('keeping the previous one'),1)
+     cert.write_bytes(bc); self.assertEqual(self.served(cfg),bc)
+     cert.unlink(); self.assertEqual(self.served(cfg),bc)
+     cert.write_bytes(bc); self.assertEqual(self.served(cfg),bc)
+   self.run_bot(body,tls_cert=str(cert),tls_key=str(key))
+ @unittest.skipUnless(shutil.which('openssl'),'openssl not installed')
+ def test_bad_certificate_does_not_keep_the_port(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp=Path(tmp); c,k=self.make_cert(tmp,'a'); cert=tmp/'live.pem'
+   def body(invoke,calls,cfg):
+    with patch.object(sys,'stderr',io.StringIO()) as err:
+     self.assertIn('開始できません',invoke('allow',profile='MC')); self.assertIn('tls_cert',err.getvalue())
+    cert.write_bytes(c)
+    self.assertIn('https://',invoke('allow',profile='MC')); self.assertEqual(self.served(cfg),c)
+   self.run_bot(body,tls_cert=str(cert),tls_key=str(tmp/'a.key'),public_base_url='https://games.example.com')
+ def test_bad_certificate_at_startup_does_not_stop_renewals(self):
+  import asyncio
+  def body(invoke,calls,cfg):
+   on_ready=next(c.args[0] for c in sys.modules['discord'].Client().event.call_args_list if c.args[0].__name__=='on_ready')
+   async def start():
+    await on_ready(); await asyncio.sleep(0.5)
+   with patch.object(sys,'stderr',io.StringIO()) as err: asyncio.run(start())
+   self.assertIn('web endpoint not started',err.getvalue()); self.assertIn('sync-bans',[c['op'] for c in calls])
+  self.run_bot(body,webhook_secret='s'*16,tls_cert='/nonexistent.pem',tls_key='/nonexistent.key')
  def test_show_hides_secrets_and_removed_admin_is_revoked(self):
   def body(invoke,calls,cfg):
    shown=invoke('show'); self.assertNotIn('s'*16,shown); self.assertNotIn('"token"',shown)

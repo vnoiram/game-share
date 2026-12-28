@@ -312,10 +312,14 @@ Cloudflare 経由なら `"CF-Connecting-IP"` を指定してください。
 `trust_forwarded_for: true` のまま非ループバックに bind すると、起動時にエラーになります。
 
 `tls_cert` と `tls_key` の両方を設定すると、受け口が HTTPS で直接待ち受けます。
-片方だけでは有効になりません。証明書の更新後は bot の再起動が必要です。
+片方だけでは有効になりません。ファイルが更新されると、次の接続から新しい証明書を使います。
+読めない場合や、証明書と鍵が合わない場合は、前の証明書を使い続けて警告を出します。
+Let's Encrypt の自動更新の手順は README の「Let's Encrypt」を参照してください。
 
 `acme_challenge_dir` を設定すると、`/.well-known/acme-challenge/` を配信します。
 certbot の webroot モードと組み合わせるための設定です。
+`-w <dir>` に対して `<dir>/.well-known/acme-challenge` を指定します。
+配信するのは受け口が開いている間だけで、`tls_cert` を設定すると確認に使えません。自動更新には向かないので、DNS-01 か standalone を使ってください。
 
 受け口は通常、発行済みトークンがある間だけ待ち受けます。
 `webhook_secret` を設定した場合は常駐します。
