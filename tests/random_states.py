@@ -218,7 +218,7 @@ class Run:
             if (ip in m.listed) == (op == 'list') or not m.reserved: return False
             r_ = self.pi('nft', 'add' if op == 'list' else 'delete', 'element', 'ip', 'game_share_managed', 'blocklist', '{ 203.0.113.9, %s }' % ip if op == 'list' else '{ %s }' % ip)
             if r_.returncode: self.fail('blocklist: ' + r_.stderr)
-            self.log.append(f'{op} {ip}'); (m.listed.add if op == 'list' and ip not in m.exempt else m.listed.discard)(ip)
+            self.log.append(f'{op} {ip}'); (m.listed.add if op == 'list' and ip not in m.exempt and ip != LANCLIENT else m.listed.discard)(ip)
             self.gs('apply')  # saves the set, as update-blocklist does
         elif op == 'mode':
             old, m.mode, oldfree, m.lanfree = m.mode, r.choice(['both', 'both', 'public', 'tailscale']), m.lanfree, r.random() < .5; self.config()

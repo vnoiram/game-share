@@ -805,6 +805,16 @@ class StateTransitionTests(unittest.TestCase):
    g.flush_moved(before,s); run.assert_not_called()
    s['rules'][0]['target']='192.168.1.101'; g.flush_moved(before,s)
   self.assertEqual(run.call_args[0][0],['conntrack','-D','-p','udp','--dport','7777'])
+  with patch.object(g,'cmd_path',return_value='conntrack'),patch.object(g.subprocess,'run') as run:
+   g.flush_moved({},s); self.assertEqual(run.call_count,1)                      # newly opened
+   g.flush_moved(g.public_targets(s),s,True); self.assertEqual(run.call_count,2)  # table was missing
+ def test_flush_spares_a_port_another_allow_still_opens(self):
+  s=self.base(int(time.time())+3600); s['next_id']=3
+  s['rules'].append({**s['rules'][0],'id':2,'profile':'other','enabled':False})
+  gone={'profile':'other','ip':'8.8.8.8','expires':1}
+  with patch.object(g,'cmd_path',return_value='conntrack'),patch.object(g.subprocess,'run') as run:
+   g.flush_conntrack(s,removed_allows=[gone]); run.assert_not_called()
+   s['allows']=[]; g.flush_conntrack(s,removed_allows=[gone]); self.assertEqual(run.call_count,1)
  def test_flush_skips_enabled_ports(self):
   s=self.base(int(time.time())+3600); calls=[]
   orig=g.subprocess.run
@@ -860,10 +870,10 @@ class LeakFixTests(unittest.TestCase):
     def test_ignore_ips_excluded_from_ban_rules(self):
         s=self.state(); s['ignore_ips']=['1.2.3.4']
         r=g.render(s,'100.100.10.20')
-        self.assertIn('169.254.0.0/16, 1.2.3.4 }',r)
+        self.assertIn('127.0.0.0/8, 1.2.3.4 }',r)
         self.assertIn('meter dosban_',r)
     def test_flush_removed_allow(self):
-        s=self.state()
+        s=self.state(); s['allows']=[]
         with patch.object(g,'cmd_path',return_value='/usr/sbin/conntrack'), patch.object(g.subprocess,'run') as run:
             g.flush_conntrack(s,removed_allows=[{'profile':'MC','ip':'8.8.8.8','expires':1}])
             calls=[c[0][0] for c in run.call_args_list]
@@ -1339,6 +1349,25 @@ class ProfileRemovalTests(unittest.TestCase):
   c=self.chain(g.render(self.state(),'100.100.10.20'),'ip','input')
   order=[next(i for i,l in enumerate(c) if x in l) for x in ('@blocklist','ct direction reply counter accept','@ban','tcp dport 25565')]
   self.assertEqual(order,sorted(order))
+ def test_damaged_saved_sets_keep_what_is_usable(self):
+  import tempfile
+  with tempfile.TemporaryDirectory() as d,patch.object(g,'DIR',Path(d)):
+   ok={'ip':'8.8.8.8','expires_at':None}
+   (Path(d)/'ban-elements.json').write_text(json.dumps({'ban':[ok,5,None,['x'],{'ip':'bad'},{'ip':None},{'elem':None},{'ip':'8.8.4.4','expires_at':'soon'}],
+     'blocklist':['5.5.5.0/24','5.5.6.0-5.5.7.1','x','1.2.3','1.2.3.4/33','999.1.1.1',{'prefix':5},7]}))
+   got=g._load_persisted_set_elements(); self.assertEqual(got,{'ban':[ok],'blocklist':['5.5.5.0/24','5.5.6.0-5.5.7.1']})
+   (Path(d)/'ban-history.json').write_text('{"history":{"8.8.8.8":3,"1.1.1.1":"x","bad":4,"1.0.0.1":NaN},"seen":{"8.8.8.8":null,"1.1.1.1":[1]},"manual":{"8.8.8.8":{"count":1,"until":2},"1.1.1.1":{"until":"x"}}}')
+   self.assertEqual(g.load_ban_state(),{'history':{'8.8.8.8':3},'seen':{'8.8.8.8':None},'manual':{'8.8.8.8':{'count':1,'until':2}}})
+ def test_global_target_and_loopback_are_never_banned(self):
+  s=self.state(); s['allow_global_targets']=True; rev=g.fingerprint(s,'100.100.10.20'); s['rules'][0]['target']='8.8.4.4'; s['rules'][0]['enabled']=False
+  for l in g.render(s,'100.100.10.20').splitlines():
+   if 'add @ban' in l: self.assertIn('127.0.0.0/8, 8.8.4.4 }',l)
+   if ('@ban counter' in l or '@blocklist counter' in l) and 'ifname != "' not in l: self.assertIn('iifname != { "tailscale0", "lo" }',l)
+ def test_ban_of_ignored_address_is_lifted(self):
+  with patch.object(g,'_load_persisted_set_elements',return_value={'ban':[{'ip':'8.8.8.8','expires_at':None},{'ip':'1.1.1.1','expires_at':None}]}),\
+       patch.object(g,'load_ban_state',return_value={'history':{},'seen':{},'manual':{}}),patch.object(g,'unban_ip') as un:
+   s=self.state(); g.lift_needless_bans(s); un.assert_not_called()
+   s['ignore_ips']=['8.8.8.8','9.9.9.9']; g.lift_needless_bans(s); un.assert_called_once_with('8.8.8.8')
  def test_cut_out(self):
   self.assertEqual(g.cut_out(['8.8.8.0/24','9.9.9.9','1.1.1.0-1.1.2.5'],['8.8.8.8','9.9.9.9','1.1.1.0','1.1.2.5','8.8.8.255']),
                    ['8.8.8.0-8.8.8.7','8.8.8.9-8.8.8.254','1.1.1.1-1.1.2.4'])
@@ -1384,7 +1413,7 @@ class ProfileRemovalTests(unittest.TestCase):
  def test_lan_is_never_banned(self):
   s=self.state(); s['ignore_ips']=['192.168.1.5','8.8.4.4']
   for l in g.render(s,'100.100.10.20').splitlines():
-   if 'add @ban' in l: self.assertIn('ip saddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 8.8.4.4 }',l)
+   if 'add @ban' in l: self.assertIn('ip saddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 0.0.0.0/8, 127.0.0.0/8, 8.8.4.4 }',l)
   with patch.object(g,'_load_persisted_set_elements',return_value={}),patch.object(g,'nft_script',return_value='') as nft:
    g.restore_set_elements({'ban':[{'ip':'192.168.1.5','expires_at':None},{'elem':{'val':'10.0.0.9','timeout':9}},{'ip':'8.8.8.8','expires_at':None}]})
   self.assertEqual(nft.call_args[0][0].count('8.8.8.8'),1); self.assertNotIn('192.168',nft.call_args[0][0]); self.assertNotIn('10.0.0.9',nft.call_args[0][0])

@@ -256,7 +256,7 @@ TTL 付きで ON のルールに再度 `on` しても、期限は消えません
 
 期限切れ時に nft テーブルが手動削除されていても、遮断用ガードテーブルを再設置します。古い DNAT conntrack の復帰を防ぐためです。
 
-Tailscale が停止していても、最後に使った Tailscale IP で `off`、`del`、`suspend`、期限切れ停止が行えます。
+Tailscale が停止していても、最後に使った Tailscale IP で `off`、`del`、`suspend`、期限切れ停止が行えます。`mode` が `both`／`public` なら `allow` と `apply` もできます。Tailscale IP が変わった場合は、次の `expire` か `sync-bans` で自動的に追従します。
 
 ## 予約ポートの解放
 
@@ -629,7 +629,7 @@ OFF や期限切れ時は conntrack エントリも削除します。`conntrack`
 - allow が有効なゲームポートへの同時接続が 50 を超えた
 - `unallow`、`revoke`
 
-前の 2 つ（自動 BAN）は、LAN（プライベート IP）と `ignore_ips` には行いません。
+前の 2 つ（自動 BAN）は、LAN（プライベート IP）、ループバック、`ignore_ips`、転送先に登録したグローバル IP には行いません。このホスト内の通信（ループバック）は、BAN と blocklist の対象外です。
 
 BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例外は、このホスト自身が始めた通信への応答だけです。送信元を詐称されて DNS サーバーなどが BAN されても、名前解決は止まりません（blocklist の IP からの応答は drop します）。
 
@@ -648,7 +648,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 
 解除されなかった場合は、URL を開いた画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
 
-`discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
+`discord.ignore_ips` の IP は BAN されません。既に BAN 中の場合は、`sync-config` で解除されます。fail2ban の ignoreip 相当です。
 
 BAN と blocklist の判定は forward フックでも、allow の有無によらず往路と復路の両方で行います。既存接続も切れ、ゲームサーバーから相手への送信も止まります。CrowdSec 相当です。
 
@@ -897,6 +897,7 @@ stateDiagram-v2
     SYNCED --> SYNCED: 通常の変更
     SYNCED --> NOTABLE: 再起動・テーブルの手動削除
     SYNCED --> MISMATCH: 改変・適用失敗・Tailscale IP の変更・版の更新
+    MISMATCH --> SYNCED: Tailscale IP の変更だけなら、次の expire・sync-bans などで自動
     MISMATCH --> SYNCED: apply・suspend・allow・unallow・期限到来時の expire
     MISMATCH --> SYNCED: off・del・unreserve（全ルールが OFF になる場合のみ）
     MISMATCH --> MISMATCH: on・switch・add などは拒否
@@ -922,7 +923,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / lists / random（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / lists / matrix / robust / damaged / random（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 

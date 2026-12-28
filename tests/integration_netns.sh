@@ -3,7 +3,8 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict|compat|paths|lists|random runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict|compat|paths|lists|matrix|robust|damaged|
+# random runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -94,7 +95,7 @@ if (work / 'old_nft').exists():  # stand-in for a kernel/nft without dynset dele
 g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
 real = g.cmd_path
 g.self_command = lambda: [sys.executable, '-I', __file__, gs_path, str(work)]
-g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') else real(n)
+g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') or (work / 'bin' / n).exists() else real(n)
 g.init_system = lambda: 'systemd'  # the systemctl stub above stands in for the timer
 try:
     sys.exit(g.main())
@@ -696,6 +697,266 @@ expect "listed as exempt" "$(gs blocklist-exempt)" "9.9.9.10"
 run_ok "end the exemption" gs blocklist-exempt 9.9.9.10 --remove
 inp nft flush set ip game_share_managed blocklist; echo '{}' > "$WORK/state/ban-elements.json"
 gs unallow lan --no-ban >/dev/null 2>&1
+fi
+
+if want robust; then
+fresh
+echo "== nothing outside may break the core paths"
+# conntrack -D [-s ip] [-p proto] [--dport n], over netlink: the tool may be missing here
+cat > "$WORK/bin/conntrack" <<'EOF'
+#!/usr/bin/python3 -I
+import socket,struct,sys
+a=sys.argv[1:]; o=dict(zip(a[1::2],a[2::2]))
+s=socket.socket(16,socket.SOCK_RAW,12); s.bind((0,0))
+def attrs(b):
+    d={}
+    while len(b)>=4:
+        l,t=struct.unpack('HH',b[:4])
+        if l<4: break
+        d[t&0x3fff]=b[4:l]; b=b[(l+3)&~3:]
+    return d
+def msg(t,f,p): 
+    b=struct.pack('BBH',2,0,0)+p; return struct.pack('IHHII',16+len(b),t,f,1,0)+b
+s.send(msg(0x101,0x301,b'')); es=[];end=False
+while not end:
+    b=s.recv(1<<20)
+    while b:
+        l,t,_,_,_=struct.unpack('IHHII',b[:16])
+        if t in(2,3): end=True;break
+        es.append(b[20:l]); b=b[(l+3)&~3:]
+n=0
+for e in es:
+    d=attrs(e); raw=d[1]; tp=attrs(raw); ipt=attrs(tp[1]); pr=attrs(tp[2])
+    if 1 not in ipt: continue
+    src=socket.inet_ntoa(ipt[1]); dst=socket.inet_ntoa(ipt[2]); proto={6:'tcp',17:'udp'}.get(pr[1][0])
+    sp=struct.unpack('!H',pr[2])[0] if 2 in pr else 0; dp=struct.unpack('!H',pr[3])[0] if 3 in pr else 0
+    if ('-s' in o and o['-s']!=src) or ('-p' in o and o['-p']!=proto) or ('--dport' in o and int(o['--dport'])!=dp) or ('--sport' in o and int(o['--sport'])!=sp): continue
+    s.send(msg(0x102,5,struct.pack('HH',len(raw)+4,0x8001)+raw)); s.recv(65536); n+=1
+sys.exit(0 if n else 1)
+EOF
+chmod 755 "$WORK/bin/conntrack"
+# forge.py SOURCE PORT COUNT: SYNs from the internet with a forged source
+cat > "$WORK/forge.py" <<'EOF'
+import socket,struct,sys,time
+src,dst,port,n=sys.argv[1],'9.9.9.1',int(sys.argv[2]),int(sys.argv[3])
+def ck(b):
+    t=sum(struct.unpack('!%dH'%(len(b)//2),b)); t=(t>>16)+(t&0xffff); t+=t>>16; return ~t&0xffff
+# IP_HDRINCL replaces a zero source, so go through the TUN with AF_PACKET
+p=socket.socket(socket.AF_PACKET,socket.SOCK_DGRAM,0x0008); 
+for i in range(n):
+    sp=10000+i
+    ps=socket.inet_aton(src)+socket.inet_aton(dst)+struct.pack('!BBH',0,6,20)
+    t=struct.pack('!HHIIBBHHH',sp,port,1,0,0x50,2,1000,0,0); t=t[:16]+struct.pack('!H',ck(ps+t))+t[18:]
+    h=struct.pack('!BBHHHBBH4s4s',0x45,0,40,i,0,64,6,0,socket.inet_aton(src),socket.inet_aton(dst)); h=h[:10]+struct.pack('!H',ck(h))+h[12:]
+    p.sendto(h+t,('inet0',0x0800))
+    if i%100==0: time.sleep(.005)
+time.sleep(.3)
+EOF
+# keep.py SOURCE HOST PORT SECONDS: one socket that keeps trying; prints the last state
+cat > "$WORK/keep.py" <<'EOF'
+import socket,sys,time
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((sys.argv[1],0)); s.settimeout(.1); r='-'; end=time.time()+float(sys.argv[4])
+while time.time()<end:
+    try: s.sendto(b'x',(sys.argv[2],int(sys.argv[3]))); r=s.recv(99).decode().split(':')[0]
+    except OSError: r='-'
+    time.sleep(.05)
+print(r)
+EOF
+# tick.py serve|get ...: a TCP server that alone sends, 30 lines in 3 s
+cat > "$WORK/tick.py" <<'EOF'
+import os,socket,sys,time
+if sys.argv[1]=='serve':
+    s=socket.socket(); s.setsockopt(1,2,1); s.bind((sys.argv[2],int(sys.argv[3]))); s.listen(9)
+    while 1:
+        c,_=s.accept()
+        if os.fork()==0:
+            for i in range(30): c.sendall(b'%d\n'%i); time.sleep(.1)
+            os._exit(0)
+        c.close()
+s=socket.create_connection((sys.argv[3],int(sys.argv[4])),2,(sys.argv[2],int(sys.argv[5]))); s.settimeout(2); b=b''
+try:
+    while d:=s.recv(99): b+=d
+except OSError: pass
+print(len(b.split()))
+EOF
+net() { nsx=$1; shift; ip netns exec "$nsx" python3 -I "$@"; }
+local_() { inp python3 -I "$WORK/net.py" probe udp "$1" 5353; }
+banset() { inp nft list set ip game_share_managed ban | tr -d '\n\t'; }
+ip -n "$P" link set lo up; ip -n "$W" addr add 9.9.9.50/24 dev inet0
+spawn "$P" serve udp 5353 loc; spawn "$L" push 3000 "$LANIP"; spawn "$W" push 3000 9.9.9.50
+net "$L" "$WORK/tick.py" serve "$LANIP" 2998 & PIDS="$PIDS $!"
+net "$W" "$WORK/tick.py" serve 9.9.9.12 2998 & PIDS="$PIDS $!"
+
+# A client that is already trying before the port exists (own conntrack user, so entries form)
+inp nft -f - <<N
+table ip other { chain i { type filter hook input priority 0; ct state established accept; }; }
+N
+net "$W" "$WORK/keep.py" 9.9.9.10 9.9.9.1 30000 6 > "$WORK/k1" & k1=$!
+net "$F" "$WORK/keep.py" 100.64.0.2 $TS4 30000 6 > "$WORK/k2" & k2=$!
+sleep 1
+echo '{"mode":"both","allow_global_targets":true}' > "$WORK/etc/config.json"
+run_ok "register" gs add udp 30000 "$LANIP" 3000 --profile lan
+run_ok "allow" gs allow lan 9.9.9.10 --ttl 1h
+wait $k1; wait $k2
+expect "a client that was trying before gets in (internet)" "$(cat "$WORK/k1")" "p"
+expect "a client that was trying before gets in (Tailscale)" "$(cat "$WORK/k2")" "p"
+
+for src in 127.0.0.1 0.0.0.0 9.9.9.1 $TS4; do net "$W" "$WORK/forge.py" $src 22 900; done
+expect "a forged flood does not ban loopback" "$(banset)" "*elements*"
+case "$(banset)" in *127.0.0.1*|*0.0.0.0*) ng "loopback in the set" "$(banset)" ;; *) ok "loopback not in the set" ;; esac
+expect "loopback works" "$(local_ 127.0.0.1)" "loc:*"
+expect "own public address works from here" "$(local_ 9.9.9.1)" "loc:*"
+expect "own Tailscale address works from here" "$(local_ $TS4)" "loc:*"
+expect "friend still served" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+inp nft flush set ip game_share_managed ban
+
+run_ok "global target" gs add udp 30001 9.9.9.50 3000 --profile glo
+run_ok "allow" gs allow glo 9.9.9.10 --ttl 1h
+net "$W" "$WORK/forge.py" 9.9.9.50 22 900
+expect "a flood forged as the game server does not ban it" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 0)" "p"
+gs allow glo 9.9.9.50 --ttl 1h >/dev/null 2>&1; gs unallow glo 9.9.9.50 >/dev/null 2>&1
+expect "nor does unallowing a player at its address" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 0)" "p"
+gs allow glo 9.9.9.50 --ttl 1h >/dev/null 2>&1
+cutprep() { wprobe udp 9.9.9.1 30001 9.9.9.10 4000; }
+expect "flow while the server itself is a player" "$(cutprep)" "p"
+gs unallow glo 9.9.9.10 --no-ban >/dev/null 2>&1; sleep 0.3
+expect "an unallowed friend is cut all the same" "$(wprobe udp 9.9.9.1 30001 9.9.9.10 4000)" "TIMEOUT"
+run_ok "del" gs del --profile glo --yes
+
+# Unrelated and still allowed connections survive the conntrack cleanup
+run_ok "two profiles on one port" gs add tcp 30050 "$LANIP" 2998 --profile c
+gs add tcp 30050 "$LANIP" 2997 --profile d --off >/dev/null 2>&1; gs add tcp 30060 "$LANIP" 2998 --profile z --off >/dev/null 2>&1
+gs allow c 9.9.9.10 --ttl 1h >/dev/null 2>&1; gs allow d 9.9.9.10 --ttl 1h >/dev/null 2>&1
+net "$W" "$WORK/tick.py" get 9.9.9.10 9.9.9.1 30050 0 > "$WORK/k1" & k1=$!
+net "$P" "$WORK/tick.py" get 9.9.9.1 9.9.9.12 2998 30060 > "$WORK/k2" & k2=$!
+sleep 0.7; gs unallow d 9.9.9.10 --no-ban >/dev/null 2>&1; wait $k1; wait $k2
+expect "ending the other allow leaves the session alone" "$(cat "$WORK/k1")" "30"
+expect "so does it an own connection from a closed port's number" "$(cat "$WORK/k2")" "30"
+
+inp nft add element ip game_share_managed ban '{ 9.9.9.12 timeout 1h }'; gs sync-bans >/dev/null
+echo '{"mode":"both","discord":{"ignore_ips":["9.9.9.12"]}}' > "$WORK/etc/config.json"; run_ok "ignore a banned address" gs sync-config
+expect "which lifts its ban" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "pi:*"
+
+echo "-- Tailscale changes its address, or is down"
+N=100.101.102.99
+readdr() { ip -n "$P" addr del "$1/10" dev tailscale0; ip -n "$P" addr add "$2/10" dev tailscale0; sed -i "s/$1/$2/g" "$WORK/bin/tailscale"; }
+readdr $TS4 $N
+expect "new address: not served yet" "$(probe udp $N 30000)" "TIMEOUT"
+run_ok "periodic expire" gs expire
+expect "new address: served after expire" "$(probe udp $N 30000)" "p"
+readdr $N $TS4; run_ok "sync-bans" gs sync-bans
+expect "and after sync-bans" "$(probe udp $TS4 30000)" "p"
+expect "friend unaffected" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+echo down > "$WORK/ts_state"
+run_ok "Tailscale down: a new friend can be allowed" gs allow lan 9.9.9.11 --ttl 1h
+expect "and gets in" "$(wprobe udp 9.9.9.1 30000 9.9.9.11 0)" "p"
+echo up > "$WORK/ts_state"; run_ok "kernel still matches" gs expire
+expect "Tailscale friend after that" "$(probe udp $TS4 30000)" "p"
+expect "kernel matches" "$(kernel_line)" "*matching revision*"
+fi
+
+if want damaged; then
+fresh
+echo "== damaged saved files never keep friends out"
+ip -n "$L" route add default via "$PILAN"; spawn "$L" push 3000 "$LANIP"; sleep 0.3
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+run_ok "register" gs add udp 30000 "$LANIP" 3000 --profile lan
+while IFS='|' read -r f json; do
+  inp nft flush set ip game_share_managed ban; inp nft flush set ip game_share_managed blocklist
+  rm -f "$WORK"/state/ban-*.json "$WORK/state/blocklist-exempt.json" "$WORK/state/bot-tokens.json"
+  printf '%s' "$json" > "$WORK/state/$f.json"
+  res=''; gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1 || res="$res allow"
+  gs expire >/dev/null 2>&1 || res="$res expire"
+  inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+  printf '%s' "$json" > "$WORK/state/$f.json"
+  gs boot-guard >/dev/null 2>&1; gs expire --boot >/dev/null 2>&1 || res="$res boot"
+  expect "$f $json" "$res $(wprobe udp 9.9.9.1 30000 9.9.9.10 0) $(probe udp $TS4 30000)" " p p"
+done <<'N'
+ban-elements|{
+ban-elements|{"ban":[{"ip":"203.0.113.7","expires_at":"soon"}]}
+ban-elements|{"ban":[5,null,["x"],{"elem":null},{"elem":5}],"blocklist":[{"range":null},{"prefix":5},"x"]}
+ban-elements|{"blocklist":["192.168.0.0/16","9.9.9.200"]}
+ban-elements|{"ban":["127.0.0.1","192.168.77.10","100.64.0.2"]}
+ban-history|{"history":{"1.2.3.4":"x","bad":9}}
+ban-history|{"seen":{"1.2.3.4":"x","1.2.3.5":[1]}}
+ban-history|{"seen":[1],"manual":{"9.9.9.10":{"until":"x"}}}
+bot-tokens|{"ban_history":{"1.2.3.4":"x"}}
+blocklist-exempt|{
+N
+rm -f "$WORK"/state/bot-tokens.json "$WORK/state/blocklist-exempt.json"
+echo '{"ban":[{"ip":"bad"},{"ip":"9.9.9.12","expires_at":null}]}' > "$WORK/state/ban-elements.json"
+inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+run_ok "restore with one bad entry" gs expire --boot
+expect "the good ban is restored" "$(wprobe tcp 9.9.9.1 2222 9.9.9.12 0)" "TIMEOUT"
+fi
+
+if want matrix; then
+fresh
+echo "== every path, with every kind of address on each set, without and with lan_ban_exempt"
+DEV=192.168.77.20
+ip -n "$L" addr add $DEV/24 dev eth0
+ip -n "$L" route add default via "$PILAN"; ip -n "$W" route add 192.168.77.0/24 via 9.9.9.1
+spawn "$L" push 3000 "$LANIP"; spawn "$L" push 3005 $DEV; spawn "$F" push 3000
+spawn "$W" serve udp 3001 wan; spawn "$F" serve udp 3001 peer; spawn "$P" serve udp 30005 pi
+sleep 0.4
+inp nft -f - <<N
+table ip foreign { chain n { type nat hook prerouting priority -100; iifname != "tailscale0" udp dport 31000 dnat to $DEV:3005; }; }
+N
+one() { case "$(ip netns exec "$2" python3 -I "$WORK/net.py" probe udp "$3" "$4" ${5:+"$5" 0} 2>&1)" in TIMEOUT) printf - ;; *:*|p) printf o ;; *) printf '?' ;; esac > "$WORK/mx.$1"; }
+# From the internet: to the LAN server, the Tailscale server, a LAN device behind
+# another tool's forward, this host. Tailscale: LAN server, LAN device, this host.
+# LAN server: internet, this host. LAN device: internet, this host, Tailscale.
+# This host: internet from its public and its LAN address, LAN server, LAN device.
+row() {
+  mp=''; n=10
+  while read -r ns args; do
+    eval "one $n \"\$$ns\" $args" & mp="$mp $!"; n=$((n+1))
+  done <<N
+W 9.9.9.1 30000 9.9.9.10
+W 9.9.9.1 30001 9.9.9.10
+W 9.9.9.1 31000 9.9.9.10
+W 9.9.9.1 30005 9.9.9.10
+F $TS4 30000
+F $DEV 3005
+F $TS4 30005
+L 9.9.9.10 3001 $LANIP
+L $PILAN 30005 $LANIP
+L 9.9.9.10 3001 $DEV
+L $PILAN 30005 $DEV
+L 100.64.0.2 3001 $DEV
+P 9.9.9.10 3001 9.9.9.1
+P 9.9.9.10 3001 $PILAN
+P $LANIP 3000
+P $DEV 3005
+N
+  for pid in $mp; do wait "$pid" || true; done
+  cat "$WORK"/mx.*
+}
+ip -n "$F" route add 192.168.77.0/24 dev ts-peer via "$TS4" 2>/dev/null || true
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+run_ok "add LAN target" gs add udp 30000 "$LANIP" 3000 --profile lan
+run_ok "add Tailscale target" gs add udp 30001 100.64.0.2 3000 --profile rel
+inp nft add element ip game_share_managed blocklist '{ 203.0.113.9 }'
+mset() { inp nft "$1" element ip game_share_managed "$2" "{ $3 }"; }
+for o in false true; do
+echo "{\"mode\":\"both\",\"lan_ban_exempt\":$o}" > "$WORK/etc/config.json"; run_ok "[$o] sync-config" gs sync-config
+gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1; gs allow rel 9.9.9.10 --ttl 1h >/dev/null 2>&1
+expect "[$o] nothing listed: every path works" "$(row)" "oooooooooooooooo"
+for set in ban blocklist; do
+for who in "$LANIP" $DEV "$PILAN" 100.64.0.2 9.9.9.10; do
+case "$o $set $who" in
+  "true ban 9.9.9.10")        exp=----ooo-oooooooo ;;
+  "true blocklist 9.9.9.10")  exp=----ooo-oooo-ooo ;;
+  "false ban 9.9.9.10")       exp=----ooo-o-oooooo ;;
+  "false blocklist 9.9.9.10") exp=----ooo-o-oo--oo ;;
+  "false ban $LANIP")         exp=-ooo-oo--ooooooo ;;
+  "false blocklist $LANIP")   exp=-ooo-oo--ooooo-o ;;
+  "false ban $DEV")           exp=oo-oo-ooo---oooo ;;
+  "false blocklist $DEV")     exp=oo-oo-ooo---ooo- ;;
+  *)                          exp=oooooooooooooooo ;;
+esac
+mset add $set "$who"; expect "[$o] $set $who" "$(row)" "$exp"; mset delete $set "$who"
+done; done; done
 fi
 
 if want paths; then

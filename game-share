@@ -400,6 +400,8 @@ def retarget(s, profile, target, config):
 PRIVATE = tuple(ipaddress.ip_network(x) for x in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
 LAN_NETS = (*PRIVATE, ipaddress.ip_network('169.254.0.0/16'))
 TS_NET = ipaddress.ip_network('100.64.0.0/10')
+# "This host" and loopback: from outside only ever forged.
+SELF_NETS = tuple(ipaddress.ip_network(x) for x in ('0.0.0.0/8','127.0.0.0/8'))
 
 
 def cmd_path(name):
@@ -791,24 +793,44 @@ def is_ours(live):
     return True
 
 
+def _bounds(part):
+    """First and last address of a set element, as integers. Fast: a
+    blocklist has up to 200,000 of them."""
+    num = lambda x: int.from_bytes(socket.inet_aton(x), 'big')
+    if '-' in part: lo, hi = part.split('-'); return num(lo), num(hi)
+    if '/' in part:
+        addr, bits = part.split('/'); size = 1 << (32 - int(bits)); lo = num(addr) & -size
+        return lo, lo + size - 1
+    return num(part), num(part)
+
+
+def off_limits(part, nets):
+    """Does a set element touch one of these networks?"""
+    try: lo, hi = _bounds(part)
+    except (ValueError, OSError): return False
+    return any(lo <= int(n.broadcast_address) and hi >= int(n.network_address) for n in nets)
+
+
 def cut_out(parts, ips):
     """Set elements (address, network or a-b range) without the given addresses."""
     holes = sorted({int(ipaddress.IPv4Address(x)) for x in ips})
     if not holes: return list(parts)
     out = []
     for part in parts:
-        try:
-            if '-' in part: lo, hi = (int(ipaddress.IPv4Address(x)) for x in part.split('-'))
-            else:
-                net = ipaddress.IPv4Network(part)
-                lo, hi = int(net.network_address), int(net.broadcast_address)
-        except ValueError: out.append(part); continue  # nft reports it
+        try: lo, hi = _bounds(part)
+        except (ValueError, OSError): out.append(part); continue  # nft reports it
         inside = [x for x in holes if lo <= x <= hi]
         if not inside: out.append(part); continue
         for x in [*inside, hi+1]:
             if lo < x: out.append(str(ipaddress.IPv4Address(lo)) + (f'-{ipaddress.IPv4Address(x-1)}' if lo < x-1 else ''))
             lo = x+1
     return out
+
+
+def global_targets(s):
+    # Only possible with allow_global_targets. LAN and Tailscale targets are
+    # out of reach of a ban by their address or interface; these are not.
+    return sorted({r['target'] for r in s['rules'] if ipaddress.IPv4Address(r['target']).is_global})
 
 
 def lan_clients(s):
@@ -827,8 +849,9 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
+    extra.append(global_targets(s))
     if s.get('lan_ban_exempt'): extra.append(lan_clients(s))
-    return 'rev_' + hashlib.sha256(json.dumps([20,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
+    return 'rev_' + hashlib.sha256(json.dumps([21,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
 def mode_of(s):
@@ -1015,13 +1038,14 @@ def render(s, ts, guard_only=False):
                     # Bound to the current target, like the gate chain: a running
                     # flow to an earlier target (retarget, or a switch between
                     # profiles on one port) or to another tool's target ends.
+                    # By direction: a global target may be an allowed player too.
                     orig = (f'ct status dnat meta l4proto {p} ct original proto-dst {n} '
                             f'ct reply ip saddr {dst} ct reply proto-src {dp}')
                     # Scoped to this allow's own ports, so an allow for one
                     # profile never keeps another profile's flow alive.
-                    allow_fwd += [f'  ip saddr {a["ip"]} {orig} limit rate over {rate}/second burst {rate*2} packets counter drop',
-                                  f'  ip saddr {a["ip"]} {orig} ip saddr @allowed counter accept',
-                                  f'  ip daddr {a["ip"]} {orig} ip daddr @allowed counter accept']
+                    allow_fwd += [f'  ct direction original ip saddr {a["ip"]} {orig} limit rate over {rate}/second burst {rate*2} packets counter drop',
+                                  f'  ct direction original ip saddr {a["ip"]} {orig} ip saddr @allowed counter accept',
+                                  f'  ct direction reply ip daddr {a["ip"]} {orig} ip daddr @allowed counter accept']
                     post.append(f'  ip saddr {a["ip"]} ct status dnat meta l4proto {p} ct original proto-dst {n} '
                                 f'ip daddr {dst} {p} dport {dp} counter masquerade')
     for p,n in reserved:
@@ -1055,23 +1079,26 @@ def render(s, ts, guard_only=False):
     rev = fingerprint(s,ts)
     # Automatic bans judge only traffic addressed to this host and never the
     # LAN: its addresses are no internet attackers, but may be forged by one.
+    # The same goes for loopback and for a game server on a global address.
     ignore = [str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or []) if _valid_ipv4(x)]
-    excl = ' ip saddr != { %s }' % ', '.join([str(net) for net in LAN_NETS] + sorted(
-        {x for x in ignore if not any(ipaddress.IPv4Address(x) in net for net in LAN_NETS)}))
+    excl = ' ip saddr != { %s }' % ', '.join([str(net) for net in (*LAN_NETS, *SELF_NETS)] + sorted(
+        {x for x in (*ignore, *global_targets(s)) if not any(ipaddress.IPv4Address(x) in net for net in (*LAN_NETS, *SELF_NETS))}))
+    # This host talking to itself is never judged, whatever address it uses.
+    outside = f'iifname != {{ "{TS_IF}", "lo" }}'
     # Option: neither LAN addresses nor the connections LAN devices open through
     # this host are judged. The latter by the original source, so that replies pass too;
     # packets without conntrack have none and are judged as before.
-    lan_src = lan_conn = ''
+    lan_src, judged = '', ['']
     if s.get('lan_ban_exempt'):
         lan_src = ' ip saddr != { %s }' % ', '.join(map(str, LAN_NETS))
-        lan_conn = ' ct original ip saddr != { %s }' % ', '.join(lan_clients(s))
+        judged = [' ct original ip saddr != { %s }' % ', '.join(lan_clients(s)), ' ct state invalid,untracked']
     connlimit = []
     if live_allows(s) and not guard_only:
         connlimit = [' set connlimit {','  type ipv4_addr; size 65535; flags dynamic;',' }']
         # connlimit excess is BAN-worthy (revoke treatment): ban 1h + drop.
         # 50 is ample for max 3 players; scoped to allow-enabled ports.
         for _p,_n in sorted(public_drop_keys(s)):
-            pre.insert(0, f'  iifname != "{TS_IF}" fib daddr type local{excl} {_p} dport {_n} ct state new '
+            pre.insert(0, f'  {outside} fib daddr type local{excl} {_p} dport {_n} ct state new '
                           'add @connlimit { ip saddr ct count over 50 } '
                           + ban_action(s))
     if not guard_only:
@@ -1083,15 +1110,16 @@ def render(s, ts, guard_only=False):
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
         _dosban_rate = dosban_rate_pps(s)
         # One meter per port: nft 1.0.9 cannot load a name used by two rules.
-        ban = [f'  iifname != "{TS_IF}" ip saddr @ban{lan_src} counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist{lan_src} counter drop',
-               *[f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
+        ban = [f'  {outside} ip saddr @ban{lan_src} counter drop', f'  {outside} ip saddr @blocklist{lan_src} counter drop',
+               *[f'  {outside} fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         pre = ban + pre
         # Replies to this host's own requests pass even from a banned source:
         # a flood with a forged source must not cut it off from, say, its DNS
         # server. The blocklist cannot be influenced that way and comes first.
-        local = [f'  iifname != "{TS_IF}" ip saddr @blocklist{lan_src} counter drop', replies,
-                 f'  iifname != "{TS_IF}" ip saddr @ban{lan_src} counter drop', *closed]
+        # With the option, this host's own requests from a LAN address pass too.
+        local = [*[f'  {outside} ip saddr @blocklist{lan_src}{which} counter drop' for which in judged], replies,
+                 f'  {outside} ip saddr @ban{lan_src} counter drop', *closed]
     pre += pre_closed  # last: after the allow DNAT and the ban rules
     return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',*connlimit,
         ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',
@@ -1102,7 +1130,7 @@ def render(s, ts, guard_only=False):
         # Both directions, allow or not: otherwise the game server keeps
         # sending to a source that was just banned.
         *([f'  {side} @{name}{lan_src.replace("saddr", side[-5:])}{which} counter drop' for name in ('ban','blocklist')
-           for which in ([lan_conn, ' ct state invalid,untracked'] if lan_conn else [''])
+           for which in judged
            for side in (f'iifname != "{TS_IF}" ip saddr', f'oifname != "{TS_IF}" ip daddr')]
           if not guard_only else []),
         *allow_fwd,
@@ -1147,6 +1175,24 @@ def nft_script(text, timeout=60):
         return str(e)
     return '' if r.returncode == 0 else (r.stderr.strip() or 'nft failed')
 
+_IP = r'(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+_BLOCK_RE = re.compile(rf'{_IP}(?:-{_IP}|/(?:3[0-2]|[12]?\d))?')
+
+def _number(x):
+    return type(x) in (int, float) and abs(x) < 1e15  # not NaN or infinity either
+
+def _usable_elements(name, elems):
+    """Saved elements without damaged ones: a bad entry must neither stop a
+    command nor keep the rest of the set from loading."""
+    out = []
+    for e in elems:
+        if isinstance(e, str): good = _BLOCK_RE.fullmatch(e) and (name != 'ban' or _valid_ipv4(e))
+        elif name != 'ban' or not isinstance(e, dict): good = False
+        else: good = isinstance(e.get('ip'), str) and _valid_ipv4(e['ip']) and (e.get('expires_at') is None or _number(e['expires_at']))
+        if good: out.append(e)
+    if len(out) < len(elems): print(f'WARNING: skipped {len(elems)-len(out)} damaged {name} entries in {BAN_ELEMENTS_FILE}', file=sys.stderr)
+    return out
+
 def _persist_set_elements(saved, now=None):
     # Store BAN timeouts as absolute expiry so downtime does not extend
     # a temporary ban on restore.
@@ -1171,9 +1217,9 @@ def _persist_set_elements(saved, now=None):
         norm[name] = out
     try:
         DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (DIR / BAN_ELEMENTS_FILE).write_text(json.dumps(norm))
-    except OSError:
-        pass
+        write_private(DIR / BAN_ELEMENTS_FILE, json.dumps(norm))
+    except OSError as e:
+        print(f'WARNING: could not save the ban sets: {e}', file=sys.stderr)
     return norm
 
 def _load_persisted_set_elements(now=None):
@@ -1182,7 +1228,7 @@ def _load_persisted_set_elements(now=None):
     try:
         data = json.loads((DIR / BAN_ELEMENTS_FILE).read_text())
         if isinstance(data, dict):
-            out = {k: v for k, v in data.items() if k in ('ban','blocklist') and isinstance(v, list)}
+            out = {k: _usable_elements(k, v) for k, v in data.items() if k in ('ban','blocklist') and isinstance(v, list)}
     except (OSError, ValueError):
         pass
     # Drop temporary bans whose absolute expiry has passed.
@@ -1218,9 +1264,12 @@ def load_ban_state():
     try:
         data = json.loads((DIR / BAN_STATE_FILE).read_text())
         if isinstance(data, dict):
-            return {'history': {str(k): int(v) for k, v in (data.get('history') or {}).items()},
-                    'seen': {str(k): v for k, v in (data.get('seen') or {}).items()},
-                    'manual': {str(k): v for k, v in (data.get('manual') or {}).items() if isinstance(v, dict)}}
+            # Entry by entry: a damaged one must not cost the others.
+            part = lambda name, good: {k: v for k, v in (data[name].items() if isinstance(data.get(name), dict) else ())
+                                       if _valid_ipv4(k) and good(v)}
+            return {'history': {k: int(v) for k, v in part('history', _number).items()},
+                    'seen': part('seen', lambda v: v is None or _number(v)),
+                    'manual': part('manual', lambda v: isinstance(v, dict) and all(_number(v.get(x, 0)) for x in ('count','until')))}
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return {'history': {}, 'seen': {}, 'manual': {}}
@@ -1228,9 +1277,9 @@ def load_ban_state():
 def save_ban_state(state):
     try:
         DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (DIR / BAN_STATE_FILE).write_text(json.dumps(state))
-    except OSError:
-        pass
+        write_private(DIR / BAN_STATE_FILE, json.dumps(state))
+    except OSError as e:
+        print(f'WARNING: could not save the ban history: {e}', file=sys.stderr)
 
 def _ban_element_parts(elems, now=None):
     now = int(time.time()) if now is None else now
@@ -1386,6 +1435,15 @@ def unban_ip(ip):
         pass
     return ip
 
+def lift_needless_bans(s):
+    """Bans of addresses that are never banned (any more): ignore_ips was
+    extended, or the address became a target."""
+    never = {str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or []) if _valid_ipv4(x)} | set(global_targets(s))
+    if not never: return
+    known = {ip for ip,_ in _ban_episodes(_load_persisted_set_elements().get('ban'))} | set(load_ban_state()['history'])
+    for ip in sorted(never & known):
+        unban_ip(ip); print(f'NOTE: lifted the ban of {ip}, which is in ignore_ips or a forward target', file=sys.stderr)
+
 def blocklist_exempt(strict=False):
     """Addresses an admin took off the blocklist for good."""
     try:
@@ -1456,10 +1514,10 @@ def restore_set_elements(saved, now=None):
             if elems and not saved.get(name):
                 saved[name] = elems
     for name, elems in saved.items():
-        if name == 'ban':  # earlier versions also banned LAN addresses
-            lan = {ip for ip,_ in _ban_episodes(elems, now) if any(ipaddress.IPv4Address(ip) in net for net in LAN_NETS)}
-            elems = [e for e in elems if (e.get('ip') or (e.get('elem') or {}).get('val') if isinstance(e, dict) else e) not in lan]
-        parts = _ban_element_parts(elems, now)
+        # Earlier versions also banned LAN and loopback addresses, and an old or
+        # hand-made list may contain them.
+        own = (*LAN_NETS, *SELF_NETS, *([TS_NET] if name == 'blocklist' else []))
+        parts = [x for x in _ban_element_parts(elems, now) if not off_limits(x.split(' ')[0], own)]
         if name == 'blocklist': parts = cut_out(parts, blocklist_exempt())
         if parts:
             err = nft_script(f'add element ip {TABLE} {name} {{ {", ".join(parts)} }}\n')
@@ -1525,13 +1583,15 @@ def public_targets(s):
     return {k: (r['target'], r['target_port']) for r in s['rules'] if r['enabled'] for k in keys(r)}
 
 
-def flush_moved(before, s):
-    """Forget flows of ports that now lead elsewhere. The rules already drop
-    them, but a client that keeps sending would stay stuck on the old entry."""
+def flush_moved(before, s, table_was_missing=False):
+    """Forget flows of ports that now lead elsewhere, or lead somewhere for the
+    first time. The rules drop them, but a client that keeps sending would stay
+    stuck on the old entry. Without a table any client may have made one; then
+    only UDP is cleared, to spare running TCP connections."""
     exe = cmd_path('conntrack')
     if not exe: return
     after = public_targets(s)
-    for p,n in sorted(k for k in before if k in after and before[k] != after[k]):
+    for p,n in sorted(k for k in after if before.get(k) != after[k] or (table_was_missing and k[0] == 'udp')):
         try: subprocess.run([exe,'-D','-p',p,'--dport',str(n)],capture_output=True,timeout=10,check=False)
         except (OSError, subprocess.SubprocessError): return
 
@@ -1548,21 +1608,23 @@ def flush_conntrack(s, removed_allows=None):
     for a in targets:
         # Scope to this profile's managed ports: deleting every conntrack
         # entry from that IP would kill unrelated connections.
+        # A port another allow still opens to that IP stays as well.
+        others = {x['profile'] for x in live_allows(s) if x['ip'] == a['ip']}
+        kept = {k for r in s['rules'] if r['enabled'] and r.get('profile','') in others for k in keys(r)}
         for r in s['rules']:
             if r.get('profile','') != a['profile']: continue
             for proto,port in keys(r):
+                if (proto,port) in kept: continue
                 try:
                     subprocess.run([exe,'-D','-s',a['ip'],'-p',proto,'--dport',str(port)],
                                    capture_output=True,timeout=10,check=False)
                 except (OSError, subprocess.SubprocessError):
                     return
     for p,n in sorted({tuple(x) for x in s['reserved']} - enabled):
-        for opt in ('--dport','--sport'):
-            try:
-                subprocess.run([exe,'-D','-p',p,opt,str(n)],
-                               capture_output=True, timeout=10, check=False)
-            except (OSError, subprocess.SubprocessError):
-                return
+        # Not by source port: that would cut unrelated connections whose own
+        # port happens to have this number.
+        try: subprocess.run([exe,'-D','-p',p,'--dport',str(n)], capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError): return
 
 
 def checked_batch(s, ts, live, guard_only=False):
@@ -2239,7 +2301,7 @@ def parse_blocklist_text(text):
         except ValueError:
             continue
         # is_global looks at both ends only: a wide network may still cover the LAN.
-        if net.is_global and not any(net.overlaps(x) for x in (*LAN_NETS, TS_NET)):
+        if net.is_global and not any(net.overlaps(x) for x in (*LAN_NETS, *SELF_NETS, TS_NET)):
             nets.append(str(net))
     return nets
 
@@ -3190,7 +3252,9 @@ def main_once():
         except (RuntimeError,OSError,IndexError,ValueError,subprocess.SubprocessError) as e:
             # Stopping must stay possible while Tailscale is down: fall back
             # to the address the guard table was last rendered for.
-            if (stopping or args.cmd in ('list','preview')) and s.get('last_ts'):
+            # Public access does not need Tailscale either: a friend can still be let in.
+            if (stopping or args.cmd in ('list','preview')
+                    or args.cmd in ('allow','apply') and mode_of(s)!='tailscale') and s.get('last_ts'):
                 ts=s['last_ts']
                 print(f'WARNING: Tailscale address unavailable ({e}); using last known {ts}',file=sys.stderr)
             elif args.cmd=='expire' and not s['rules'] and not s['reserved']:
@@ -3235,9 +3299,12 @@ def main_once():
                                    'but kernel rules may still forward. Revoke Node Sharing if stopping urgently.') from e
             raise
         synced=matches(live,s,ts)
+        # Only the Tailscale address changed: the kernel holds the saved state
+        # for the old one, so it can be redrawn without asking.
+        moved=not synced and s.get('last_ts') not in (None,ts) and matches(live,s,s['last_ts'])
         allows_before=[dict(a) for a in s.get('allows',[])]
         targets_before=public_targets(s)
-        dropped=reconcile_allows(s,live) if synced else []
+        dropped=reconcile_allows(s,live) if synced or moved else []
         if args.cmd=='list':
             initial = live is None and not s['rules'] and not s['reserved']
             display(s,synced or initial,args.profile); return
@@ -3252,7 +3319,7 @@ def main_once():
         if args.cmd=='sync-bans':
             result = sync_ban_history(state_dict=s)
             print('sync-bans promoted', ','.join(result['promoted']) or '-')
-            if not result['removed_allows'] and not dropped:
+            if not result['removed_allows'] and not dropped and not moved:
                 return  # nothing to re-render; avoid a needless redraw
             # Removed allows must be re-rendered below, or the kernel
             # table keeps their DNAT and saved/kernel state mismatches.
@@ -3287,7 +3354,7 @@ def main_once():
                 apply_expiry(s,now,boot=args.boot); expire_guard_only=False
             elif not due:
                 # The Tailscale address may differ from the one boot-guard used.
-                if any(guard_only_matches(live,s,t) for t in {ts,boot_guard_ts(s)}):
+                if moved or any(guard_only_matches(live,s,t) for t in {ts,boot_guard_ts(s)}):
                     apply_expiry(s,now,boot=args.boot); expire_guard_only=False  # restore after expiry check
                 else:
                     print('WARNING: saved/kernel state mismatch; no TTL due, leaving forwards as-is (use apply or suspend)',file=sys.stderr)
@@ -3334,9 +3401,10 @@ def main_once():
                     print('WARNING: no such allow; nobody was banned (see "game-share allows")',file=sys.stderr)
                 elif args.ip and not args.no_ban:  # same as unallow/revoke on Discord
                     IGNORE_IPS.update(s.get('ignore_ips') or [],
-                                      (alias_config(config_path,explicit_config).get('discord') or {}).get('ignore_ips') or [])
+                                      (alias_config(config_path,explicit_config).get('discord') or {}).get('ignore_ips') or [],
+                                      global_targets(s))  # banning the server would lock everybody out
                     if args.ip in IGNORE_IPS:
-                        print(f'NOTE: {args.ip} is in ignore_ips; its allow ends without a ban',file=sys.stderr)
+                        print(f'NOTE: {args.ip} is in ignore_ips or a forward target; its allow ends without a ban',file=sys.stderr)
                     else:
                         unallow_ban=args.ip
                         remove_allows(s,None,args.ip)  # a ban ends every allow of the address
@@ -3344,7 +3412,7 @@ def main_once():
             validate(s)
         elif args.cmd!='apply':
             initial = live is None and not s['rules'] and not s['reserved']
-            if not synced and not initial and (DB.exists() or live is not None) and args.cmd not in ('off','del','unreserve'):
+            if not synced and not moved and not initial and (DB.exists() or live is not None) and args.cmd not in ('off','del','unreserve'):
                 raise RuntimeError('Saved/kernel state mismatch. Use suspend (all OFF) or apply (restore saved state) first.')
             expired_ids={r['id'] for r in s['rules'] if r.get('expires',2**63)<=int(time.time())}
             expire_rules(s)  # a rule whose TTL already elapsed counts as OFF below
@@ -3414,7 +3482,7 @@ def main_once():
                     for preset in {r.get('preset') or r.get('profile','') for r in s['rules'] if r['id'] in chosen}:
                         if preset: candidate_warning(config,preset)
                 if args.cmd=='add': s['rules'][-1]['target_spec']=spec
-            if not synced and (DB.exists() or live is not None) and args.cmd in ('off','del','unreserve') and any(r['enabled'] for r in s['rules']):
+            if not synced and not moved and (DB.exists() or live is not None) and args.cmd in ('off','del','unreserve') and any(r['enabled'] for r in s['rules']):
                 raise RuntimeError('Saved/kernel state mismatch: targeted stop is only allowed when it turns everything OFF. '
                                    'Use suspend (all OFF) or apply (restore saved state) first.')
             for a,b,overlap in conflicts(s):
@@ -3454,6 +3522,9 @@ def main_once():
             except (RuntimeError,OSError):
                 schedule_expiry(s)  # DB may hold a nearer expiry than armed
                 raise
+        lift_needless_bans(s)
+        for ip in global_targets(s) if not stopping else ():
+            if blocklisted(ip): print(f'WARNING: the target {ip} is on the blocklist, nobody can reach it; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
         if new_allow and not pardon_ip(new_allow['ip'],by_admin=not args.link):
             if args.link: print(STILL_BANNED)  # the bot tells the visitor
             print(f'WARNING: {new_allow["ip"]} is still banned; the allow has no effect until "game-share unban {new_allow["ip"]}"'
@@ -3463,7 +3534,7 @@ def main_once():
             print(f'WARNING: {new_allow["ip"]} is on the blocklist; the allow has no effect until "game-share blocklist-exempt {new_allow["ip"]}"',file=sys.stderr)
         if unallow_ban:
             ban_ip(unallow_ban,args.revoke); dump_set_elements()  # the latter also saves the ban
-        flush_moved(targets_before,s)
+        flush_moved(targets_before,s,live is None)
         if stopping or args.cmd=='expire':
             removed=[a for a in allows_before if a not in s.get('allows',[])]
             flush_conntrack(s, removed_allows=removed)
