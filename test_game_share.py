@@ -938,7 +938,7 @@ class LeakFix631Tests(unittest.TestCase):
          self.assertEqual(g.load_ban_state()['history'],{})
          self.assertEqual(g._load_persisted_set_elements(now=1000).get('ban',[]),[])
  def test_blocklist_atomic_single_transaction_and_caps(self):
-     self.assertEqual(g.parse_blocklist_text('8.8.8.0/24 ; x\n10.0.0.0/8\n# c\n'),['8.8.8.0/24'])
+     self.assertEqual(g.parse_blocklist_text('8.8.8.0/24 ; x\n10.0.0.0/8\n# c\n0.0.0.0/0\n192.0.0.0/8\n8.0.0.0/5\n'),['8.8.8.0/24'])
      import urllib.request
      class Resp:
          def __enter__(self): return self
@@ -1225,7 +1225,7 @@ class PublicHostTests(unittest.TestCase):
    p=Path(d)/'c.json'; p.write_text(json.dumps(kw)); return g.read_config(p)
  def test_config_values_that_reach_nft_are_validated(self):
   for bad in ({'dosban_ports':['22 accept']},{'dosban_ports':[0]},{'dosban_ports':[True]},{'dosban_profile_ports':'no'},
-              {'discord':[]},{'discord':{'ignore_ips':['x']}},{'discord':{'allow_ttl':'soon'}},{'discord':{'max_allow_lifetime':5}},
+              {'lan_ban_exempt':1},{'discord':[]},{'discord':{'ignore_ips':['x']}},{'discord':{'allow_ttl':'soon'}},{'discord':{'max_allow_lifetime':5}},
               {'profiles':{'A':{'preset':'p','rate_pps':'fast'}}},{'profiles':{'A':{'preset':'p','rate_pps':0}}}):
    with self.subTest(bad), self.assertRaises(ValueError): self.cfg(**bad)
   self.cfg(dosban_ports=[22],discord={'ignore_ips':['8.8.8.8'],'allow_ttl':'1h'})
@@ -1339,6 +1339,45 @@ class ProfileRemovalTests(unittest.TestCase):
   c=self.chain(g.render(self.state(),'100.100.10.20'),'ip','input')
   order=[next(i for i,l in enumerate(c) if x in l) for x in ('@blocklist','ct direction reply counter accept','@ban','tcp dport 25565')]
   self.assertEqual(order,sorted(order))
+ def test_cut_out(self):
+  self.assertEqual(g.cut_out(['8.8.8.0/24','9.9.9.9','1.1.1.0-1.1.2.5'],['8.8.8.8','9.9.9.9','1.1.1.0','1.1.2.5','8.8.8.255']),
+                   ['8.8.8.0-8.8.8.7','8.8.8.9-8.8.8.254','1.1.1.1-1.1.2.4'])
+  self.assertEqual(g.cut_out(['8.8.8.0/30'],['8.8.8.1','8.8.8.2']),['8.8.8.0','8.8.8.3'])
+  self.assertEqual(g.cut_out(['8.8.8.0/24'],['8.8.9.1']),['8.8.8.0/24'])
+  self.assertEqual(g.cut_out(['junk','a-b','8.8.8.8'],['8.8.8.8']),['junk','a-b'])
+ def test_blocklist_exempt_survives_restore_and_update(self):
+  import tempfile
+  with tempfile.TemporaryDirectory() as d,patch.object(g,'DIR',Path(d)),patch.object(g,'nft_script',return_value='') as nft:
+   live={'blocklist':[{'prefix':{'addr':'8.8.8.0','len':30}},'9.9.9.9']}
+   g._persist_set_elements(live)
+   self.assertTrue(g.blocklisted('8.8.8.1'))
+   with patch.object(g,'dump_set_elements',return_value=live): g.exempt_from_blocklist('8.8.8.1')
+   self.assertIn('{ 8.8.8.0, 8.8.8.2-8.8.8.3, 9.9.9.9 }',nft.call_args[0][0])
+   self.assertFalse(g.blocklisted('8.8.8.1')); self.assertTrue(g.blocklisted('8.8.8.2'))
+   g.restore_set_elements({'blocklist':['8.8.8.1','9.9.9.9']}); self.assertIn('{ 9.9.9.9 }',nft.call_args[0][0])
+   g.update_blocklist(uniq=['8.8.8.0/31']); self.assertIn('{ 8.8.8.0 }',nft.call_args[0][0])
+   with self.assertRaises(ValueError): g.exempt_from_blocklist('8.8.8.2',remove=True)
+   g.exempt_from_blocklist('8.8.8.1',remove=True); self.assertEqual(g.blocklist_exempt(),set())
+   g.update_blocklist(uniq=['8.8.8.0/31']); self.assertIn('{ 8.8.8.0/31 }',nft.call_args[0][0])
+   with patch.object(g,'dump_set_elements',return_value={}),patch.object(g,'inspect',return_value=[]):
+    with self.assertRaisesRegex(RuntimeError,'run apply'): g.exempt_from_blocklist('8.8.8.1')
+   for bad in ('["8.8.8.1"','{}'):
+    (Path(d)/g.BLOCKLIST_EXEMPT_FILE).write_text(bad); self.assertEqual(g.blocklist_exempt(),set())
+    with self.assertRaisesRegex(ValueError,'Cannot read'): g.exempt_from_blocklist('8.8.8.2')
+    self.assertEqual((Path(d)/g.BLOCKLIST_EXEMPT_FILE).read_text(),bad)
+ def test_lan_ban_exempt(self):
+  s=self.state(); off=g.render(s,'100.100.10.20'); rev=g.fingerprint(s,'100.100.10.20')
+  s['lan_ban_exempt']=False; self.assertEqual(g.render(s,'100.100.10.20'),off)
+  s['lan_ban_exempt']=True; self.assertNotEqual(g.fingerprint(s,'100.100.10.20'),rev)
+  text=g.render(s,'100.100.10.20')
+  for chain in ('prerouting','input'):
+   for l in self.chain(text,'ip',chain):
+    if '@ban counter' in l or '@blocklist' in l: self.assertIn('ip saddr != { 10.0.0.0/8,',l)
+  fwd=[l for l in self.chain(text,'ip','forward') if '@ban' in l or '@blocklist' in l]
+  for l in fwd: self.assertRegex(l,r'(ip [sd]addr) @\w+ \1 != \{ 10\.0\.0\.0/8,')  # a listed LAN address
+  self.assertEqual(len(fwd),8)  # the target server itself is not exempt
+  self.assertEqual(sum('192.168.0.0-192.168.1.99, 192.168.1.101-192.168.255.255' in l for l in fwd),4)
+  self.assertEqual(sum('ct state invalid,untracked' in l for l in fwd),4)
  def test_one_unauthorised_packet_does_not_ban(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertRegex(l,r'limit rate over|ct count over')

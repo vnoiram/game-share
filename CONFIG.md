@@ -31,6 +31,7 @@ Discord bot の設定変更コマンドで変えた値は、config へ自動で�
 | `dosban_ports` | 整数の配列 | 任意 | 管理ポート一式 | DoS BAN 対象に追加する TCP ポート |
 | `dosban_profile_ports` | 真偽値 | 任意 | `true` | プロファイルのポートを DoS BAN 対象にするか |
 | `dosban_rate_pps` | 整数 | 任意 | `200` | DoS BAN 判定レート（毎秒の新規接続数、burst は 2 倍） |
+| `lan_ban_exempt` | 真偽値 | 任意 | `false` | LAN（ローカル IP）の通信を BAN・blocklist の対象外にするか |
 | `allow_global_targets` | 真偽値 | 任意 | `false` | グローバル IP を転送先に許可するか（CGNAT は別条件、下記参照） |
 
 トップレベルのキーは Discord から変更できません。すべてサーバー側設定です。
@@ -209,6 +210,21 @@ game-share 管理テーブル内の判定にだけ使います。
 "dosban_profile_ports": true
 ```
 
+### `lan_ban_exempt`
+
+`true` にすると、ローカル IP（10/8、172.16/12、192.168/16、169.254/16）の通信を BAN と blocklist の判定から外します。
+
+- ローカル IP がセットに載っていても drop しない（広い範囲の掲載に含まれた場合など）
+- LAN 端末がこのホストを経由して始めた通信は、相手が BAN 中や blocklist 掲載中でも通す（応答を含む）
+
+`false`（既定）でも、LAN を自動 BAN することはありません。ただし LAN 端末から BAN 中・掲載中の IP への通信は止まります。
+
+転送先に登録したゲームサーバーの IP から始める通信は、`true` でも対象外になりません。BAN した相手へ送信を続けられないようにするためです。相手側から始まる通信は、これまで通り止まります。
+
+```json
+"lan_ban_exempt": true
+```
+
 ### `dosban_rate_pps`
 
 DoS BAN の判定レートです。送信元 IP ごと・宛先ポートごとの毎秒の新規接続数（UDP は新しい送信元ポートの数）がこの値を超えると 1 時間 BAN します。確立済み通信のパケットは数えないため、SSH や SCP の大きな転送では発火しません。
@@ -360,7 +376,7 @@ allow は、在席・ボイス参加・実通信のいずれかがある間、5 
 ユーザー単位の制限です。Discord から変更できません。
 
 `ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
-bot 経由の BAN だけでなく、nft 側の DoS BAN、connlimit BAN からも除外されます。LAN（プライベート IP）は、書かなくても自動 BAN の対象外です。
+bot 経由の BAN だけでなく、nft 側の DoS BAN、connlimit BAN からも除外されます。LAN（プライベート IP）は、書かなくても自動 BAN の対象外です。blocklist には効きません（`game-share blocklist-exempt <IP>` を使います）。
 反映には `sync-config` が必要です。bot 使用時は bot も再起動してください。Discord から変更できません。
 
 公開ホストでは、管理用の接続元 IP と DNS リゾルバを必ず入れてください。送信元を詐称した大量のパケットにより、第三者が任意の IP を BAN させられるためです。
@@ -420,7 +436,7 @@ config に書くと bot のグループからも読めるため、環境変数�
 
 | 対象 | 反映方法 |
 |---|---|
-| `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
+| `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`lan_ban_exempt`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
 | `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時に再読込。bot 再起動不要 |
 | `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
 | `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
@@ -459,7 +475,8 @@ Tailscale のみで使う場合:
   },
   "dosban_ports": [22, 80, 443, 8765],
   "dosban_profile_ports": true,
-  "dosban_rate_pps": 200
+  "dosban_rate_pps": 200,
+  "lan_ban_exempt": false
 }
 ```
 

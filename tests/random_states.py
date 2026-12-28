@@ -77,6 +77,7 @@ class Model:
         self.mode, self.fw = 'both', False
         self.rules, self.reserved, self.allows = {}, set(), set()   # rules: profile -> enabled
         self.banned, self.listed, self.revokes = {}, set(), {}      # banned: ip -> permanent?
+        self.exempt, self.lanfree = set(), False
 
     @staticmethod
     def keys(p):
@@ -93,7 +94,7 @@ class Model:
 
     def public(self, ip, key):
         """(answer, would a flood of these get its sender banned?)"""
-        if ip in self.banned or ip in self.listed: return None, False
+        if (ip in self.banned or ip in self.listed) and not (ip == LANCLIENT and self.lanfree): return None, False
         if key in self.reserved:
             p = self.on(key)
             flood = bool(p and any(a[0] == p for a in self.live()) and ip not in (IGNORED, LANCLIENT))
@@ -176,15 +177,15 @@ class Run:
 
     def saved(self, change):
         path = self.gsargv[-1] + '/state/rules.json'; s = json.load(open(path)); change(s); json.dump(s, open(path, 'w'))
-    def config(self): json.dump({'mode': self.m.mode, 'discord': {'ignore_ips': [IGNORED]}}, open(self.gsargv[-1] + '/etc/config.json', 'w'))
+    def config(self): json.dump({'mode': self.m.mode, 'lan_ban_exempt': self.m.lanfree, 'discord': {'ignore_ips': [IGNORED]}}, open(self.gsargv[-1] + '/etc/config.json', 'w'))
 
     def step(self):
         m, r = self.m, self.r
         p, ip = r.choice(list(PROFILES)), r.choice(FRIENDS)
         relay_blocked = p == 'c' and m.mode == 'tailscale'
-        op = r.choices(['add', 'on', 'off', 'switch', 'allow', 'unallow', 'noban', 'revoke', 'unban', 'list', 'unlist', 'mode',
+        op = r.choices(['add', 'on', 'off', 'switch', 'allow', 'unallow', 'noban', 'revoke', 'unban', 'list', 'unlist', 'exempt', 'mode',
                         'del', 'unreserve', 'suspend', 'reboot', 'expallow', 'exprule', 'fw', 'apply'],
-                       [6, 9, 4, 4, 14, 3, 3, 2, 4, 2, 3, 3, 1, 2, .5, 3, 3, 2, 2, 1])[0]
+                       [6, 9, 4, 4, 14, 3, 3, 2, 4, 3, 2, 2, 3, 1, 2, .5, 3, 3, 2, 2, 1])[0]
         if op in ('on', 'off', 'switch', 'allow') and p not in m.rules: op = 'add'
         if op == 'add':
             if p in m.rules: return False
@@ -209,16 +210,20 @@ class Run:
             m.allows.discard((p, ip))
             if held and op != 'noban': m.ban(ip, op == 'revoke')
         elif op == 'unban': self.gs('unban', ip); m.banned.pop(ip, None); m.revokes.pop(ip, None)
+        elif op == 'exempt':
+            if ip in m.exempt: self.gs('blocklist-exempt', ip, '--remove'); m.exempt.discard(ip)
+            else: self.gs('blocklist-exempt', ip); m.exempt.add(ip); m.listed.discard(ip)
         elif op in ('list', 'unlist'):
+            if r.random() < 0.3: ip = LANCLIENT
             if (ip in m.listed) == (op == 'list') or not m.reserved: return False
             r_ = self.pi('nft', 'add' if op == 'list' else 'delete', 'element', 'ip', 'game_share_managed', 'blocklist', '{ 203.0.113.9, %s }' % ip if op == 'list' else '{ %s }' % ip)
             if r_.returncode: self.fail('blocklist: ' + r_.stderr)
-            self.log.append(f'{op} {ip}'); (m.listed.add if op == 'list' else m.listed.discard)(ip)
+            self.log.append(f'{op} {ip}'); (m.listed.add if op == 'list' and ip not in m.exempt else m.listed.discard)(ip)
             self.gs('apply')  # saves the set, as update-blocklist does
         elif op == 'mode':
-            old, m.mode = m.mode, r.choice(['both', 'both', 'public', 'tailscale']); self.config()
-            good = not (m.mode == 'tailscale' and m.rules.get('c')); self.log.append('mode ' + m.mode); self.gs('sync-config', ok=good)
-            if not good: m.mode = old; self.config()
+            old, m.mode, oldfree, m.lanfree = m.mode, r.choice(['both', 'both', 'public', 'tailscale']), m.lanfree, r.random() < .5; self.config()
+            good = not (m.mode == 'tailscale' and m.rules.get('c')); self.log.append(f'mode {m.mode} lanfree={m.lanfree}'); self.gs('sync-config', ok=good)
+            if not good: m.mode, m.lanfree = old, oldfree; self.config()
         elif op == 'del':
             if p not in m.rules: return False
             self.gs('del', '--profile', p, '--yes'); del m.rules[p]; m.allows = {a for a in m.allows if a[0] != p}

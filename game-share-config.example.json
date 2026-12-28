@@ -102,5 +102,6 @@
     8765
   ],
   "dosban_profile_ports": true,
-  "dosban_rate_pps": 200
+  "dosban_rate_pps": 200,
+  "lan_ban_exempt": false
 }

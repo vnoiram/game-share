@@ -646,7 +646,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 | 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない | 解除 |
 | 永久 BAN | 解除されない（`unban` が必要） | 解除されない（`unban` が必要） |
 
-解除されなかった場合は、URL を開いた画面に「BAN 中」と表示されます。
+解除されなかった場合は、URL を開いた画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
 
 `discord.ignore_ips` の IP は BAN されません。fail2ban の ignoreip 相当です。
 
@@ -672,9 +672,9 @@ BAN と blocklist の判定は forward フックでも、allow の有無によ�
 
 - 管理用の接続元 IP
 - サーバーが使う DNS リゾルバや監視元の IP
-- このホストをルーターとして使う LAN 端末がある場合は、その端末が使う外部 DNS の IP
+- このホストをルーターとして使う LAN 端末がある場合は、その端末が使う外部 DNS の IP（`lan_ban_exempt: true` なら不要。ただし転送先に登録した端末の分は必要）
 
-このホスト自身の名前解決は、DNS サーバーが BAN されても止まりません。一方、このホストを経由する LAN 端末の通信は、BAN 中の IP とは往復とも止まります。送信元を詐称した大量の通信で外部 DNS（例: `1.1.1.1`）が BAN されると、その DNS を直接使う LAN 端末は名前解決できなくなります。
+このホスト自身の名前解決は、DNS サーバーが BAN されても止まりません。一方、このホストを経由する LAN 端末の通信は、BAN 中の IP とは往復とも止まります。送信元を詐称した大量の通信で外部 DNS（例: `1.1.1.1`）が BAN されると、その DNS を直接使う LAN 端末は名前解決できなくなります。config の `lan_ban_exempt: true` で、LAN 端末から始めた通信を BAN と blocklist の対象外にできます（転送先に登録した端末を除く。詳細は CONFIG.md）。
 
 誤って BAN された場合は `sudo game-share unban <IP>` で解除します。Tailscale 経由の接続は BAN の対象外なので、復旧経路として確保しておくと安全です。
 
@@ -685,6 +685,16 @@ game-share は登録済みポート以外を閉じません。使わないポー
 著名ブラックリスト（Spamhaus DROP、blocklist.de）を `blocklist` セットに読み込みます。初回接続時から drop できます。
 
 更新は単一の nft トランザクション（flush＋add）で原子的に行います。失敗時は旧リストを保持します。フィードは 5MB、件数は 20 万件が上限で、超過や取得失敗では更新しません。
+
+掲載された IP は、許可しても `unban` しても通りません。友人の IP が載っていた場合などは、専用のコマンドで外します。
+
+```bash
+sudo game-share blocklist-exempt 203.0.113.5            # 外す。以後の更新や再起動でも載らない
+sudo game-share blocklist-exempt                        # 外している IP の一覧
+sudo game-share blocklist-exempt 203.0.113.5 --remove   # 取り消す。次の update-blocklist から反映
+```
+
+範囲で載っている場合も、指定した 1 つの IP だけを外します。掲載中の IP を `allow` や `unban` すると、このコマンドを案内します。外しても BAN は別に判定します。
 
 FireHOL level1 は採用しません。bogon（私設帯、Tailscale 帯）を含むためです。
 
@@ -809,10 +819,10 @@ stateDiagram-v2
     PERMANENT --> NORMAL: unban（履歴も削除）
     NORMAL --> BLOCKLISTED: update-blocklist で掲載
     BLOCKLISTED --> BLOCKLISTED: 更新失敗・再起動（旧リストを維持）
-    BLOCKLISTED --> NORMAL: update-blocklist で除外
+    BLOCKLISTED --> NORMAL: update-blocklist で除外 / blocklist-exempt
 ```
 
-- BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します（BAN 中でも、このホスト自身が始めた通信への応答は通します）。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
+- BANNED、PERMANENT、BLOCKLISTED の間は、Tailscale 経由を除く全 IN を drop します（BAN 中でも、このホスト自身が始めた通信への応答は通します。`lan_ban_exempt: true` の場合は LAN の通信も除きます）。接続中でも切れます。BAN と掲載は重なることがあり、両方が解けるまで通信できません。
 - BAN より前に得た allow は、BAN と同じ瞬間にカーネルの許可リスト（`allowed` セット）から外れ、①は CLOSED になります（互換モードでは次の `sync-bans` か `expire` の時点）。`ban` セットが壊れたり満杯になったりしても、許可は残りません。BAN 後に取り直した allow は BAN も解除します（revoke による BAN と永久 BAN は上の表のとおり）。blocklist は allow を削除しません。
 - 保存ファイル側の allow の削除と回数の集計は、`sync-bans` やルールの再描画時に行います。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で行います。cron は不要です。
 - BAN の保存も `sync-bans` やルールの再描画時です。直前に起きた BAN は、保存前に再起動すると失われます。
@@ -912,7 +922,7 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / random（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / lists / random（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 

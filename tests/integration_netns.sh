@@ -3,7 +3,7 @@
 #
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
-# GSIT_ONLY=core|public|relay|conflict|compat|paths|random runs one part; parts are independent and may
+# GSIT_ONLY=core|public|relay|conflict|compat|paths|lists|random runs one part; parts are independent and may
 # run at the same time.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
@@ -629,9 +629,6 @@ done
 inp nft delete table ip foreign
 fi
 
-if want paths; then
-fresh
-echo "== both directions, other ways in, and unrelated traffic"
 spawn() { ns=$1; shift; ip netns exec "$ns" python3 -I "$WORK/net.py" "$@" & PIDS="$PIDS $!"; }
 # cut NAME PORT cmd...: the server's packets to 9.9.9.10 must stop after cmd
 cut() {
@@ -643,6 +640,67 @@ cut() {
   expect "$name" "$(cat "$WORK/fl.out")" "CUT"
 }
 elem() { inp nft "$1" element ip game_share_managed "$2" "{ 9.9.9.10 }"; }
+
+if want lists; then
+fresh
+echo "== LAN devices behind this host, and taking an address off the blocklist"
+ip -n "$L" addr add 192.168.77.20/24 dev eth0
+ip -n "$L" route add default via "$PILAN"; ip -n "$W" route add 192.168.77.0/24 via 9.9.9.1
+spawn "$L" push 3000 "$LANIP"; spawn "$W" serve udp 3001 wan
+sleep 0.4
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+run_ok "add LAN target" gs add udp 30000 "$LANIP" 3000 --profile lan
+# Keeps the set from being empty: then the saved copy would come back.
+inp nft add element ip game_share_managed blocklist '{ 203.0.113.9 }'
+lprobe() { ip netns exec "$L" python3 -I "$WORK/net.py" probe udp 9.9.9.10 3001 "$1" 0; }
+expect "a LAN device reaches the internet through this host" "$(lprobe 192.168.77.20)" "wan:*"
+for set in ban blocklist; do
+elem add $set
+expect "[$set] a LAN device cannot reach a blocked address" "$(lprobe 192.168.77.20)" "TIMEOUT"
+echo '{"mode":"both","lan_ban_exempt":true}' > "$WORK/etc/config.json"; run_ok "[$set] lan_ban_exempt on" gs sync-config
+expect "[$set] kernel matches" "$(kernel_line)" "*matching revision*"
+expect "[$set] now it can" "$(lprobe 192.168.77.20)" "wan:*"
+expect "[$set] a game server still cannot" "$(lprobe "$LANIP")" "TIMEOUT"
+expect "[$set] and the blocked address still cannot get in" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "TIMEOUT"
+gs allow lan 9.9.9.11 --ttl 1h >/dev/null 2>&1; elem delete $set; gs allow lan 9.9.9.10 --ttl 1h >/dev/null 2>&1
+cut "[$set] the return path to a visitor is still cut" 30000 elem add $set
+gs unallow lan --no-ban >/dev/null 2>&1; elem delete $set
+echo '{"mode":"both"}' > "$WORK/etc/config.json"; run_ok "[$set] lan_ban_exempt off" gs sync-config
+done
+echo '{"mode":"both","lan_ban_exempt":true}' > "$WORK/etc/config.json"; run_ok "lan_ban_exempt on" gs sync-config
+gs allow lan 9.9.9.11 --ttl 1h >/dev/null 2>&1
+lans() { inp nft "$1" element ip game_share_managed blocklist '{ 192.168.77.0/24 }'; }
+lans add
+expect "a listed LAN: an allowed visitor still gets through" "$(wprobe udp 9.9.9.1 30000 9.9.9.11 0)" "p"
+expect "a listed LAN: so does Tailscale" "$(probe udp $TS4 30000)" "p"
+expect "a listed LAN: the game server reaches the internet" "$(lprobe "$LANIP")" "wan:*"
+lans delete
+echo '{"mode":"both"}' > "$WORK/etc/config.json"; run_ok "lan_ban_exempt off again" gs sync-config
+gs unallow lan --no-ban >/dev/null 2>&1
+inp nft add element ip game_share_managed blocklist '{ 9.9.9.8/29 }'
+gs allow lan 9.9.9.10 --ttl 1h > "$WORK/cmd.txt" 2>&1
+expect "allowing a listed address warns" "$(cat "$WORK/cmd.txt")" "*blocklist-exempt 9.9.9.10*"
+expect "and it stays out" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "TIMEOUT"
+expect "unban points to the command" "$(gs unban 9.9.9.10 2>&1)" "*blocklist-exempt 9.9.9.10*"
+run_ok "take it off the blocklist" gs blocklist-exempt 9.9.9.10
+expect "it gets in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+expect "the rest of that network does not" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
+run_ok "redraw" gs apply
+expect "still in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+echo '{"ban":[],"blocklist":["9.9.9.8/29"]}' > "$WORK/state/ban-elements.json"
+inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+run_ok "reboot with an older saved list" gs expire --boot
+expect "after the reboot: still in" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 0)" "p"
+expect "after the reboot: the rest is blocked" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "TIMEOUT"
+expect "listed as exempt" "$(gs blocklist-exempt)" "9.9.9.10"
+run_ok "end the exemption" gs blocklist-exempt 9.9.9.10 --remove
+inp nft flush set ip game_share_managed blocklist; echo '{}' > "$WORK/state/ban-elements.json"
+gs unallow lan --no-ban >/dev/null 2>&1
+fi
+
+if want paths; then
+fresh
+echo "== both directions, other ways in, and unrelated traffic"
 ip -n "$L" addr add 192.168.77.11/24 dev eth0
 ip -n "$L" route add default via "$PILAN"; ip -n "$W" route add 192.168.77.0/24 via 9.9.9.1
 ip -n "$F" route add "$PILAN/32" via "$TS4" dev ts-peer

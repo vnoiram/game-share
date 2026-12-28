@@ -113,12 +113,14 @@ def read_config(path=CONFIG, required=False, allow_unreadable=False):
             return {}
         raise ValueError(f'Cannot read config file: {path} (run with sudo?)')
     c = read_json(path)
-    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file','discord','mode','dosban_ports','dosban_profile_ports','dosban_rate_pps','allow_global_targets'}:
+    if not isinstance(c,dict) or set(c)-{'default_target','hosts','presets','profiles','preset_file','discord','mode','dosban_ports','dosban_profile_ports','dosban_rate_pps','allow_global_targets','lan_ban_exempt'}:
         raise ValueError('Invalid config keys')
     if c.get('mode') not in (None,'tailscale','public','both'):
         raise ValueError('mode must be tailscale, public, or both')
     if 'allow_global_targets' in c and type(c['allow_global_targets']) is not bool:
         raise ValueError('allow_global_targets must be true or false')
+    if 'lan_ban_exempt' in c and type(c['lan_ban_exempt']) is not bool:
+        raise ValueError('lan_ban_exempt must be true or false')
     if 'dosban_rate_pps' in c and (type(c['dosban_rate_pps']) is not int or not 1 <= c['dosban_rate_pps'] <= 100000):
         raise ValueError('dosban_rate_pps must be an integer from 1 to 100000')
     if 'dosban_profile_ports' in c and type(c['dosban_profile_ports']) is not bool:
@@ -789,6 +791,32 @@ def is_ours(live):
     return True
 
 
+def cut_out(parts, ips):
+    """Set elements (address, network or a-b range) without the given addresses."""
+    holes = sorted({int(ipaddress.IPv4Address(x)) for x in ips})
+    if not holes: return list(parts)
+    out = []
+    for part in parts:
+        try:
+            if '-' in part: lo, hi = (int(ipaddress.IPv4Address(x)) for x in part.split('-'))
+            else:
+                net = ipaddress.IPv4Network(part)
+                lo, hi = int(net.network_address), int(net.broadcast_address)
+        except ValueError: out.append(part); continue  # nft reports it
+        inside = [x for x in holes if lo <= x <= hi]
+        if not inside: out.append(part); continue
+        for x in [*inside, hi+1]:
+            if lo < x: out.append(str(ipaddress.IPv4Address(lo)) + (f'-{ipaddress.IPv4Address(x-1)}' if lo < x-1 else ''))
+            lo = x+1
+    return out
+
+
+def lan_clients(s):
+    # Without the game servers: a server that keeps sending to a banned visitor
+    # would otherwise open a connection of its own and carry on through it.
+    return cut_out(map(str, LAN_NETS), {r['target'] for r in s['rules']})
+
+
 def fingerprint(s, ts):
     # Kernel-relevant state only: metadata edits (name/profile/preset/
     # target_spec/TTL) must not look like kernel mismatch.
@@ -799,6 +827,7 @@ def fingerprint(s, ts):
     extra = [mode_of(s), s.get('dosban_ports'), s.get('dosban_profile_ports', True), dosban_rate_pps(s),
              sorted(s.get('ignore_ips') or []), bool(s.get('ban_compat')),
              sorted((r['port'], r['proto'], r.get('profile',''), rule_rate_pps(r)) for r in s['rules'] if r['enabled'])]
+    if s.get('lan_ban_exempt'): extra.append(lan_clients(s))
     return 'rev_' + hashlib.sha256(json.dumps([20,ts,enabled,reserved,allows,extra],sort_keys=True,default=str).encode()).hexdigest()[:24]
 
 
@@ -1029,6 +1058,13 @@ def render(s, ts, guard_only=False):
     ignore = [str(ipaddress.IPv4Address(x)) for x in (s.get('ignore_ips') or []) if _valid_ipv4(x)]
     excl = ' ip saddr != { %s }' % ', '.join([str(net) for net in LAN_NETS] + sorted(
         {x for x in ignore if not any(ipaddress.IPv4Address(x) in net for net in LAN_NETS)}))
+    # Option: neither LAN addresses nor the connections LAN devices open through
+    # this host are judged. The latter by the original source, so that replies pass too;
+    # packets without conntrack have none and are judged as before.
+    lan_src = lan_conn = ''
+    if s.get('lan_ban_exempt'):
+        lan_src = ' ip saddr != { %s }' % ', '.join(map(str, LAN_NETS))
+        lan_conn = ' ct original ip saddr != { %s }' % ', '.join(lan_clients(s))
     connlimit = []
     if live_allows(s) and not guard_only:
         connlimit = [' set connlimit {','  type ipv4_addr; size 65535; flags dynamic;',' }']
@@ -1047,15 +1083,15 @@ def render(s, ts, guard_only=False):
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
         _dosban_rate = dosban_rate_pps(s)
         # One meter per port: nft 1.0.9 cannot load a name used by two rules.
-        ban = [f'  iifname != "{TS_IF}" ip saddr @ban counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop',
+        ban = [f'  iifname != "{TS_IF}" ip saddr @ban{lan_src} counter drop', f'  iifname != "{TS_IF}" ip saddr @blocklist{lan_src} counter drop',
                *[f'  iifname != "{TS_IF}" fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         pre = ban + pre
         # Replies to this host's own requests pass even from a banned source:
         # a flood with a forged source must not cut it off from, say, its DNS
         # server. The blocklist cannot be influenced that way and comes first.
-        local = [f'  iifname != "{TS_IF}" ip saddr @blocklist counter drop', replies,
-                 f'  iifname != "{TS_IF}" ip saddr @ban counter drop', *closed]
+        local = [f'  iifname != "{TS_IF}" ip saddr @blocklist{lan_src} counter drop', replies,
+                 f'  iifname != "{TS_IF}" ip saddr @ban{lan_src} counter drop', *closed]
     pre += pre_closed  # last: after the allow DNAT and the ban rules
     return '\n'.join([f'table ip {TABLE} {{', f' chain {rev} {{ }}',*connlimit,
         ' chain prerouting {','  type nat hook prerouting priority -101; policy accept;',*pre,' }',
@@ -1065,7 +1101,8 @@ def render(s, ts, guard_only=False):
         f'  iifname "{TS_IF}" jump gate',f'  oifname "{TS_IF}" jump gate',
         # Both directions, allow or not: otherwise the game server keeps
         # sending to a source that was just banned.
-        *([f'  {side} @{name} counter drop' for name in ('ban','blocklist')
+        *([f'  {side} @{name}{lan_src.replace("saddr", side[-5:])}{which} counter drop' for name in ('ban','blocklist')
+           for which in ([lan_conn, ' ct state invalid,untracked'] if lan_conn else [''])
            for side in (f'iifname != "{TS_IF}" ip saddr', f'oifname != "{TS_IF}" ip daddr')]
           if not guard_only else []),
         *allow_fwd,
@@ -1087,6 +1124,7 @@ def render(s, ts, guard_only=False):
 
 BAN_ELEMENTS_FILE = 'ban-elements.json'
 BAN_STATE_FILE = 'ban-history.json'
+BLOCKLIST_EXEMPT_FILE = 'blocklist-exempt.json'
 BLOCKLIST_MAX_FEED_BYTES = 5_000_000
 BLOCKLIST_MAX_ENTRIES = 200_000
 
@@ -1348,6 +1386,48 @@ def unban_ip(ip):
         pass
     return ip
 
+def blocklist_exempt(strict=False):
+    """Addresses an admin took off the blocklist for good."""
+    try:
+        data = json.loads((DIR / BLOCKLIST_EXEMPT_FILE).read_text())
+        if not isinstance(data, list): raise ValueError('not a list')
+    except FileNotFoundError: return set()
+    except (OSError, ValueError) as e:
+        if strict: raise ValueError(f'Cannot read {DIR / BLOCKLIST_EXEMPT_FILE}; repair or delete it first: {e}') from None
+        print(f'WARNING: cannot read {BLOCKLIST_EXEMPT_FILE}, no blocklist exemption applies: {e}', file=sys.stderr)
+        return set()
+    return {x for x in data if isinstance(x,str) and _valid_ipv4(x)}
+
+def blocklisted(ip):
+    parts = _ban_element_parts(_load_persisted_set_elements().get('blocklist'))
+    return cut_out(parts, [ip]) != parts
+
+def load_blocklist(parts):
+    # Single nft transaction: flush+add commit atomically, so a failed
+    # load leaves the previous blocklist intact (never empty).
+    return nft_script(f'flush set ip {TABLE} blocklist\n'
+                      + (f'add element ip {TABLE} blocklist {{ {", ".join(parts)} }}\n' if parts else ''), timeout=120)
+
+def exempt_from_blocklist(ip, remove=False):
+    """Take an address off the blocklist, now and after every update.
+    Removing the exemption takes effect with the next update-blocklist."""
+    ip = str(ipaddress.IPv4Address(ip))
+    exempt = blocklist_exempt(strict=True)  # never overwrite what cannot be read
+    if remove and ip not in exempt: raise ValueError(f'Not exempt from the blocklist: {ip}')
+    write_private(DIR / BLOCKLIST_EXEMPT_FILE, json.dumps(sorted(exempt - {ip} if remove else exempt | {ip})))
+    if remove: return ip
+    live = dump_set_elements().get('blocklist')  # also saves both sets
+    if live is None and inspect() is not None:
+        raise RuntimeError(f'{ip} is recorded as exempt, but the kernel set could not be read; run apply')
+    saved = _load_persisted_set_elements()
+    parts = _ban_element_parts(live or saved.get('blocklist')); left = cut_out(parts, [ip])
+    if left != parts:
+        if live:
+            err = load_blocklist(left)
+            if err: raise RuntimeError(f'{ip} is recorded as exempt, but still blocked in the kernel; run apply: {err[:200]}')
+        saved['blocklist'] = left; _persist_set_elements(saved)
+    return ip
+
 def dump_set_elements():
     out = {}
     for name in ('ban','blocklist'):
@@ -1380,6 +1460,7 @@ def restore_set_elements(saved, now=None):
             lan = {ip for ip,_ in _ban_episodes(elems, now) if any(ipaddress.IPv4Address(ip) in net for net in LAN_NETS)}
             elems = [e for e in elems if (e.get('ip') or (e.get('elem') or {}).get('val') if isinstance(e, dict) else e) not in lan]
         parts = _ban_element_parts(elems, now)
+        if name == 'blocklist': parts = cut_out(parts, blocklist_exempt())
         if parts:
             err = nft_script(f'add element ip {TABLE} {name} {{ {", ".join(parts)} }}\n')
             if err: print(f'WARNING: could not restore the {name} set: {err[:200]}', file=sys.stderr)
@@ -1690,7 +1771,7 @@ def apply_expiry(s, now, boot=False):
 
 
 def sync_profiles(s, config):
-    s = dict(s); s['mode'] = config.get('mode') or 'both'; s['dosban_ports'] = config.get('dosban_ports'); s['dosban_profile_ports'] = config.get('dosban_profile_ports', True); s['dosban_rate_pps'] = config.get('dosban_rate_pps', 200); s['ignore_ips'] = (config.get('discord') or {}).get('ignore_ips') or []; s['allow_global_targets'] = bool(config.get('allow_global_targets'))
+    s = dict(s); s['mode'] = config.get('mode') or 'both'; s['dosban_ports'] = config.get('dosban_ports'); s['dosban_profile_ports'] = config.get('dosban_profile_ports', True); s['dosban_rate_pps'] = config.get('dosban_rate_pps', 200); s['ignore_ips'] = (config.get('discord') or {}).get('ignore_ips') or []; s['allow_global_targets'] = bool(config.get('allow_global_targets')); s['lan_ban_exempt'] = bool(config.get('lan_ban_exempt'))
     # Update declared profiles only; never delete undeclared profiles or enable new ports.
     new=copy.deepcopy(s)
     for name,item in config.get('profiles',{}).items():
@@ -2157,7 +2238,8 @@ def parse_blocklist_text(text):
             net = ipaddress.IPv4Network(tok, strict=False)
         except ValueError:
             continue
-        if net.is_global:
+        # is_global looks at both ends only: a wide network may still cover the LAN.
+        if net.is_global and not any(net.overlaps(x) for x in (*LAN_NETS, TS_NET)):
             nets.append(str(net))
     return nets
 
@@ -2183,14 +2265,9 @@ def fetch_blocklist(feeds=None):
 
 def update_blocklist(feeds=None, uniq=None):
     if uniq is None: uniq = fetch_blocklist(feeds)
-    # Single nft transaction: flush+add commit atomically, so a failed
-    # load leaves the previous blocklist intact (never empty).
-    batch = (f'flush set ip {TABLE} blocklist\n'
-             f'add element ip {TABLE} blocklist {{ %s }}\n' % ', '.join(uniq))
-    r = subprocess.run(['nft', '-f', '-'], input=batch,
-                       capture_output=True, text=True, timeout=120, check=False)
-    if r.returncode != 0:
-        raise ValueError('nft blocklist load failed (old list kept): ' + r.stderr.strip()[:200])
+    uniq = cut_out(uniq, blocklist_exempt())
+    err = load_blocklist(uniq)
+    if err: raise ValueError('nft blocklist load failed (old list kept): ' + err[:200])
     saved = _load_persisted_set_elements(); saved['blocklist'] = uniq
     _persist_set_elements(saved)
     return len(uniq)
@@ -2951,6 +3028,8 @@ def main_once():
     sub.add_parser('allows',help='List source-IP allows')
     p=sub.add_parser('unban',help='Remove an IP from the BAN set and BAN history')
     p.add_argument('ip')
+    p=sub.add_parser('blocklist-exempt',help='Take an IP off the blocklist for good (without IP: list them)')
+    p.add_argument('ip',nargs='?'); p.add_argument('--remove',action='store_true',help='end the exemption, from the next update-blocklist on')
     sub.add_parser('nft-check',help='Show which rule set this host supports (changes nothing)')
     sub.add_parser('boot-guard',help='Close registered ports before the network starts (boot only; opens nothing)')
     sub.add_parser('sync-bans',help='Count nft-caused bans toward history/permanent BAN')
@@ -3088,7 +3167,17 @@ def main_once():
         if args.cmd=='list' and args.profile is not None and not any(r.get('profile','')==args.profile for r in s['rules']):
             raise ValueError(f'Unknown profile: {args.profile!r}')
         if args.cmd=='update-blocklist': print('OK: blocklist %d entries' % update_blocklist(uniq=blocklist)); return
-        if args.cmd=='unban': print('OK: unbanned', unban_ip(args.ip)); return
+        if args.cmd=='unban':
+            ip=unban_ip(args.ip); print('OK: unbanned', ip)
+            if blocklisted(ip): print(f'WARNING: {ip} is on the blocklist and stays blocked; to lift that: game-share blocklist-exempt {ip}',file=sys.stderr)
+            return
+        if args.cmd=='blocklist-exempt':
+            if args.ip is None:
+                if args.remove: raise ValueError('--remove needs an IP')
+                print('\n'.join(sorted(blocklist_exempt(),key=ipaddress.IPv4Address)) or 'No blocklist exemptions'); return
+            ip=exempt_from_blocklist(args.ip,args.remove)
+            print(f'OK: {ip} is '+('no longer exempt; run update-blocklist to block it again if it is listed' if args.remove
+                                   else 'exempt from the blocklist (a ban is separate: unban)')); return
         if args.cmd=='doctor': return doctor(s, config_path, explicit_config)
         if args.cmd=='export': print(json.dumps(s,indent=2,ensure_ascii=False)); return
         if args.cmd=='profiles':
@@ -3369,6 +3458,9 @@ def main_once():
             if args.link: print(STILL_BANNED)  # the bot tells the visitor
             print(f'WARNING: {new_allow["ip"]} is still banned; the allow has no effect until "game-share unban {new_allow["ip"]}"'
                   +(' or the ban ends' if args.link else ''),file=sys.stderr)
+        if new_allow and blocklisted(new_allow['ip']):
+            if args.link: print(STILL_BANNED)
+            print(f'WARNING: {new_allow["ip"]} is on the blocklist; the allow has no effect until "game-share blocklist-exempt {new_allow["ip"]}"',file=sys.stderr)
         if unallow_ban:
             ban_ip(unallow_ban,args.revoke); dump_set_elements()  # the latter also saves the ban
         flush_moved(targets_before,s)
