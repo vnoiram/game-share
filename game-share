@@ -2563,7 +2563,7 @@ class CertLoader:
     not match yet (halfway through a copy), the previous pair stays in use."""
     def __init__(self, cert, key):
         self.paths = (cert, key)
-        self.seen = self.stamp()
+        self.seen = self.warned = self.stamp()
         try: self.context = self.load()
         except (OSError, ValueError) as e:
             raise ValueError(f'cannot load discord.tls_cert / tls_key: {e}') from None
@@ -2584,10 +2584,11 @@ class CertLoader:
     def current(self):
         stamp = self.stamp()  # before loading: a change during it is seen next time
         if stamp != self.seen:
-            self.seen = stamp
-            try: self.context = self.load()
+            # Tried again on every connection until it works; reported once.
+            try: self.context = self.load(); self.seen = self.warned = stamp
             except (OSError, ValueError) as e:
-                print(f'WARNING: renewed certificate not usable, keeping the previous one: {e}', file=sys.stderr)
+                if stamp != self.warned: print(f'WARNING: renewed certificate not usable, keeping the previous one: {e}', file=sys.stderr)
+                self.warned = stamp
         return self.context
 
 
@@ -2709,7 +2710,7 @@ def run_bot(config_path):
                        + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
             else:
                 tokens[h] = t  # a failed redeem does not consume the link
-                ensure_server()
+                try_ensure_server()
             self.send_response(200 if ok else 403)
             self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
             self.wfile.write(('許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
@@ -2765,6 +2766,10 @@ def run_bot(config_path):
     def ensure_server():
         with server_lock:
             if 'server' not in server_holder: start_server()
+    def try_ensure_server():
+        try: ensure_server(); return True
+        except (OSError, ValueError) as e:
+            print(f'WARNING: web endpoint not started: {e}', file=sys.stderr); return False
     def start_server():
         bind = cfg.get('http_bind', '127.0.0.1')
         if cfg.get('trust_forwarded_for') and bind not in ('127.0.0.1', '::1', 'localhost'):
@@ -2782,6 +2787,11 @@ def run_bot(config_path):
                         conn, server_side=True,
                         do_handshake_on_connect=False), addr  # handshake in the handler thread, not here
                 except BaseException: conn.close(); raise
+            def handle_error(self, request, client_address):
+                # Scanners and dropped connections are no news; the rest is.
+                import ssl
+                if not isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError)):
+                    super().handle_error(request, client_address)
         srv = Server((bind, cfg.get('http_port', 8765)), Handler)
         server_holder['server'] = srv
         threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -2847,9 +2857,8 @@ def run_bot(config_path):
                 f'試行回数制限中です（{window}秒に{limit}回まで）', ephemeral=True); return
         seg, tok = issue_token(tokens, str(interaction.user.id), chosen,
                                clamp_token_ttl(cfg.get('token_ttl', 300)))
-        try: ensure_server()
-        except (OSError, ValueError) as e:
-            print(f'WARNING: web endpoint not started: {e}', file=sys.stderr)
+        if not try_ensure_server():
+            tokens.pop(hashlib.sha256(tok.encode()).hexdigest(), None)  # nobody got this link
             await interaction.response.send_message('URLの受け口を開始できませんでした。管理者に連絡してください', ephemeral=True); return
         record_last_profile(last_profiles, str(interaction.user.id), chosen)
         save_tokens()
@@ -3038,8 +3047,7 @@ def run_bot(config_path):
         def reopen_server():
             # A bad certificate must not stop the renewals; tried again every round.
             if cfg.get('webhook_secret') or any(t['expires'] > int(time.time()) for t in list(tokens.values())):
-                try: ensure_server()
-                except (OSError, ValueError) as e: print(f'WARNING: web endpoint not started: {e}', file=sys.stderr)
+                try_ensure_server()
         reopen_server()
         prev_counters = {}
         if loop_holder.get('ticker'): return

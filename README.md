@@ -584,9 +584,9 @@ HTTPS をリバースプロキシやトンネルに任せる場合、この節�
 | DNS-01 | なし | DNS 事業者の API を certbot のプラグインなどで操作できる |
 | HTTP-01（standalone） | 80 | DNS を自動で操作できない |
 
-確認に使うポートは 80 に固定で、変更できません。取得した証明書は、どのポートの HTTPS でも使えます（例: `https://games.example.com:8765`）。
+確認に使うポートは 80 に固定で、変更できません。取得した証明書は、どのポートの HTTPS でも使えます（例: `https://games.example.com:8765`）。bot は非 root なので、1024 未満のポートでは待ち受けられません。443 で公開する場合は、ルーターなどで 443 を `http_port` へ転送してください。
 
-DNS-01 の例です。プラグイン名と認証情報の書き方は、DNS 事業者ごとに違います。
+DNS-01 の例です。プラグイン名と認証情報の書き方は、DNS 事業者ごとに違います。プラグインは別途インストールし、認証情報のファイルは `chmod 600` にしてください。
 
 ```sh
 certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/dns.ini -d games.example.com

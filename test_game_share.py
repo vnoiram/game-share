@@ -1737,7 +1737,17 @@ class BotHttpTests(unittest.TestCase):
      self.assertEqual(err.getvalue().count('keeping the previous one'),1)
      cert.write_bytes(bc); self.assertEqual(self.served(cfg),bc)
      cert.unlink(); self.assertEqual(self.served(cfg),bc)
-     cert.write_bytes(bc); self.assertEqual(self.served(cfg),bc)
+     # A passing failure (e.g. no free file descriptor) is not final.
+     cert.write_bytes(ac); key.write_bytes(ak)
+     with patch.object(g.CertLoader,'load',side_effect=OSError('busy')): self.assertEqual(self.served(cfg),bc)
+     self.assertEqual(self.served(cfg),ac)
+     # Plain HTTP on the TLS port leaves no traceback.
+     import socket
+     with socket.create_connection(('127.0.0.1',json.loads(cfg.read_text())['discord']['http_port']),5) as c:
+      c.sendall(b'GET / HTTP/1.0\r\n\r\n')
+      try: c.recv(99)
+      except OSError: pass
+     time.sleep(0.2); self.assertNotIn('Traceback',err.getvalue())
    self.run_bot(body,tls_cert=str(cert),tls_key=str(key))
  @unittest.skipUnless(shutil.which('openssl'),'openssl not installed')
  def test_bad_certificate_does_not_keep_the_port(self):
@@ -1748,6 +1758,8 @@ class BotHttpTests(unittest.TestCase):
      self.assertIn('開始できません',invoke('allow',profile='MC')); self.assertIn('tls_cert',err.getvalue())
     cert.write_bytes(c)
     self.assertIn('https://',invoke('allow',profile='MC')); self.assertEqual(self.served(cfg),c)
+    # The link nobody received is gone.
+    self.assertEqual(len(json.loads((cfg.parent/'bot-tokens.json').read_text())['tokens']),1)
    self.run_bot(body,tls_cert=str(cert),tls_key=str(tmp/'a.key'),public_base_url='https://games.example.com')
  def test_bad_certificate_at_startup_does_not_stop_renewals(self):
   import asyncio
