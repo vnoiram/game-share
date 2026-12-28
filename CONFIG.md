@@ -415,6 +415,7 @@ Discord から変更できません（`/gs-config profile-toggle` は常に拒�
 
 `guild_id` を設定すると、スラッシュコマンドはそのサーバーへ即時同期されます。
 省略時はグローバル同期で、反映まで数分かかる場合があります。
+設定すると、`/allow` はそのサーバー以外では使えません。
 
 `config_via_discord: false` で、Discord からの設定変更をすべて禁止できます。
 日常設定もサーバー側のみになります。
@@ -441,7 +442,7 @@ config に書くと bot のグループからも読めるため、環境変数�
 | 対象 | 反映方法 |
 |---|---|
 | `mode`、`dosban_ports`、`dosban_profile_ports`、`dosban_rate_pps`、`lan_ban_exempt`、`profiles`、`ignore_ips`（nft 側） | `sync-config` |
-| `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時に再読込。bot 再起動不要 |
+| `admin_user_ids`、`allowed_user_ids`、`allowed_role_id`、`allowed_channel_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret`、`allow_ttl`、`max_allow_lifetime`、`token_ttl`、`public_ip`、`notify_channel_id`、`voice_channel_ids` | bot がコマンド実行時と 5 分ごとに再読込。bot 再起動不要 |
 | `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
 | `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
 | 上記以外の `discord.*` | bot 再起動 |

@@ -2592,6 +2592,17 @@ class CertLoader:
         return self.context
 
 
+LINK_DEAD = 'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n'
+NO_IPV4 = 'IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
+ALLOW_PAGE = """<!DOCTYPE html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>game-share</title>
+<form method="post"><p>自動で進まない場合は、ボタンを押してください。</p>
+<button>このIPを許可する</button></form>
+<script>document.forms[0].submit()</script></html>
+"""
+
+
 def run_bot(config_path):
     """Discord bot: /allow issues a one-time URL; opening it records the
     visitor's global IP and allows it to the profile via `allow`.
@@ -2640,12 +2651,13 @@ def run_bot(config_path):
     if _seg_created: save_tokens()
     def helper(op, **req):
         # Everything privileged goes through bot-helper.
-        return subprocess.run(helper_command(), input=json.dumps(dict(req, op=op)),
-                              capture_output=True, text=True, timeout=200, check=False)
-    def try_helper(op, **req):
-        try: r = helper(op, **req)
+        try:
+            return subprocess.run(helper_command(), input=json.dumps(dict(req, op=op)),
+                                  capture_output=True, text=True, timeout=200, check=False)
         except (OSError, subprocess.SubprocessError) as e:
-            print(f'WARNING: bot-helper {op}: {e}', file=sys.stderr); return False
+            return subprocess.CompletedProcess([], 1, '', f'bot-helper: {e}')
+    def try_helper(op, **req):
+        r = helper(op, **req)
         if r.returncode: print(f'WARNING: bot-helper {op}: {r.stderr.strip()[-300:]}', file=sys.stderr)
         return r if r.returncode == 0 else False
     intents = discord.Intents.default(); intents.presences = True; intents.members = True
@@ -2683,49 +2695,61 @@ def run_bot(config_path):
                     self.send_response(200); self.send_header('Content-Length', str(len(data)))
                     self.end_headers(); self.wfile.write(data); return
                 self.send_response(404); self.end_headers(); return
+            # Opening the link only shows a page that submits itself: chat
+            # previews and link scanners fetch URLs too, and would use up the
+            # link and get their own address allowed.
+            if self.find_link(u)[1] is None: self.reply(403, LINK_DEAD); return
+            if not _valid_ipv4(self.client_ip()): self.reply(400, NO_IPV4); return
+            self.reply(200, ALLOW_PAGE, 'text/html')
+        def reply(self, code, text, kind='text/plain'):
+            data = text.encode()
+            self.send_response(code)
+            self.send_header('Content-Type', kind + '; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Referrer-Policy', 'no-referrer')  # the URL is the secret
+            self.end_headers(); self.wfile.write(data)
+        def find_link(self, u):
+            return verify_allow_link(tokens, startup_seg, u.path,
+                                     (parse_qs(u.query).get('token') or [''])[0])
+        def redeem(self, u):
             with state_lock:
-                h, t = verify_allow_link(
-                    tokens, startup_seg, u.path,
-                    (parse_qs(u.query).get('token') or [''])[0])
+                h, t = self.find_link(u)
                 # Claim it before the slow allow below, so two simultaneous
                 # requests cannot both redeem a one-time link.
                 client_ip = self.client_ip()
                 if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None)
-            if t is None:
-                self.send_response(403); self.end_headers(); return
-            if not _valid_ipv4(client_ip):
-                # Forwarding is IPv4 only; the link stays valid for a retry.
-                self.send_response(400)
-                self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
-                self.wfile.write('IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'.encode()); return
+            if t is None: self.reply(403, LINK_DEAD); return
+            # Forwarding is IPv4 only; the link stays valid for a retry.
+            if not _valid_ipv4(client_ip): self.reply(400, NO_IPV4); return
+            refresh_cfg()
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
-            banned = ok and STILL_BANNED in ok.stdout.splitlines()
-            if ok:
-                old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
-                granted[(t['user'], t['profile'])] = {'ip': client_ip, 'issued': int(time.time()), 'expires': int(time.time()) + duration(cfg.get('allow_ttl','1h'))}
-                save_tokens()
-                if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
-                    notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
-                notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました"
-                       + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
-            else:
+            if not ok:
                 tokens[h] = t  # a failed redeem does not consume the link
                 try_ensure_server()
-            self.send_response(200 if ok else 403)
-            self.send_header('Content-Type', 'text/plain; charset=utf-8'); self.end_headers()
-            self.wfile.write(('許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
-                              '許可しました。ゲームに接続できます。\n' if ok else
-                              'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n').encode())
+                self.reply(403, '許可できませんでした。少し待ってからもう一度開いてください。続く場合は管理者に連絡してください。\n'); return
+            banned = STILL_BANNED in ok.stdout.splitlines()
+            old_ip = old_granted_ip(granted, t['user'], t['profile'], client_ip)
+            granted[(t['user'], t['profile'])] = {'ip': client_ip, 'issued': int(time.time()), 'expires': int(time.time()) + duration(cfg.get('allow_ttl') or '1h')}
+            save_tokens()
+            if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
+                notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
+            notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました"
+                   + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
+            self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
+                            '許可しました。ゲームに接続できます。\n')
         def do_POST(self):
             if http_rate_limited(self.client_ip()):
                 self.send_response(429); self.end_headers(); return
+            u = urlparse(self.path)
+            if u.path != '/webhook': self.redeem(u); return
             # Generic inbound webhook (Discord webhooks are send-only):
             # POST /webhook with X-Game-Share-Secret and JSON
             # {"user": "...", "profile": "..."} returns a one-time URL.
             import hmac
             refresh_cfg()
             secret = cfg.get('webhook_secret')
-            if urlparse(self.path).path != '/webhook' or not isinstance(secret, str) or len(secret) < 16 or not hmac.compare_digest(
+            if not isinstance(secret, str) or len(secret) < 16 or not hmac.compare_digest(
                     self.headers.get('X-Game-Share-Secret', '').encode(), secret.encode()):
                 self.send_response(403); self.end_headers(); return
             try:
@@ -2735,6 +2759,8 @@ def run_bot(config_path):
                 if not isinstance(body, dict): raise ValueError
                 if body.get('profile') is not None and not isinstance(body.get('profile'), str): raise ValueError
                 user, profile = str(body['user']), body.get('profile')
+                # Saved as "user:profile", so a colon would not survive a restart.
+                if not clean_text(user, 80) or ':' in user: raise ValueError
             except (ValueError, KeyError, TypeError):
                 self.send_response(400); self.end_headers(); return
             allowed = [str(x) for x in (cfg.get('allowed_user_ids') or [])]
@@ -2811,9 +2837,20 @@ def run_bot(config_path):
         # without restarting the bot.
         try: fresh = read_config(config_path, required=True).get('discord') or {}
         except Exception: return
-        for k in ('admin_user_ids','allowed_user_ids','rate_limit','locked','config_via_discord','webhook_secret'):
+        # The helper decides by the current file as well, so both agree.
+        for k in ('admin_user_ids','allowed_user_ids','allowed_role_id','allowed_channel_ids','rate_limit','locked',
+                  'config_via_discord','webhook_secret','allow_ttl','max_allow_lifetime','token_ttl','public_ip',
+                  'notify_channel_id','voice_channel_ids'):
             if k in fresh: cfg[k] = fresh[k]
             else: cfg.pop(k, None)  # removing a key (e.g. a secret) must revoke it
+    @tree.error
+    async def on_error(interaction, error):
+        # E.g. a config broken by an edit: without this the user only sees
+        # "the application did not respond".
+        print(f'WARNING: Discord command failed: {error}', file=sys.stderr)
+        r = interaction.response
+        await (interaction.followup.send if r.is_done() else r.send_message)(
+            'エラーで実行できませんでした。管理者に連絡してください', ephemeral=True)
     @tree.command(name='allow', description='自分のIPをゲームポートに許可するURLを発行')
     @app_commands.describe(profile='プロファイル名またはalias（省略時は前回指定したプロファイル）')
     async def allow_cmd(interaction, profile: str = None):
@@ -2822,6 +2859,9 @@ def run_bot(config_path):
         if (fresh.get('mode') or 'both') == 'tailscale':
             await interaction.response.send_message(
                 'mode=tailscale のため公開allowは無効です', ephemeral=True); return
+        if cfg.get('guild_id') and str(interaction.guild_id) != str(cfg['guild_id']):
+            # Commands synced globally earlier stay visible elsewhere.
+            await interaction.response.send_message('このサーバーでは使えません', ephemeral=True); return
         allowed_users = [str(x) for x in (cfg.get('allowed_user_ids') or [])]
         if allowed_users and str(interaction.user.id) not in allowed_users:
             await interaction.response.send_message('許可ユーザーではありません', ephemeral=True); return
@@ -2966,9 +3006,15 @@ def run_bot(config_path):
     tree.add_command(config_group)
     async def revoke_user(uid, **req):
         done = failed = 0
+        with state_lock:  # a link not opened yet would undo this
+            for h, t in list(tokens.items()):
+                if t['user'] == uid: tokens.pop(h, None)
         for (user, profile), g in list(granted.items()):
             if user != uid: continue
             ip = g['ip'] if isinstance(g, dict) else g
+            if req.get('own') and old_granted_ip(granted, user, profile, None) is None:
+                # Someone behind the same router still plays through it.
+                granted.pop((user, profile), None); done += 1; continue
             if await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip, **req): granted.pop((user, profile), None); done += 1
             else: failed += 1
         save_tokens()
@@ -2992,7 +3038,7 @@ def run_bot(config_path):
         await interaction.response.defer(ephemeral=True)
         r = await asyncio.to_thread(helper, 'on', profile=profile)
         await interaction.followup.send(
-            'ON' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
+            'ON' if r.returncode == 0 else (r.stderr or r.stdout)[-500:] or '失敗しました', ephemeral=True)
     @gs_group.command(name='profile-off', description='プロファイルをOFF')
     @admin
     async def profile_off(interaction, profile: str):
@@ -3001,7 +3047,7 @@ def run_bot(config_path):
         await interaction.response.defer(ephemeral=True)
         r = await asyncio.to_thread(helper, 'off', profile=profile)
         await interaction.followup.send(
-            'OFF' if r.returncode == 0 else (r.stderr or r.stdout)[-500:], ephemeral=True)
+            'OFF' if r.returncode == 0 else (r.stderr or r.stdout)[-500:] or '失敗しました', ephemeral=True)
     @gs_group.command(name='revoke', description='指定ユーザーの許可を取り消す')
     @admin
     async def revoke_cmd(interaction, user: discord.User):
@@ -3012,7 +3058,11 @@ def run_bot(config_path):
     @tree.command(name='profiles', description='プロファイル一覧と接続先を表示')
     async def profiles_cmd(interaction):
         await interaction.response.defer(ephemeral=True)
+        refresh_cfg()
         out = await asyncio.to_thread(helper, 'list')
+        if out.returncode:
+            print(f'WARNING: bot-helper list: {out.stderr.strip()[-300:]}', file=sys.stderr)
+            await interaction.followup.send('一覧を取得できませんでした。管理者に連絡してください', ephemeral=True); return
         addr = cfg.get('public_ip') or '(公開IP未設定)'
         rows = []
         for l in out.stdout.splitlines():
@@ -3055,6 +3105,7 @@ def run_bot(config_path):
             # Renewal sources, any of: Discord presence, being in a
             # configured voice channel, or actual game traffic
             # (nft counter growth on the allow forward rules).
+            refresh_cfg()
             online = {str(m.id) for g in client.guilds for m in g.members
                       if m.status != discord.Status.offline}
             voice_ids = set(cfg.get('voice_channel_ids') or [])
@@ -3093,14 +3144,14 @@ def run_bot(config_path):
                 if isinstance(g, dict) and g.get('expires', 0) <= int(time.time()):
                     granted.pop((user, profile), None); save_tokens(); continue
                 issued = g.get('issued', 0) if isinstance(g, dict) else 0
-                max_life = duration(cfg.get('max_allow_lifetime', '24h'))
+                max_life = duration(cfg.get('max_allow_lifetime') or '24h')
                 if issued and int(time.time()) - issued >= max_life:
                     continue  # hard cap: re-knock required after max lifetime
                 if not should_renew_granted(profile, enabled_profiles):
                     continue  # profile OFF (DORMANT): do not extend
                 if user in online or user in in_voice or ip in active_ips:
                     if await asyncio.to_thread(try_helper, 'renew', profile=profile, ip=ip) and isinstance(g, dict):
-                        g['expires'] = int(time.time()) + duration(cfg.get('allow_ttl','1h'))
+                        g['expires'] = int(time.time()) + duration(cfg.get('allow_ttl') or '1h')
                         save_tokens()
         async def ticker():
             while True:

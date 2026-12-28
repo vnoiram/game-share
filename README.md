@@ -474,7 +474,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-URL を開いたときのグローバル IPv4 だけが許可されます。
+URL を開いたときのグローバル IPv4 だけが許可されます。開くと許可の画面が自動で送信されます（JavaScript が無効な場合はボタンを押します）。チャットのリンクプレビューなどが URL を読み込んだだけでは、許可も消費もされません。
 
 - 友人には「ゲームをする端末で、VPN を切って開く」よう伝えてください。
 - URL のドメインは IPv4 専用（A レコードのみ）にしてください。
@@ -498,7 +498,7 @@ bot には Presence Intent と Server Members Intent の有効化が必要です
 ### bot の参加方法（初期設定）
 
 1. https://discord.com/developers/applications で「New Application」を作成します。
-2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent と Server Members Intent を ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。
+2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent と Server Members Intent を ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。他人が自分のサーバーへ bot を追加できないよう、「Installation」の Install Link を None にしてから「Public Bot」を OFF にします。`guild_id` か `allowed_user_ids` の設定も推奨します。
 3. 左メニュー「OAuth2」→「URL Generator」で、スコープ `bot` と `applications.commands` にチェックします。Bot Permissions は最小限（Send Messages 程度）でよいです。生成された URL を開き、参加させたい Discord サーバーを選んで「認証」します。サーバー管理権限が必要です。
 4. bot がサーバーに参加し、オンライン表示になれば参加完了です。スラッシュコマンド `/allow` が候補に出ることを確認してください。グローバル同期は反映まで数分かかる場合があります。`discord.guild_id` を設定すると、そのサーバーへ即時同期されます。
 5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。上の「bot の導入」の手順で起動してください。
@@ -559,7 +559,7 @@ Discord の Webhook は送信専用で、コマンド受信はできません。
 
 bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secret` を設定してください。
 
-`POST /webhook` にヘッダ `X-Game-Share-Secret` と JSON `{"user":"...","profile":"..."}` を送ると、ワンタイム URL を返します。`profile` には alias も書けます。`profile` を省略すると、その `user` が前回指定したプロファイルを使います。応答 JSON には解決後の正規プロファイル名 `profile` も含まれます。
+`POST /webhook` にヘッダ `X-Game-Share-Secret` と JSON `{"user":"...","profile":"..."}` を送ると、ワンタイム URL を返します。`user` は 80 文字以内で、`:` は使えません。`profile` には alias も書けます。`profile` を省略すると、その `user` が前回指定したプロファイルを使います。応答 JSON には解決後の正規プロファイル名 `profile` も含まれます。
 
 シークレット保持者は、任意の許可ユーザー名義で発行できる前提です。シークレットは 16 文字以上が必須です。
 

@@ -1642,7 +1642,7 @@ class BotHttpTests(unittest.TestCase):
   def command(name,**_):
    return lambda f: commands.setdefault(name,f)
   d=types.ModuleType('discord'); d.app_commands=types.SimpleNamespace(
-   CommandTree=lambda c: types.SimpleNamespace(command=command,add_command=lambda x:None),
+   CommandTree=lambda c: types.SimpleNamespace(command=command,add_command=lambda x:None,error=lambda f: commands.setdefault('error',f)),
    Group=lambda **k: types.SimpleNamespace(command=command),describe=lambda **k:(lambda f:f))
   for n in ('VoiceChannel','Role','TextChannel','User','Object'): setattr(d,n,object)
   d.Intents=MagicMock()
@@ -1652,12 +1652,12 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual(argv,['HELPER']); req=json.loads(kw['input']); calls.append(req)
    time.sleep(0.2 if req['op']=='allow' else 0)
    return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout=allow_out if req['op']=='allow' else '',stderr='')
-  def invoke(name,**kw):
+  def invoke(name,uid=7,guild=None,**kw):
    sent=[]
    async def send(text,**_): sent.append(text)
    async def defer(**_): pass
-   i=types.SimpleNamespace(user=types.SimpleNamespace(id=7,roles=[]),channel_id=1,
-    response=types.SimpleNamespace(send_message=send,defer=defer),followup=types.SimpleNamespace(send=send))
+   i=types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=guild,
+    response=types.SimpleNamespace(send_message=send,defer=defer,is_done=lambda:False),followup=types.SimpleNamespace(send=send))
    asyncio.run(commands[name](i,**kw)); return sent[-1]
   with tempfile.TemporaryDirectory() as tmp:
    cfg=Path(tmp)/'config.json'
@@ -1674,7 +1674,11 @@ class BotHttpTests(unittest.TestCase):
  @staticmethod
  def get(url,ip='8.8.8.8'):
   import urllib.request,urllib.error
-  try: return urllib.request.urlopen(urllib.request.Request(url,headers={'X-Forwarded-For':ip}),timeout=5).status
+  # Like a browser: the page submits itself.
+  try:
+   with urllib.request.urlopen(urllib.request.Request(url,headers={'X-Forwarded-For':ip}),timeout=5) as r:
+    if b'method="post"' not in r.read(): return r.status
+   with urllib.request.urlopen(urllib.request.Request(url,data=b'',headers={'X-Forwarded-For':ip}),timeout=5) as r: return r.status
   except urllib.error.HTTPError as e: return e.code
  def test_link_redeemed_once_even_when_raced(self):
   from concurrent.futures import ThreadPoolExecutor
@@ -1696,7 +1700,7 @@ class BotHttpTests(unittest.TestCase):
   for out,text in (('OK: allow\n','ゲームに接続できます'),('OK: allow\n'+g.STILL_BANNED+'\n','BAN中')):
    def body(invoke,calls,cfg):
     url=invoke('allow',profile='MC').split(': ',1)[1]
-    with urllib.request.urlopen(url,timeout=5) as r: self.assertIn(text,r.read().decode())
+    with urllib.request.urlopen(url,data=b'',timeout=5) as r: self.assertIn(text,r.read().decode())
    self.run_bot(body,allow_out=out)
  def test_ipv6_visitor_keeps_link(self):
   def body(invoke,calls,cfg):
@@ -1784,6 +1788,66 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual(cfg.read_text(),before)
    self.assertIn('固定',invoke('token-ttl',seconds=60)); self.assertEqual(len(calls),1)
   self.run_bot(body,locked=['token_ttl'])
+ def test_link_preview_neither_uses_nor_allows(self):
+  import urllib.request
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   for _ in range(3):
+    with urllib.request.urlopen(url,timeout=5) as r: self.assertEqual((r.status,r.headers['Cache-Control']),(200,'no-store'))
+   self.assertEqual(calls,[]); self.assertEqual(self.get(url),200); self.assertEqual(self.get(url),403)
+  self.run_bot(body)
+ def test_dead_link_explains_itself(self):
+  import urllib.request,urllib.error
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1]
+   for data in (None,b''):
+    with self.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen(url+'x',data=data,timeout=5)
+    self.assertIn('/allow',e.exception.read().decode())
+  self.run_bot(body)
+ def test_revoke_voids_links_not_opened_yet(self):
+  import types
+  def body(invoke,calls,cfg):
+   for name,kw in (('unallow',{}),('revoke',{'user':types.SimpleNamespace(id=7)})):
+    url=invoke('allow',profile='MC').split(': ',1)[1]; other=invoke('allow',uid=8,profile='MC').split(': ',1)[1]
+    invoke(name,**kw); self.assertEqual(self.get(url),403); self.assertEqual(self.get(other),200)
+  self.run_bot(body)
+ def test_own_unallow_spares_a_shared_address(self):
+  def body(invoke,calls,cfg):
+   for uid in (7,8): self.assertEqual(self.get(invoke('allow',uid=uid,profile='MC').split(': ',1)[1]),200)
+   self.assertIn('1件',invoke('unallow',uid=7)); self.assertNotIn('revoke',[c['op'] for c in calls])
+   self.assertIn('1件',invoke('unallow',uid=8)); self.assertIn('revoke',[c['op'] for c in calls])
+  self.run_bot(body)
+ def test_server_side_edits_apply_without_restart(self):
+  def body(invoke,calls,cfg):
+   data=json.loads(cfg.read_text()); d=data['discord']
+   d.update(allowed_channel_ids=[2]); cfg.write_text(json.dumps(data)); self.assertIn('チャンネル',invoke('allow',profile='MC'))
+   d.update(allowed_channel_ids=[],allowed_role_id=5); cfg.write_text(json.dumps(data)); self.assertIn('権限',invoke('allow',profile='MC'))
+   d.update(allowed_role_id=None,allow_ttl='6h'); cfg.write_text(json.dumps(data))
+   self.assertEqual(self.get(invoke('allow',profile='MC').split(': ',1)[1]),200)
+   saved=json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']['7:MC']
+   self.assertEqual(saved['expires']-saved['issued'],6*3600)
+  self.run_bot(body)
+ def test_other_guild_is_refused(self):
+  def body(invoke,calls,cfg):
+   self.assertIn('使えません',invoke('allow',guild=2,profile='MC')); self.assertIn('http',invoke('allow',guild=1,profile='MC'))
+  self.run_bot(body,guild_id=1)
+ def test_helper_failure_is_reported(self):
+  def body(invoke,calls,cfg):
+   with patch.object(g,'helper_command',side_effect=OSError('gone')),patch.object(sys,'stderr',io.StringIO()):
+    self.assertIn('取得できません',invoke('profiles')); self.assertIn('gone',invoke('profile-on',profile='MC')); self.assertIn('gone',invoke('status'))
+   with patch.object(sys,'stderr',io.StringIO()): self.assertIn('エラー',invoke('error',error=ValueError('x')))
+  self.run_bot(body)
+ def test_webhook_user_must_survive_saving(self):
+  import urllib.request,urllib.error
+  def body(invoke,calls,cfg):
+   base=json.loads(cfg.read_text())['discord']['public_base_url']; invoke('allow',profile='MC')
+   def post(user):
+    req=urllib.request.Request(base+'/webhook',data=json.dumps({'user':user,'profile':'MC'}).encode(),headers={'X-Game-Share-Secret':'s'*16})
+    try:
+     with urllib.request.urlopen(req,timeout=5) as r: return r.status
+    except urllib.error.HTTPError as e: return e.code
+   self.assertEqual([post('a'),post('a:b'),post('')],[200,400,400])
+  self.run_bot(body,webhook_secret='s'*16)
 
 
 class BotHelperTests(unittest.TestCase):
