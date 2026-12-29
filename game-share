@@ -2372,6 +2372,38 @@ def active_sources(previous, current):
             if key in previous and (n > previous[key] or 0 < n < previous[key])}
 
 
+def release_memory():
+    """Hand back what loading and compiling this program left behind."""
+    import ctypes, gc
+    gc.collect()
+    try: ctypes.CDLL(None).malloc_trim(0)
+    except (AttributeError, OSError, TypeError): pass  # glibc only
+
+
+def bot_client(discord):
+    """Only what the bot uses: commands need no intent, `guilds` brings the
+    channels. No messages and no member list are received or kept."""
+    intents = discord.Intents.none()
+    intents.guilds = intents.voice_states = intents.presences = True
+    return discord.Client(intents=intents, max_messages=None,
+                          member_cache_flags=discord.MemberCacheFlags.none())
+
+
+async def users_around(guilds, users, voice_ids, offline):
+    """(online, in one of the voice channels) among these user IDs."""
+    ids = sorted({int(u) for u in users if re.fullmatch(r'[0-9]{1,20}', u)})  # webhook names are free text
+    online, in_voice = set(), set()
+    for guild in guilds:
+        for channel in map(guild.get_channel, voice_ids):
+            in_voice.update(map(str, getattr(channel, 'voice_states', None) or ()))
+        for i in range(0, len(ids), 100):  # the most Discord takes at once
+            try: members = await guild.query_members(user_ids=ids[i:i+100], limit=100, presences=True, cache=False)
+            except Exception as e:  # asked again next round; the other signs still count
+                print(f'WARNING: Discord did not tell who is online: {e!r}', file=sys.stderr); continue
+            online.update(str(m.id) for m in members if m.status != offline)
+    return online, in_voice & set(users)
+
+
 def parse_allow_pairs(text):
     """{(profile, ip): expiry} from `game-share allows`; names may contain spaces."""
     return {(m[1], m[2]): int(m[3]) for m in re.finditer(r'(?m)^(.+) (\S+) until (\d+) \(', text or '')}
@@ -2841,8 +2873,7 @@ def run_bot(config_path):
         r = helper(op, **req)
         if r.returncode: print(f'WARNING: bot-helper {op}: {r.stderr.strip()[-300:]}', file=sys.stderr)
         return r if r.returncode == 0 else False
-    intents = discord.Intents.default(); intents.presences = True; intents.members = True
-    client = discord.Client(intents=intents)
+    client = bot_client(discord)
     tree = app_commands.CommandTree(client)
     loop_holder = {}
     def notify(text):
@@ -3328,11 +3359,8 @@ def run_bot(config_path):
             # configured voice channel, or actual game traffic
             # (nft counter growth on the allow forward rules).
             refresh_cfg()
-            online = {str(m.id) for g in client.guilds for m in g.members
-                      if m.status != discord.Status.offline}
-            voice_ids = set(cfg.get('voice_channel_ids') or [])
-            in_voice = {str(m.id) for g in client.guilds for m in g.members
-                        if m.voice and m.voice.channel and m.voice.channel.id in voice_ids}
+            online, in_voice = await users_around(client.guilds, {u for u, _ in list(granted)},
+                                                  cfg.get('voice_channel_ids') or [], discord.Status.offline)
             active_ips = set()
             try:
                 out = await asyncio.to_thread(helper, 'counters')
@@ -3387,6 +3415,7 @@ def run_bot(config_path):
         loop_holder['ticker'] = asyncio.create_task(ticker())  # keep a reference
     token = os.environ.get('DISCORD_TOKEN') or cfg.get('token')
     if not token: raise ValueError('DISCORD_TOKEN env or config discord.token is required')
+    release_memory()
     client.run(token)
 
 

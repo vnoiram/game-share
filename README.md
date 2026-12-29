@@ -42,7 +42,7 @@ sudo game-share suspend                                                   # す�
 sudo game-share tui                                                       # 画面で操作
 ```
 
-`public` と `both` では、ON にしたうえで友人の IP を許可します。
+`public` と `both` では、ON にしたうえで友人の IP を許可します。ON だけでは誰も接続できません。
 
 ```sh
 sudo game-share allow Minecraft 203.0.113.5 --ttl 6h

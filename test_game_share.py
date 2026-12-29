@@ -1748,7 +1748,7 @@ class BotHttpTests(unittest.TestCase):
     sync=getattr(getattr(self,'tree',None),'sync',None),copy_global_to=getattr(getattr(self,'tree',None),'copy_global_to',None)),
    Group=lambda **k: types.SimpleNamespace(command=command),describe=lambda **k:(lambda f:f))
   for n in ('VoiceChannel','Role','TextChannel','User','Object'): setattr(d,n,object)
-  d.Intents=MagicMock(); d.Object=lambda id: ('guild',id)
+  d.Intents=MagicMock(); d.MemberCacheFlags=MagicMock(); d.Status=types.SimpleNamespace(offline='offline'); d.Object=lambda id: ('guild',id)
   calls=[]
   def fake_run(argv,**kw):
    # The bot may start nothing but its helper.
@@ -2089,12 +2089,23 @@ class BotBehaviourTests(unittest.TestCase):
  @staticmethod
  def member(uid=7,status='offline',voice=None):
   import types
-  return types.SimpleNamespace(id=uid,status=status,voice=voice and types.SimpleNamespace(channel=types.SimpleNamespace(id=voice)))
+  return types.SimpleNamespace(id=uid,status=status,voice=voice)
+ @staticmethod
+ def guild(members,fail=False):
+  import types
+  asked=[]
+  async def query_members(*,user_ids,limit,presences,cache):
+   asked.append(user_ids); assert len(user_ids)<=limit==100 and presences and not cache
+   if fail: raise TimeoutError
+   return [m for m in members if m.id in user_ids]
+  def get_channel(i):
+   inside={m.id:1 for m in members if m.voice==i}; return types.SimpleNamespace(voice_states=inside) if inside else None
+  return types.SimpleNamespace(query_members=query_members,get_channel=get_channel,asked=asked)
  def rounds(self,n,members=(),during=None,channel=None):
   """Run on_ready and n renewal rounds without the 5 minute pauses."""
   import asyncio,types
-  d=sys.modules['discord']; d.Status=types.SimpleNamespace(offline='offline'); client=d.Client()
-  client.guilds=[types.SimpleNamespace(members=list(members))]; client.get_channel=lambda _: channel
+  client=sys.modules['discord'].Client()
+  client.guilds=[self.guild(list(members))]; client.get_channel=lambda _: channel
   on_ready=next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')
   async def go():
    real,done,seen=asyncio.sleep,asyncio.Event(),[]
@@ -2141,6 +2152,15 @@ class BotBehaviourTests(unittest.TestCase):
     ('expired',(False,False),dict(left=-5)),
     ('allows unreadable',(True,True),dict(live=False,allows_rc=1))):
    with self.subTest(name): self.assertEqual(self.renewal(**on,**kw),want)
+ def test_only_allowed_players_are_looked_up(self):
+  import asyncio
+  m=self.member; around=lambda guilds,users,voice=(): asyncio.run(g.users_around(guilds,users,voice,'offline'))
+  one=self.guild([m(7,'online'),m(8,'online',5),m(9,'idle',5)])
+  self.assertEqual(around([one],{'7','9','webhook user'},[5,6]),({'7','9'},{'9'})); self.assertEqual(one.asked,[[7,9]])
+  idle=self.guild([m(8,'online',5)]); self.assertEqual(around([idle],set(),[5]),(set(),set())); self.assertEqual(idle.asked,[])
+  many=self.guild([m(250,'dnd')]); self.assertEqual(around([many],set(map(str,range(1,251))))[0],{'250'}); self.assertEqual([len(x) for x in many.asked],[100,100,50])
+  with redirect_stderr(io.StringIO()) as err: self.assertEqual(around([self.guild([m(7,'online',5)],fail=True),one],{'7','9'},[5]),({'7','9'},{'7','9'}))
+  self.assertIn('who is online',err.getvalue())
  def test_a_failing_round_does_not_end_renewals(self):
   now=int(time.time()); bad=[RuntimeError('boom')]
   def allows(req):

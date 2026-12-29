@@ -94,12 +94,48 @@ URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有
 
 プロキシ以外から直接届く構成では、`trust_forwarded_for` を無効にしてください。
 
-bot には Presence Intent と Server Members Intent の有効化が必要です。
+bot には Presence Intent の有効化が必要です。Server Members Intent と Message Content Intent は使いません。
+
+### bot のメモリ
+
+bot は、使うものだけを Discord から受け取ります。設定は不要です。
+
+| 対象 | 動作 |
+|---|---|
+| メッセージ | 受信も保存もしない（`max_messages=None`） |
+| メンバー一覧 | 保存しない（`MemberCacheFlags.none()`）。サーバーの人数が増えても、メモリはほとんど増えない |
+| 在席 | 許可中の人だけを、5 分ごとに Discord へ問い合わせる |
+| ボイス | `voice_channel_ids` のチャンネルにいる人だけを見る |
+| 起動時 | 読み込みで使い終わったメモリを OS へ返す（glibc の環境のみ） |
+
+目安は、起動直後で約 55MB です（discord.py 2.7.1、Python 3.14、x86_64、Discord には未接続で測定）。ほかに、許可や 5 分ごとの確認のたびに、約 33MB の補助コマンドが短い時間だけ動きます。
+
+実際の使用量は次で確認できます。
+
+```sh
+systemctl status game-share-bot                     # Memory: の行（systemd）
+grep VmRSS /proc/$(pgrep -of 'game-share bot')/status   # systemd 以外
+```
+
+さらに減らしたい場合:
+
+- `discord.py[voice]` や `[speed]` は入れません。音声も高速化も使っていないためです。
+- 上限を付けたい場合は、`sudo systemctl edit game-share-bot` で `[Service]` に `MemoryHigh=150M` と `MemoryMax=250M` を書きます。補助コマンドの分も含むので、余裕を持たせてください。超えると強制終了され、10 秒後に再起動します。
+- `MALLOC_ARENA_MAX=1`、`PYTHONMALLOC=malloc`、`PYTHONOPTIMIZE=2` は、起動直後の測定では 1MB 程度しか変わらず、効果がありませんでした。
+
+参考リンク:
+
+- [discord.py: A Primer to Gateway Intents](https://discordpy.readthedocs.io/en/stable/intents.html)（Intent とメンバーのキャッシュ）
+- [discord.py: Client](https://discordpy.readthedocs.io/en/stable/api.html#discord.Client)（`max_messages`、`member_cache_flags`、`chunk_guilds_at_startup`）
+- [discord.py: MemberCacheFlags](https://discordpy.readthedocs.io/en/stable/api.html#discord.MemberCacheFlags)
+- [Discord: Request Guild Members](https://docs.discord.com/developers/events/gateway-events#request-guild-members)（ID を指定した問い合わせ）
+- [HostingVibe: How much RAM does a Discord bot need?](https://hosting-vibe.com/guides/discord-bot-ram)（人数ごとの測定例: 1,000 人で 47MB、10 万人で 139MB）
+- [systemd: resource control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)（`MemoryHigh`、`MemoryMax`）
 
 ### bot の参加方法（初期設定）
 
 1. https://discord.com/developers/applications で「New Application」を作成します。
-2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent と Server Members Intent を ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。他人が自分のサーバーへ bot を追加できないよう、「Installation」の Install Link を None にしてから「Public Bot」を OFF にします。`guild_id` か `allowed_user_ids` の設定も推奨します。
+2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent だけを ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。他人が自分のサーバーへ bot を追加できないよう、「Installation」の Install Link を None にしてから「Public Bot」を OFF にします。`guild_id` か `allowed_user_ids` の設定も推奨します。
 3. 左メニュー「OAuth2」→「URL Generator」で、スコープ `bot` と `applications.commands` にチェックします。Bot Permissions は最小限（Send Messages 程度）でよいです。生成された URL を開き、参加させたい Discord サーバーを選んで「認証」します。サーバー管理権限が必要です。
 4. bot がサーバーに参加し、オンライン表示になれば参加完了です。スラッシュコマンド `/allow` が候補に出ることを確認してください。グローバル同期は反映まで数分かかる場合があります。`discord.guild_id` を設定すると、そのサーバーへ即時同期されます。
 5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。上の「bot の導入」の手順で起動してください。
