@@ -2,6 +2,7 @@ import unittest, importlib.machinery, importlib.util, argparse, copy, tempfile, 
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
+REAL_SLEEP=time.sleep
 loader=importlib.machinery.SourceFileLoader('game_share',str(Path(__file__).with_name('game-share')))
 spec=importlib.util.spec_from_loader(loader.name,loader); g=importlib.util.module_from_spec(spec); loader.exec_module(g)
 # Never touch an installed game-share: on a Pi where it is already set up,
@@ -1733,7 +1734,9 @@ class PermanentListTests(unittest.TestCase):
 
 class BotHttpTests(unittest.TestCase):
  """run_bot with a stand-in discord module and the real HTTP endpoint."""
- def run_bot(self,body,allow_rc=0,allow_out='',**disc):
+ longest_sleep=None
+ def run_bot(self,body,allow_rc=0,allow_out='',answers=None,saved=None,top=None,**disc):
+  # answers: op -> (returncode, stdout) of the helper; saved: state left by an earlier run.
   import asyncio,socket,types
   from unittest.mock import MagicMock
   with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
@@ -1741,15 +1744,19 @@ class BotHttpTests(unittest.TestCase):
   def command(name,**_):
    return lambda f: commands.setdefault(name,f)
   d=types.ModuleType('discord'); d.app_commands=types.SimpleNamespace(
-   CommandTree=lambda c: types.SimpleNamespace(command=command,add_command=lambda x:None,error=lambda f: commands.setdefault('error',f)),
+   CommandTree=lambda c: types.SimpleNamespace(command=command,add_command=lambda x:None,error=lambda f: commands.setdefault('error',f),
+    sync=getattr(getattr(self,'tree',None),'sync',None),copy_global_to=getattr(getattr(self,'tree',None),'copy_global_to',None)),
    Group=lambda **k: types.SimpleNamespace(command=command),describe=lambda **k:(lambda f:f))
   for n in ('VoiceChannel','Role','TextChannel','User','Object'): setattr(d,n,object)
-  d.Intents=MagicMock()
+  d.Intents=MagicMock(); d.Object=lambda id: ('guild',id)
   calls=[]
   def fake_run(argv,**kw):
    # The bot may start nothing but its helper.
    self.assertEqual(argv,['HELPER']); req=json.loads(kw['input']); calls.append(req)
    time.sleep(0.2 if req['op']=='allow' else 0)
+   if req['op'] in (answers or {}):
+    a=answers[req['op']]; rc,out=a(req) if callable(a) else a
+    return types.SimpleNamespace(returncode=rc,stdout=out,stderr='')
    return types.SimpleNamespace(returncode=allow_rc if req['op']=='allow' else 0,stdout=allow_out if req['op']=='allow' else '',stderr='')
   def invoke(name,uid=7,guild=None,**kw):
    sent=[]
@@ -1760,15 +1767,34 @@ class BotHttpTests(unittest.TestCase):
    i=types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=guild,
     response=types.SimpleNamespace(send_message=send,defer=defer,is_done=lambda:False),followup=types.SimpleNamespace(send=send))
    asyncio.run(commands[name](i,**kw)); return sent[-1]
+  invoke.commands=commands
   with tempfile.TemporaryDirectory() as tmp:
    cfg=Path(tmp)/'config.json'
    cfg.write_text(json.dumps({'profiles':{'MC':{'preset':'p'}},'discord':dict(
-    {'public_base_url':f'http://127.0.0.1:{port}','http_port':port,'token':'t','admin_user_ids':[7]},**disc)}))
+    {'public_base_url':f'http://127.0.0.1:{port}','http_port':port,'token':'t','admin_user_ids':[7]},**disc),**(top or {})}))
+   if saved is not None: (Path(tmp)/'bot-tokens.json').write_text(json.dumps(saved)); (Path(tmp)/'bot-tokens.json').chmod(0o600)
    client=MagicMock(); d.Client=lambda **k: client
    client.run.side_effect=lambda token: body(invoke,calls,cfg)
-   with patch.dict(sys.modules,{'discord':d}),patch.object(g,'DIR',Path(tmp)/'root-only'),patch.object(g,'BOT_DIR',Path(tmp)),\
+   # The endpoint and its watcher would outlive the test: end both with it.
+   import http.server
+   servers=[]; ended=[]
+   class Server(http.server.ThreadingHTTPServer):
+    def __init__(self,*a,**k): super().__init__(*a,**k); servers.append(self)
+    def serve_forever(self): super().serve_forever(0.01)  # shutdown() waits for this
+   class Clock:
+    def __getattr__(self,name): return getattr(time,name)
+    def sleep(self,s):
+     until=time.monotonic()+(min(s,self.longest) if self.longest else s)
+     while time.monotonic()<until and not ended: REAL_SLEEP(0.01)
+     if ended: raise SystemExit
+   clock=Clock(); clock.longest=self.longest_sleep; self.addCleanup(ended.append,1)
+   with patch.object(g,'time',clock),patch.object(http.server,'ThreadingHTTPServer',Server),patch.dict(sys.modules,{'discord':d}),patch.object(g,'DIR',Path(tmp)/'root-only'),patch.object(g,'BOT_DIR',Path(tmp)),\
         patch.object(g,'helper_command',lambda: ['HELPER']),patch.object(g.subprocess,'run',fake_run):
-    g.run_bot(cfg)
+    try: g.run_bot(cfg)
+    finally:
+     ended.append(1)
+     for x in servers:
+      if x.fileno()!=-1: x.shutdown(); x.server_close()
    self.assertFalse((Path(tmp)/'root-only').exists())  # never touches root's state
    self.assertEqual((Path(tmp)/'bot-tokens.json').stat().st_mode&0o777,0o600)
    client.run.assert_called_once()
@@ -2053,6 +2079,352 @@ class BotHttpTests(unittest.TestCase):
    cfg.write_text('{')
    with patch.object(sys,'stderr',io.StringIO()): self.assertEqual(post('a'),503)
   self.run_bot(body,webhook_secret='s'*16)
+
+
+class BotBehaviourTests(unittest.TestCase):
+ """What friends, admins and strangers can make the bot do."""
+ longest_sleep=None; run_bot=BotHttpTests.run_bot; get=staticmethod(BotHttpTests.get)
+ @staticmethod
+ def link(invoke,**kw): return invoke('allow',**{'profile':'MC',**kw}).split(': ',1)[1].strip('<>')
+ @staticmethod
+ def member(uid=7,status='offline',voice=None):
+  import types
+  return types.SimpleNamespace(id=uid,status=status,voice=voice and types.SimpleNamespace(channel=types.SimpleNamespace(id=voice)))
+ def rounds(self,n,members=(),during=None,channel=None):
+  """Run on_ready and n renewal rounds without the 5 minute pauses."""
+  import asyncio,types
+  d=sys.modules['discord']; d.Status=types.SimpleNamespace(offline='offline'); client=d.Client()
+  client.guilds=[types.SimpleNamespace(members=list(members))]; client.get_channel=lambda _: channel
+  on_ready=next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')
+  async def go():
+   real,done,seen=asyncio.sleep,asyncio.Event(),[]
+   async def pause(s):
+    if s!=300: await real(s); return
+    seen.append(1)
+    if len(seen)>=n: done.set(); await asyncio.Event().wait()
+   with patch.object(asyncio,'sleep',pause):
+    await on_ready(); await asyncio.wait_for(done.wait(),20)
+    if during: await asyncio.to_thread(during); await real(0.05)
+  asyncio.run(go())
+ def renewal(self,members=(),counters=((),()),n=1,issued=60,left=600,live=True,profiles=(0,'MC: 1/1 saved ON\n'),allows_rc=0,**disc):
+  """(renewed?, still granted?) for one player whose allow ends in `left` seconds."""
+  now=int(time.time()); samples=list(counters); out=[]
+  answers={'allows':(allows_rc,f'MC 8.8.8.8 until {now+left} ({left}s left)\n' if live else ''),'profiles':profiles,
+           'counters':lambda req:(0,json.dumps(samples.pop(0) if samples else []))}
+  def body(invoke,calls,cfg):
+   self.rounds(n,members); invoke('allow',profile='MC')  # saves the state
+   out.append(([c for c in calls if c['op']=='renew'],'7:MC' in json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']))
+  self.run_bot(body,answers=answers,saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now-issued,'expires':now+left}}},**disc)
+  renews,kept=out[0]
+  if renews: self.assertEqual(renews[0],{'op':'renew','profile':'MC','ip':'8.8.8.8'})
+  return bool(renews),kept
+ def test_allow_is_renewed_only_while_the_player_is_around(self):
+  m=self.member; busy=[['8.8.8.8','tcp',25565,5]]; more=[['8.8.8.8','tcp',25565,9]]; other=[['9.9.9.9','tcp',25565,9]]
+  for name,want,kw in (
+    ('online',True,dict(members=[m(status='online')])),
+    ('offline',False,dict(members=[m()])),
+    ('someone else online',False,dict(members=[m(uid=8,status='online'),m()])),
+    ('in the voice channel',True,dict(members=[m(voice=5)],voice_channel_ids=[5])),
+    ('in another voice channel',False,dict(members=[m(voice=6)],voice_channel_ids=[5])),
+    ('playing',True,dict(counters=(busy,more),n=2)),
+    ('counter unchanged',False,dict(counters=(busy,busy),n=2)),
+    ('someone else playing',False,dict(counters=(busy+[['9.9.9.9','tcp',25565,5]],busy+other),n=2))):
+   with self.subTest(name): self.assertEqual(self.renewal(**kw),(want,True))
+ def test_being_online_does_not_override_a_stop(self):
+  on=dict(members=[self.member(status='online')])
+  for name,want,kw in (
+    ('maximum lifetime',(False,True),dict(issued=90000)),
+    ('shorter lifetime from the config',(False,True),dict(issued=4000,max_allow_lifetime='1h')),
+    ('profile is off',(False,True),dict(profiles=(0,'MC: 0/1 saved ON\n'))),
+    ('profile state unknown',(False,True),dict(profiles=(1,''))),
+    ('removed on the server',(False,False),dict(live=False)),
+    ('expired',(False,False),dict(left=-5)),
+    ('allows unreadable',(True,True),dict(live=False,allows_rc=1))):
+   with self.subTest(name): self.assertEqual(self.renewal(**on,**kw),want)
+ def test_a_failing_round_does_not_end_renewals(self):
+  now=int(time.time()); bad=[RuntimeError('boom')]
+  def allows(req):
+   if bad: raise bad.pop()
+   return 0,f'MC 8.8.8.8 until {now+600} (600s left)\n'
+  def body(invoke,calls,cfg):
+   with patch.object(sys,'stderr',io.StringIO()) as err: self.rounds(2,[self.member(status='online')])
+   self.assertIn('boom',err.getvalue()); self.assertIn('renew',[c['op'] for c in calls])
+  self.run_bot(body,answers={'allows':allows,'profiles':(0,'MC: 1/1 saved ON\n')},saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now,'expires':now+600}}})
+ def test_notification_tells_measured_from_reported_addresses(self):
+  import types,urllib.request
+  sent=[]
+  async def send(text): sent.append(text)
+  def body(invoke,calls,cfg):
+   def visit():
+    for ip,data in (('8.8.8.8',b''),('2001:db8::1',b'ip=9.9.9.9')):
+     urllib.request.urlopen(urllib.request.Request(links.pop(0),data=data,headers={'X-Forwarded-For':ip}),timeout=5).close()
+   links=[self.link(invoke),self.link(invoke,uid=8)]
+   self.rounds(1,during=visit,channel=types.SimpleNamespace(send=send))
+  self.run_bot(body,trust_forwarded_for=True)
+  self.assertEqual(len(sent),2); self.assertIn('<@7> 8.8.8.8',sent[0]); self.assertNotIn('自己申告',sent[0]); self.assertIn('<@8> 9.9.9.9',sent[1]); self.assertIn('自己申告',sent[1])
+ def test_new_address_replaces_the_old_one(self):
+  def body(invoke,calls,cfg):
+   for ip in ('8.8.8.8','9.9.9.9'): self.assertEqual(self.get(self.link(invoke),ip),200)
+   self.assertEqual([(c['op'],c['ip']) for c in calls],[('allow','8.8.8.8'),('allow','9.9.9.9'),('unallow','8.8.8.8')])
+  self.run_bot(body,trust_forwarded_for=True)
+ def test_endpoint_listens_only_while_a_link_is_outstanding(self):
+  import socket
+  def is_open(cfg):
+   try: socket.create_connection(('127.0.0.1',json.loads(cfg.read_text())['discord']['http_port']),1).close(); return True
+   except OSError: return False
+  def closes(cfg):
+   for _ in range(200):
+    if not is_open(cfg): return True
+    REAL_SLEEP(0.02)
+   return False
+  self.longest_sleep=0.02
+  def body(invoke,calls,cfg):
+   self.assertFalse(is_open(cfg)); url=self.link(invoke); REAL_SLEEP(0.2); self.assertTrue(is_open(cfg))
+   self.assertEqual(self.get(url),200); self.assertTrue(closes(cfg))
+   self.assertEqual(self.get(self.link(invoke)),200)  # opens again
+  self.run_bot(body)
+  def hook(invoke,calls,cfg):
+   self.assertEqual(self.get(self.link(invoke)),200); REAL_SLEEP(0.2); self.assertTrue(is_open(cfg))
+  self.run_bot(hook,webhook_secret='s'*16)
+ def test_forged_client_address_is_impossible_by_configuration(self):
+  def body(invoke,calls,cfg):
+   with patch.object(sys,'stderr',io.StringIO()) as err: self.assertIn('開始できません',invoke('allow',profile='MC'))
+   self.assertIn('spoofing',err.getvalue())
+  self.run_bot(body,trust_forwarded_for=True,http_bind='0.0.0.0')
+ def test_webhook_follows_the_same_limits_as_the_command(self):
+  import urllib.request,urllib.error
+  def post(cfg,secret='s'*16,**req):
+   port=json.loads(cfg.read_text())['discord']['http_port']
+   try:
+    with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/webhook',data=json.dumps(req).encode(),headers={'X-Game-Share-Secret':secret}),timeout=5) as r: return r.status,json.loads(r.read())
+   except urllib.error.HTTPError as e: e.close(); return e.code,None
+  def body(invoke,calls,cfg):
+   self.link(invoke)
+   self.assertEqual(post(cfg,'x'*16,user='7',profile='MC')[0],403)
+   self.assertEqual(post(cfg,user='9',profile='MC')[0],403)      # not an allowed user
+   self.assertEqual(post(cfg,user='7',profile='Hidden')[0],403)  # not offered through Discord
+   for bad in ({'profile':'MC'},{'user':'a:b','profile':'MC'},{'user':'7','profile':5},{'user':'x'*81,'profile':'MC'},{'user':'7','profile':'M'*5000}):
+    self.assertEqual(post(cfg,**bad)[0],400,bad)
+   self.assertEqual(calls,[])
+   code,answer=post(cfg,user='8',profile='mc2'); self.assertEqual((code,answer['profile']),(200,'MC'))
+   self.assertEqual(self.get(answer['url']),200); self.assertEqual(calls[0]['profile'],'MC')
+   self.assertEqual(post(cfg,user='8')[1]['profile'],'MC')       # remembers the last one
+   self.assertEqual(post(cfg,user='8',profile='MC')[0],429)
+   data=json.loads(cfg.read_text()); data['mode']='tailscale'; cfg.write_text(json.dumps(data)); self.assertEqual(post(cfg,user='7',profile='MC')[0],403)
+  self.run_bot(body,webhook_secret='s'*16,allowed_user_ids=[7,8],profiles=['MC'],rate_limit={'max':2,'window_seconds':600},
+   top={'profiles':{'MC':{'preset':'p','aliases':['mc2']},'Hidden':{'preset':'p'}}})
+ def test_allow_command_refusals_issue_no_link(self):
+  def body(invoke,calls,cfg):
+   self.assertIn('指定してください',invoke('allow')); self.assertNotIn('http',invoke('allow',profile='Nope'))
+   self.assertIn('http',invoke('allow',profile='MC')); self.assertIn('http',invoke('allow'))  # the last one again
+   self.assertIn('制限中',invoke('allow')); self.assertIn('http',invoke('allow',uid=8,profile='MC'))
+   data=json.loads(cfg.read_text()); data['mode']='tailscale'; cfg.write_text(json.dumps(data)); self.assertIn('tailscale',invoke('allow',uid=9,profile='MC'))
+   self.assertEqual(len(json.loads((cfg.parent/'bot-tokens.json').read_text())['tokens']),3)
+  self.run_bot(body,rate_limit={'max':2,'window_seconds':600})
+ def test_every_other_command_is_for_admins(self):
+  import inspect,types
+  def body(invoke,calls,cfg):
+   admin=set(invoke.commands)-{'allow','unallow','profiles','error'}; self.assertGreater(len(admin),10)
+   for name in admin:
+    need=[p.name for p in inspect.signature(invoke.commands[name]).parameters.values() if p.name!='interaction' and p.default is p.empty]
+    self.assertIn('管理者ではありません',invoke(name,uid=8,**{k:types.SimpleNamespace(id=5,name='x') for k in need}),name)
+   self.assertEqual(calls,[])
+  self.run_bot(body)
+ SETTINGS=(('voice-add',{'channel':5},'voice_channel_ids',[1,5]),('voice-remove',{'channel':1},'voice_channel_ids',[]),('ttl',{'value':'2h'},'allow_ttl','2h'),
+  ('role',{'role':5},'allowed_role_id',5),('role',{'clear':True},'allowed_role_id',None),('notify-channel',{'channel':5},'notify_channel_id',5),
+  ('public-ip',{'ip':'9.9.9.9'},'public_ip','9.9.9.9'),('token-ttl',{'seconds':60},'token_ttl',60))
+ @staticmethod
+ def args(kw):
+  import types
+  return {k:types.SimpleNamespace(id=v,name='x') if k in ('channel','role') else v for k,v in kw.items()}
+ def test_admin_settings(self):
+  for name,kw,key,value in self.SETTINGS:
+   def saved(invoke,calls,cfg):
+    invoke(name,**self.args(kw)); self.assertEqual(calls,[{'op':'config-set','key':key,'value':value}])
+    self.assertTrue(g.DISCORD_SETTABLE[key](value))  # the root side takes it too
+    self.assertEqual(json.loads(invoke('show').split('\n',1)[1].rsplit('\n',1)[0])[key],value)
+   def locked(invoke,calls,cfg): self.assertIn('固定',invoke(name,**self.args(kw))); self.assertEqual(calls,[])
+   def failed(invoke,calls,cfg):
+    before=invoke('show')
+    with patch.object(sys,'stderr',io.StringIO()): self.assertIn('保存できません',invoke(name,**self.args(kw)))
+    self.assertEqual(invoke('show'),before)
+   with self.subTest(name):
+    self.run_bot(saved,voice_channel_ids=[1]); self.run_bot(locked,voice_channel_ids=[1],locked=[key]); self.run_bot(locked,config_via_discord=False)
+    self.run_bot(failed,voice_channel_ids=[1],answers={'config-set':(1,'')})
+ def test_invalid_admin_settings_are_not_sent(self):
+  def body(invoke,calls,cfg):
+   for name,kw in (('ttl',{'value':'99d'}),('ttl',{'value':'x'}),('token-ttl',{'seconds':59}),('token-ttl',{'seconds':3601}),('public-ip',{'ip':'10.0.0.1'}),('public-ip',{'ip':'x'}),('profile-toggle',{'profile':'MC'})):
+    invoke(name,**kw); self.assertEqual(calls,[],(name,kw))
+  self.run_bot(body)
+ def test_failed_revoke_is_reported_and_kept(self):
+  import types
+  now=int(time.time()); state={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now,'expires':now+600}}}
+  def body(invoke,calls,cfg):
+   with patch.object(sys,'stderr',io.StringIO()): self.assertIn('1件は失敗',invoke('revoke',user=types.SimpleNamespace(id=7)))
+   self.assertIn('7:MC',json.loads((cfg.parent/'bot-tokens.json').read_text())['granted'])
+  self.run_bot(body,saved=state,answers={'revoke':(1,'')})
+ def test_profile_switches_accept_an_alias_and_report_failures(self):
+  def body(invoke,calls,cfg):
+   self.assertEqual((invoke('profile-on',profile='mc2'),invoke('profile-off',profile='mc2')),('ON','no such rule'))
+   self.assertEqual(calls,[{'op':'on','profile':'MC'},{'op':'off','profile':'MC'}])
+  self.run_bot(body,top={'profiles':{'MC':{'preset':'p','aliases':['mc2']}}},answers={'off':(1,'no such rule')})
+ def test_profile_list_shows_where_to_connect(self):
+  s=MainTests().state(); s['rules'][0]['profile']='My Game'; out=io.StringIO()
+  with redirect_stdout(out): g.display(s,True)  # what the helper really prints
+  def body(invoke,calls,cfg):
+   text=invoke('profiles',uid=8); self.assertIn('My Game: 9.9.9.9:25565 (tcp) ON',text); self.assertIn('mg -> My Game',text)
+   self.assertNotIn('192.168.',text)  # friends need not see the LAN
+  self.run_bot(body,public_ip='9.9.9.9',top={'profiles':{'My Game':{'preset':'p','aliases':['mg']}}},answers={'list':(0,out.getvalue())})
+ def test_commands_are_registered_where_configured(self):
+  import asyncio
+  from unittest.mock import AsyncMock,MagicMock
+  for guild in (None,5):
+   def body(invoke,calls,cfg):
+    asyncio.run(sys.modules['discord'].Client().setup_hook())
+    self.assertEqual([c.kwargs for c in tree.sync.await_args_list],[{'guild':('guild',5)}] if guild else [{}]); self.assertEqual(tree.copy_global_to.called,bool(guild))
+   tree=MagicMock(sync=AsyncMock())
+   self.tree=tree; self.run_bot(body,**({'guild_id':guild} if guild else {}))
+
+
+class OperatorSafetyTests(unittest.TestCase):
+ """Stopping always works, damage is refused, and nothing is changed by looking."""
+ TS='100.100.10.20'
+ def state(self): return MainTests().state()
+ def broken_kernel(self,argv,s):
+  with tempfile.TemporaryDirectory() as d:
+   db=Path(d)/'rules.json'; db.write_text(json.dumps(s)); out=io.StringIO()
+   with patch.object(g,'DIR',Path(d)),patch.object(g,'DB',db),patch.object(g,'ts_ip',return_value=self.TS),patch.object(time,'sleep'),patch.object(g,'schedule_expiry',return_value=True) as armed,\
+        patch.object(g,'inspect',side_effect=RuntimeError('down')),patch.object(sys,'argv',['game-share']+argv),redirect_stdout(out),redirect_stderr(io.StringIO()):
+    error=None
+    try: rc=g.main()
+    except (RuntimeError,ValueError) as e: rc,error=None,str(e)
+   return rc,error,json.loads(db.read_text()),out.getvalue(),armed.called
+ def test_stop_is_recorded_when_the_kernel_cannot_be_read(self):
+  for argv in (['off','1'],['off','--profile','MC']):
+   _,error,saved,_,_=self.broken_kernel(argv,self.state()); self.assertIn('was recorded',error); self.assertFalse(saved['rules'][0]['enabled'])
+  _,error,saved,_,_=self.broken_kernel(['del','1','--yes'],self.state()); self.assertIn('was recorded',error); self.assertEqual((saved['rules'],saved['reserved']),([],[['tcp',25565]]))
+  _,error,saved,_,_=self.broken_kernel(['unreserve','tcp','22','--yes'],dict(self.state(),reserved=[['tcp',25565],['tcp',22]])); self.assertIn('was recorded',error); self.assertEqual(saved['reserved'],[['tcp',25565]])
+ def test_expiry_is_recorded_when_the_kernel_cannot_be_read(self):
+  s=self.state(); s['rules'][0]['expires']=1
+  _,_,saved,_,armed=self.broken_kernel(['expire'],s); self.assertFalse(saved['rules'][0]['enabled']); self.assertTrue(armed)
+ def test_starting_is_refused_when_the_kernel_cannot_be_read(self):
+  s=self.state(); s['rules'][0]['enabled']=False
+  _,error,saved,_,_=self.broken_kernel(['on','1'],s); self.assertEqual(error,'down'); self.assertFalse(saved['rules'][0]['enabled'])
+ def test_list_still_shows_the_saved_state(self):
+  rc,error,_,out,_=self.broken_kernel(['list'],self.state()); self.assertIsNone(error); self.assertIn('25565',out); self.assertIn('unavailable',out)
+ def test_starting_is_refused_while_the_kernel_differs(self):
+  s=self.state(); s['rules'][0]['enabled']=False; other=self.state()
+  with self.assertRaisesRegex(RuntimeError,'mismatch'): MainTests().run_main(['on','1'],s,inspect_value=live_for(other,self.TS))
+ def test_preview_changes_nothing(self):
+  s=self.state(); s['rules'][0]['expires']=1
+  _,captured,saved,_=MainTests().run_main(['preview'],s,inspect_value=live_for(s,self.TS)); self.assertNotIn('s',captured); self.assertEqual(saved,s); self.assertIn('pending TTL',captured['stderr'])
+ def test_switch_leaves_one_profile_on(self):
+  s=self.state(); s['next_id']=3; s['rules'].append(dict(s['rules'][0],id=2,port=8211,target_port=8211,profile='PW',enabled=False)); s['reserved'].append(['tcp',8211])
+  _,captured,_,_=MainTests().run_main(['switch','PW','--yes'],s,inspect_value=live_for(s,self.TS)); self.assertEqual({r['profile']:r['enabled'] for r in captured['s']['rules']},{'MC':False,'PW':True})
+  with self.assertRaisesRegex(ValueError,'Unknown profile'): MainTests().run_main(['switch','Nope','--yes'],s,inspect_value=live_for(s,self.TS))
+ def test_a_port_in_use_cannot_be_released(self):
+  s=self.state()
+  with self.assertRaisesRegex(ValueError,'still uses'): MainTests().run_main(['unreserve','tcp','25565','--yes'],s,inspect_value=live_for(s,self.TS))
+ def test_damaged_state_is_refused(self):
+  good=self.state(); good.update(last_expire=5,last_ts=self.TS,allow_global_targets=False,allows=[{'profile':'MC','ip':'8.8.8.8','expires':9,'daddr':'9.9.9.9'}]); g.validate(copy.deepcopy(good))
+  bad=[('next_id',0),('next_id','2'),('rules',{}),('reserved',None),('last_expire',-1),('last_ts','x'),('last_ts','8.8.8.8'),('allow_global_targets',1),('allows',{})]
+  for key,value in bad:
+   with self.subTest((key,value)), self.assertRaises(ValueError): g.validate(dict(copy.deepcopy(good),**{key:value}))
+  for part,values in (('allows',[('profile',''),('profile','x'*81),('ip','x'),('ip','10.0.0.1'),('ip','008.8.8.8'),('expires','9'),('expires',-1),('daddr','x'),('daddr','10.0.0.1')]),
+    ('rules',[('id',0),('id',2),('id','1'),('proto','icmp'),('enabled',1),('name','a\nb'),('port',0),('port',65536),('port','25565'),('target_port',0),('target','8.8.8.8'),('target','127.0.0.1'),('target','192.168.1.1; drop'),('expires',-1),('profile','a\nb'),('profile',5)]),
+    ('reserved',[(0,'icmp'),(1,0),(1,'25565')])):
+   for key,value in values:
+    s=copy.deepcopy(good); s[part][0][key]=value
+    with self.subTest((part,key,value)), self.assertRaises(ValueError): g.validate(s)
+  for part,item in (('allows',{}),('allows','x'),('rules',{}),('rules',None),('reserved',['tcp']),('reserved','tcp')):
+   s=copy.deepcopy(good); s[part].append(item)
+   with self.subTest((part,item)), self.assertRaises(ValueError): g.validate(s)
+  s=copy.deepcopy(good); s['rules'].append(copy.deepcopy(s['rules'][0])); self.assertRaises(ValueError,g.validate,s)
+  s=copy.deepcopy(good); s['reserved']=[]; self.assertRaises(ValueError,g.validate,s)
+ def test_oversized_blocklists_are_refused(self):
+  class R(io.BytesIO): pass
+  def fetch(data):
+   with patch.object(g,'open_feed',lambda url,t: R(data)): return g.fetch_blocklist(['u'])
+  self.assertEqual(fetch(b'8.8.8.8\n8.8.8.8\n'),['8.8.8.8/32'])
+  with patch.object(g,'BLOCKLIST_MAX_FEED_BYTES',7), self.assertRaisesRegex(ValueError,'too large'): fetch(b'8.8.8.8\n')
+  with patch.object(g,'BLOCKLIST_MAX_FEED_BYTES',8): self.assertEqual(fetch(b'8.8.8.8\n'),['8.8.8.8/32'])
+  with patch.object(g,'BLOCKLIST_MAX_ENTRIES',1), self.assertRaisesRegex(ValueError,'too many'): fetch(b'8.8.8.8\n9.9.9.9\n')
+  with self.assertRaisesRegex(ValueError,'no entries'): fetch(b'<html>')
+ def test_rate_limit_forgets_idle_visitors_only(self):
+  seen={str(i):[0] for i in range(10001)}; seen['busy']=[950]*5
+  self.assertTrue(g.rate_limited(seen,'busy',5,600,now=1000)); self.assertEqual(set(seen),{'busy'}); self.assertFalse(g.rate_limited(seen,'busy',5,600,now=1551))
+ def test_unusable_routes_are_refused(self):
+  s=self.state(); lan={'dev':'eth0','prefsrc':'192.168.1.2'}
+  def check(route,forward='1\n'):
+   real=Path.read_text
+   with patch.object(g,'run',lambda a: json.dumps([route])),patch.object(Path,'read_text',lambda p,**k: forward if str(p).endswith('ip_forward') else real(p,**k)): g.check_routes(s)
+  check(lan)
+  for route,text in ((dict(lan,type='local'),'this Pi itself'),(dict(lan,gateway='192.168.1.1'),'directly'),({'dev':'lo','prefsrc':'x'},'directly'),({'dev':g.TS_IF,'prefsrc':'x'},'directly'),(dict(lan,type='unreachable'),'directly'),({'dev':'eth0'},'source address')):
+   with self.subTest(text), self.assertRaisesRegex(RuntimeError,text): check(route)
+  with self.assertRaisesRegex(RuntimeError,'forwarding is disabled'): check(lan,'0\n')
+  s['rules'][0]['enabled']=False; check(dict(lan,type='local'),'0\n')
+ def test_doctor_names_the_problem(self):
+  def doctor(s,live='ok',forward='1',boot=True,shot=True,config='{}',routes=None):
+   def run(cmd,data=None):
+    if cmd[0]=='sysctl': return 'net.ipv4.ip_forward = '+forward
+    if cmd[1]=='status' and forward=='ts': raise RuntimeError('stopped')
+    return self.TS
+   with tempfile.TemporaryDirectory() as d:
+    cfg=Path(d)/'c.json'; cfg.write_text(config); out=io.StringIO(); none=Path(d)/'none'
+    # Files of this user are reported as "not root-owned": out of scope here.
+    with patch.object(g,'DIR',none),patch.object(g,'DB',none/'db'),patch.object(g,'run',run),patch.object(g,'ts_ip',return_value=self.TS),patch.object(g,'save'),patch.object(g,'oneshot_present',return_value=shot),\
+         patch.object(g,'inspect',return_value=live_for(s,self.TS) if live=='ok' else live),patch.object(g,'boot_hook_enabled',return_value=boot),patch.object(g,'schedule_expiry',return_value=shot),\
+         patch.object(g,'external_warnings',return_value=[]),patch.object(g,'check_routes',side_effect=routes),redirect_stdout(out): rc=g.doctor(s,cfg)
+    last=[l for l in out.getvalue().splitlines() if l.startswith('Doctor: ')][-1].replace('config permissions','').replace('PROBLEMS: ; ','PROBLEMS: ')
+    return last.removeprefix('Doctor: ').removeprefix('PROBLEMS: ').strip()
+  s=self.state(); self.assertIn(doctor(s),('OK',''))
+  timed=self.state(); timed['rules'][0]['expires']=int(time.time())+600; late=self.state(); late['rules'][0]['expires']=1
+  for text,args in (('forwarding is disabled',dict(s=s,forward='0')),('Tailscale status',dict(s=s,forward='ts')),('mismatch',dict(s=s,live=None)),('foreign',dict(s=s,live=[{'table':{'family':'ip','name':g.TABLE}}])),
+    ('boot hook',dict(s=timed,boot=False)),('no one-shot',dict(s=timed,shot=False)),('expired rules',dict(s=late)),('config/catalog',dict(s=s,config='{"nope":1}')),('no route',dict(s=s,routes=RuntimeError('no route')))):
+   with self.subTest(text): self.assertIn(text,doctor(**args))
+ def test_bot_only_reads_the_config_its_helper_reads(self):
+  with patch.object(g.os,'geteuid',lambda:1000),patch.object(sys,'argv',['game-share','--config',__file__,'bot']),patch.object(g,'run_bot') as bot:
+   with self.assertRaises(ValueError): g.main()
+   bot.assert_not_called()
+ def test_helper_is_the_only_command_run_as_root(self):
+  for have,tool in (({'sudo','doas'},'sudo'),({'doas'},'doas')):
+   with patch.object(g,'cmd_exists',lambda n: n in have),patch.object(g,'cmd_path',lambda n: n): self.assertEqual(g.helper_command()[0::3],[tool,'bot-helper']); self.assertEqual(g.helper_command()[1],'-n')
+
+
+class TuiTests(unittest.TestCase):
+ """Keys pressed -> the CLI command that runs."""
+ def press(self,keys,rules,h=24,w=100):
+  import curses
+  ran=[]; shown=[]
+  class Win:
+   def keypad(self,_): pass
+   def getmaxyx(self): return h,w
+   def erase(self): shown.clear()
+   def addnstr(self,y,x,text,n,style): assert 0<=y<h and n<w; shown.append(text[:n])
+   def refresh(self): pass
+   def getch(self): return next(keys)
+  keys=iter([ord(k) if isinstance(k,str) else k for k in keys]+[ord('q')]*2)  # the first one may only cancel a question
+  def run(argv,**kw): ran.append(argv[2:]); return subprocess.CompletedProcess(argv,0,'OK: done\n','WARNING: careful\n')
+  s={'next_id':9,'rules':rules,'reserved':[[r['proto'],r['port']] for r in rules]}
+  with patch.object(curses,'wrapper',lambda f: f(Win())),patch.object(sys.stdin,'isatty',return_value=True),patch.object(sys.stdout,'isatty',return_value=True,create=True),\
+       patch.object(g,'load',lambda: copy.deepcopy(s)),patch.object(g,'ts_ip',side_effect=RuntimeError('down')),patch.object(g.subprocess,'run',run): g.tui(Path('c.json'))
+  return ran,list(shown)
+ def rule(self,i,profile,enabled,**kw): return dict({'id':i,'name':'n','proto':'tcp','port':1000+i,'target':'192.168.1.9','target_port':1,'enabled':enabled,'profile':profile},**kw)
+ def test_keys(self):
+  import curses
+  A,B,T=self.rule(1,'A',False),self.rule(2,'B',True),self.rule(3,'C',True,expires=9999999999); rows=[A,B,T]; down=curses.KEY_DOWN
+  for keys,want in ((' ',[['on','1']]),([down,' '],[['off','2']]),('p',[['on','--profile','A']]),([down,'p'],[['off','--profile','B']]),
+    ('dy',[['del','1','--yes']]),('dn',[]),('dq',[]),('xy',[['switch','A','--yes']]),('xn',[]),('ay',[['suspend']]),('an',[]),
+    # A running time limit would be lost: ask first.
+    ([down,down,' '],[]),([down,down,' ','y'],[['off','3']]),([down,down,'p','y'],[['off','--profile','C']]),
+    ([down]*9+['d','y'],[['del','3','--yes']]),([curses.KEY_UP,'d','y'],[['del','1','--yes']])):
+   with self.subTest(keys): self.assertEqual(self.press(list(keys),rows)[0],want)
+ def test_screen(self):
+  _,shown=self.press(' ',[self.rule(1,'A',False)]); text='\n'.join(shown)
+  self.assertIn('Kernel unavailable: down',text); self.assertLess(text.index('WARNING: careful'),text.index('OK: done'))
+  self.assertEqual(self.press('d x',[])[0],[]); self.press(' ',[self.rule(i,'A',False) for i in range(1,40)],h=3,w=2)
+ def test_needs_a_terminal(self):
+  with patch.object(sys.stdin,'isatty',return_value=False), self.assertRaisesRegex(RuntimeError,'terminal'): g.tui(Path('c.json'))
 
 
 class BotHelperTests(unittest.TestCase):
