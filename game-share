@@ -2372,6 +2372,13 @@ def active_sources(previous, current):
             if key in previous and (n > previous[key] or 0 < n < previous[key])}
 
 
+def renew_interval(allow_ttl):
+    """Seconds between renewal rounds: an allow must outlive a missed round."""
+    try: ttl = duration(allow_ttl or '1h')
+    except (argparse.ArgumentTypeError, TypeError): ttl = 3600
+    return max(20, min(300, ttl // 3))
+
+
 def release_memory():
     """Hand back what loading and compiling this program left behind."""
     import ctypes, gc
@@ -3410,7 +3417,8 @@ def run_bot(config_path):
                 try: await tick()
                 except Exception as e:  # one bad round must not end all renewals
                     print(f'WARNING: renewal round failed: {e}', file=sys.stderr)
-                await asyncio.sleep(300)
+                waited = 0  # in steps: a shorter TTL set meanwhile counts at once
+                while waited < renew_interval(cfg.get('allow_ttl')): await asyncio.sleep(20); waited += 20
                 reopen_server()
         loop_holder['ticker'] = asyncio.create_task(ticker())  # keep a reference
     token = os.environ.get('DISCORD_TOKEN') or cfg.get('token')

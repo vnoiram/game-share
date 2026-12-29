@@ -2101,16 +2101,18 @@ class BotBehaviourTests(unittest.TestCase):
   def get_channel(i):
    inside={m.id:1 for m in members if m.voice==i}; return types.SimpleNamespace(voice_states=inside) if inside else None
   return types.SimpleNamespace(query_members=query_members,get_channel=get_channel,asked=asked)
- def rounds(self,n,members=(),during=None,channel=None):
+ def rounds(self,n,members=(),during=None,channel=None,ttl='1h'):
   """Run on_ready and n renewal rounds without the 5 minute pauses."""
   import asyncio,types
   client=sys.modules['discord'].Client()
   client.guilds=[self.guild(list(members))]; client.get_channel=lambda _: channel
   on_ready=next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')
   async def go():
-   real,done,seen=asyncio.sleep,asyncio.Event(),[]
+   real,done,seen,steps=asyncio.sleep,asyncio.Event(),[],[]
    async def pause(s):
-    if s!=300: await real(s); return
+    if s!=20: await real(s); return
+    steps.append(1)
+    if len(steps)%(g.renew_interval(ttl)/20): return
     seen.append(1)
     if len(seen)>=n: done.set(); await asyncio.Event().wait()
    with patch.object(asyncio,'sleep',pause):
@@ -2123,7 +2125,7 @@ class BotBehaviourTests(unittest.TestCase):
   answers={'allows':(allows_rc,f'MC 8.8.8.8 until {now+left} ({left}s left)\n' if live else ''),'profiles':profiles,
            'counters':lambda req:(0,json.dumps(samples.pop(0) if samples else []))}
   def body(invoke,calls,cfg):
-   self.rounds(n,members); invoke('allow',profile='MC')  # saves the state
+   self.rounds(n,members,ttl=disc.get('allow_ttl','1h')); invoke('allow',profile='MC')  # saves the state
    out.append(([c for c in calls if c['op']=='renew'],'7:MC' in json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']))
   self.run_bot(body,answers=answers,saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now-issued,'expires':now+left}}},**disc)
   renews,kept=out[0]
@@ -2141,6 +2143,24 @@ class BotBehaviourTests(unittest.TestCase):
     ('counter unchanged',False,dict(counters=(busy,busy),n=2)),
     ('someone else playing',False,dict(counters=(busy+[['9.9.9.9','tcp',25565,5]],busy+other),n=2))):
    with self.subTest(name): self.assertEqual(self.renewal(**kw),(want,True))
+ def test_an_allow_outlives_a_missed_round(self):
+  for ttl,want in (('1m',20),('5m',100),('10m',200),('15m',300),('1h',300),('1d',300),(None,300),('bad',300)): self.assertEqual(g.renew_interval(ttl),want)
+  # The loop itself: with a short TTL the next look comes sooner.
+  import asyncio
+  for ttl,steps in (('1h',15),('1m',1)):
+   now=int(time.time()); slept=[]
+   def body(invoke,calls,cfg):
+    client=sys.modules['discord'].Client(); client.guilds=[self.guild([self.member(status='online')])]; real=asyncio.sleep
+    async def pause(s):
+     if s!=20: await real(s); return
+     slept.append(sum(c['op']=='renew' for c in calls))
+     if slept[-1]==2: await asyncio.Event().wait()
+    async def go():
+     with patch.object(asyncio,'sleep',pause):
+      await next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')()
+      while slept.count(2)<1: await real(0.01)
+    asyncio.run(go()); self.assertEqual(slept.count(1),steps)
+   self.run_bot(body,allow_ttl=ttl,answers={'allows':(0,f'MC 8.8.8.8 until {now+600} (600s left)\n'),'profiles':(0,'MC: 1/1 saved ON\n')},saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now,'expires':now+600}}})
  def test_being_online_does_not_override_a_stop(self):
   on=dict(members=[self.member(status='online')])
   for name,want,kw in (

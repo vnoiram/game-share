@@ -82,7 +82,7 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 Cloudflare、IPoE、共有 IP などの詳細は [NETWORK.md](NETWORK.md) を参照してください。
 
-Discord でログイン中は 5 分ごとに TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。
+Discord でログイン中は 5 分ごと（`allow_ttl` が 15 分より短い場合はその 3 分の 1 ごと）に TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。
 
 延長条件は次のいずれかです。
 
