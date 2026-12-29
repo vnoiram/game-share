@@ -271,6 +271,7 @@ bot を使わない場合（Tailscale のみ、CLI allow のみ）は省略で�
 | `allow_ttl` | `/gs-config ttl` |
 | `allowed_role_id` | `/gs-config role` |
 | `notify_channel_id` | `/gs-config notify-channel` |
+| `expiry_channel_id` | `/gs-config expiry-channel` |
 | `public_ip` | `/gs-config public-ip` |
 | `token_ttl` | `/gs-config token-ttl` |
 
@@ -417,6 +418,7 @@ bot 経由の BAN だけでなく、nft 側の DoS BAN、connlimit BAN からも
 | `profiles` | 文字列の配列 | 任意 | 全プロファイル | bot で `/allow` できるプロファイル名（alias も可、正規名に解決されます） |
 | `voice_channel_ids` | 整数の配列 | 任意 | `[]` | 在席判定に使うボイスチャンネル ID |
 | `notify_channel_id` | 整数または `null` | 任意 | `null` | 許可通知の送信先チャンネル ID |
+| `expiry_channel_id` | 整数または `null` | 任意 | `null` | 許可が切れたことを本人に知らせるチャンネル ID。IP は載せない。`null` なら `notify_channel_id` と同じ |
 | `guild_id` | 整数または `null` | 任意 | `null` | コマンドを即時同期するサーバー ID |
 | `config_via_discord` | 真偽値 | 任意 | `true` | Discord からの設定変更を許可するか |
 | `locked` | 文字列の配列 | 任意 | `[]` | Discord から変更できないキー名の一覧 |
@@ -467,7 +469,7 @@ config に書くと bot のグループからも読めるため、環境変数�
 | `admin_user_ids`、`allowed_user_ids`、`rate_limit`、`locked`、`config_via_discord`、`webhook_secret` | bot がコマンド実行時と 5 分ごとに再読込。bot 再起動不要 |
 | `mode`（`/allow` と webhook の拒否判定） | bot が実行時に再読込 |
 | `profiles.*.aliases`、`discord.profiles`（alias 解決） | CLI は毎回、bot は `/allow`・webhook 実行時に再読込。`sync-config`・bot 再起動不要 |
-| `allowed_role_id`、`allowed_channel_ids`、`allow_ttl`、`max_allow_lifetime`、`token_ttl`、`public_ip`、`notify_channel_id`、`voice_channel_ids` | bot 再起動。`reload_config: true` なら、コマンド実行時と 5 分ごとに再読込 |
+| `allowed_role_id`、`allowed_channel_ids`、`allow_ttl`、`max_allow_lifetime`、`token_ttl`、`public_ip`、`notify_channel_id`、`expiry_channel_id`、`voice_channel_ids` | bot 再起動。`reload_config: true` なら、コマンド実行時と 5 分ごとに再読込 |
 | 上記以外の `discord.*`（`reload_config` 自体を含む） | bot 再起動 |
 | Discord コマンドで変更した値 | 即時反映され、config へ保存 |
 

@@ -72,6 +72,7 @@
     "max_allow_lifetime": "24h",
     "allowed_role_id": null,
     "notify_channel_id": null,
+    "expiry_channel_id": null,
     "guild_id": null,
     "voice_channel_ids": [],
     "profiles": [

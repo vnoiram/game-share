@@ -2173,11 +2173,11 @@ class BotBehaviourTests(unittest.TestCase):
   def get_channel(i):
    inside={m.id:1 for m in members if m.voice==i}; return types.SimpleNamespace(voice_states=inside) if inside else None
   return types.SimpleNamespace(query_members=query_members,get_channel=get_channel,asked=asked)
- def rounds(self,n,members=(),during=None,channel=None,ttl='1h'):
+ def rounds(self,n,members=(),during=None,channel=None,ttl='1h',channels=None):
   """Run on_ready and n renewal rounds without the 5 minute pauses."""
   import asyncio,types
   client=sys.modules['discord'].Client()
-  client.guilds=[self.guild(list(members))]; client.get_channel=lambda _: channel
+  client.guilds=[self.guild(list(members))]; client.get_channel=channels or (lambda _: channel)
   on_ready=next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')
   async def go():
    real,done,seen,steps=asyncio.sleep,asyncio.Event(),[],[]
@@ -2229,7 +2229,7 @@ class BotBehaviourTests(unittest.TestCase):
   async def wait(url,invoke,i): await asyncio.sleep(1.3)
   async def revoke(url,invoke,i): await invoke.commands['unallow'](i)
   ok='<@7> 承認されました（MC） IP: 8.8.8.8\nDiscordがオフラインでゲームもしていない状態が1時間ほど続くか、承認から24時間たつと切れます。切れたら、もう一度 /allow を実行してください'
-  self.assertEqual([g.spoken(x) for x in ('90m','1d','45s')],['1時間30分','24時間','45秒'])
+  self.assertEqual([g.spoken(x) for x in ('90m','1d','90s')],['1時間30分','24時間','1分30秒'])
   self.assertEqual(case(twice),['DELETED',ok])
   self.assertEqual(case(press,broken=True),[ok])     # dismissed by hand
   self.assertEqual(case(press,late=True),[])         # Discord no longer takes changes
@@ -2241,6 +2241,50 @@ class BotBehaviourTests(unittest.TestCase):
    self.assertEqual(case(press,answers={'allow':lambda r:(REAL_SLEEP(1.2),(0,''))[1]}),['DELETED',ok])
    late=case(press,answers={'allow':lambda r:(REAL_SLEEP(1.2),(1,''))[1]}); self.assertEqual(len(late),2); self.assertIn('期限切れ',late[1])
   gone=case(revoke); self.assertIn('DELETED',gone); self.assertTrue(any('URLは取り消されました' in x for x in gone))
+ def test_player_is_told_when_the_allow_has_ended(self):
+  import types
+  now=int(time.time())
+  def told(left,live,known=None,n=1,fail=False,**disc):
+   """What is posted for an allow the bot thinks ends in `left` seconds; live: seconds left at the helper, None: gone."""
+   posts=[]
+   def body(invoke,calls,cfg):
+    client=sys.modules['discord'].Client()
+    def channel(i):
+     async def send(text):
+      if fail: raise RuntimeError('Missing Permissions')
+      posts.append((i,text))
+     return types.SimpleNamespace(id=i,send=send) if i else None
+    self.rounds(n,during=lambda: REAL_SLEEP(.05),channels=channel)
+   self.run_bot(body,saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':now-90,'expires':now+left}}},
+    answers={'allows':(0,'' if live is None else f'MC 8.8.8.8 until {now+live} (x)\n'),'profiles':(0,'MC: 1/1 saved ON\n')},**disc)
+   return posts
+  text='<@7> MC の許可が切れました。遊ぶときは、もう一度 /allow を実行してください'
+  self.assertEqual(told(-5,None,expiry_channel_id=22,notify_channel_id=11),[(22,text)])
+  self.assertEqual(told(-5,None,n=3,notify_channel_id=11),[(11,text)])   # once
+  self.assertEqual(told(3,None,expiry_channel_id=22),[(22,text)])         # gone a moment before we expected
+  self.assertEqual(told(-5,-5,expiry_channel_id=22),[(22,text)])          # not cleaned up yet
+  self.assertEqual(told(-5,None),[])                                      # nowhere to tell it
+  self.assertEqual(told(1800,None,expiry_channel_id=22),[])               # taken away by an admin
+  self.assertEqual(told(-5,900,expiry_channel_id=22),[])                  # extended meanwhile
+  with patch.object(sys,'stderr',io.StringIO()) as err: told(-5,None,fail=True,expiry_channel_id=22)
+  self.assertIn('Missing Permissions',err.getvalue())
+ def test_end_of_an_allow_does_not_wait_for_the_next_round(self):
+  import asyncio
+  now=[1_000_000]; steps=[]; rounds=[]
+  def body(invoke,calls,cfg):
+   client=sys.modules['discord'].Client(); client.guilds=[]; client.get_channel=lambda _: None
+   on_ready=next(c.args[0] for c in client.event.call_args_list if c.args[0].__name__=='on_ready')
+   async def go():
+    done=asyncio.Event()
+    async def pause(s):
+     steps.append(s); now[0]+=s
+     if len(steps)==20: done.set(); await asyncio.Event().wait()
+    with patch.object(asyncio,'sleep',pause),patch.object(g.time,'time',lambda: now[0],create=True):
+     await on_ready(); await done.wait()
+   asyncio.run(go())
+  def allows(req): rounds.append(now[0]-1_000_000); return 0,f'MC 8.8.8.8 until {1_000_070} (x)\n' if now[0]<1_000_070 else ''
+  self.run_bot(body,answers={'allows':allows,'profiles':(0,'MC: 1/1 saved ON\n')},saved={'tokens':{},'granted':{'7:MC':{'ip':'8.8.8.8','issued':999_990,'expires':1_000_070}}})
+  self.assertEqual(rounds,[0,80])  # not 300
  def test_idle_rounds_ask_the_helper_for_nothing_but_the_bans(self):
   # Every call is a sudo run with its log lines, all day long.
   def body(invoke,calls,cfg):
@@ -2386,7 +2430,7 @@ class BotBehaviourTests(unittest.TestCase):
    self.assertEqual(calls,[])
   self.run_bot(body)
  SETTINGS=(('voice-add',{'channel':5},'voice_channel_ids',[1,5]),('voice-remove',{'channel':1},'voice_channel_ids',[]),('ttl',{'value':'2h'},'allow_ttl','2h'),
-  ('role',{'role':5},'allowed_role_id',5),('role',{'clear':True},'allowed_role_id',None),('notify-channel',{'channel':5},'notify_channel_id',5),
+  ('role',{'role':5},'allowed_role_id',5),('role',{'clear':True},'allowed_role_id',None),('notify-channel',{'channel':5},'notify_channel_id',5),('expiry-channel',{'channel':5},'expiry_channel_id',5),
   ('public-ip',{'ip':'9.9.9.9'},'public_ip','9.9.9.9'),('token-ttl',{'seconds':60},'token_ttl',60))
  @staticmethod
  def args(kw):
@@ -2585,23 +2629,23 @@ class DiscordSetupTests(unittest.TestCase):
   self.assertEqual(answers,[]); self.err=err.getvalue(); return out.getvalue()
  def disc(self): return json.loads(self.cfg.read_text())['discord']
  def test_guided_choice_is_written(self):
-  out=self.go(answers=['ali','1','','ali','2','','1','2,3','1','-','y','y'])
+  out=self.go(answers=['ali','1','','ali','2','','1','2,3','1','2','-','y','y'])
   d=self.disc(); self.assertEqual(self.tokens,['abc.d-e_f'])
   self.assertEqual((d['admin_user_ids'],d['allowed_user_ids'],d['allowed_role_id'],d['guild_id']),([200000000000000001],[5,200000000000000002],400000000000000001,self.S))
-  self.assertEqual((d['allowed_channel_ids'],d['notify_channel_id']),([300000000000000005,300000000000000002],300000000000000003))
+  self.assertEqual((d['allowed_channel_ids'],d['notify_channel_id'],d['expiry_channel_id']),([300000000000000005,300000000000000002],300000000000000003,300000000000000005))
   self.assertNotIn('voice_channel_ids',d)  # "none" where nothing was set is no change
   self.assertEqual((d['webhook_secret'],json.loads(self.cfg.read_text())['preset_file'],self.cfg.stat().st_mode&0o777),('keep-me-secret-000','mine.json',0o640))
   self.assertIn('Ali (@alice)',out); self.assertIn('Lobby / #general',out); self.assertIn('"admin_user_ids": [200000000000000001]',out)
   for hidden in ('alibot','SomeBot','@everyone','forum','keep-me','abc.d-e_f'): self.assertNotIn(hidden,out)
  def test_nothing_is_written_without_a_yes(self):
   before=self.cfg.read_text()
-  out=self.go(answers=['','','','','','','n']); self.assertIn('Nothing to change',out)
-  self.go(answers=['','','','1','','','n','n']); self.assertEqual(self.rc,1)
+  out=self.go(answers=['','','','','','','','n']); self.assertIn('Nothing to change',out)
+  self.go(answers=['','','','1','','','','n','n']); self.assertEqual(self.rc,1)
   with self.assertRaisesRegex(RuntimeError,'nothing was changed'): self.go(answers=['','','','1'])  # Ctrl-D half way
   self.assertEqual(self.cfg.read_text(),before)
  def test_choices_can_be_kept_cleared_and_retyped(self):
   self.config(allowed_role_id=400000000000000001,allowed_channel_ids=[300000000000000003],allowed_user_ids=[5])
-  out=self.go(answers=['','-','ali','1','','-','x','9','1 2','','','n','y'])
+  out=self.go(answers=['','-','ali','1','','-','x','9','1 2','','','','n','y'])
   self.assertIn('answer with the numbers',out); self.assertIn('1* @Friends',out); d=self.disc()
   self.assertEqual((d['allowed_user_ids'],d['allowed_role_id'],len(d['allowed_channel_ids']),d.get('guild_id')),([200000000000000001],None,2,None))
  def test_names_as_options(self):
@@ -2629,16 +2673,16 @@ class DiscordSetupTests(unittest.TestCase):
   self.assertEqual(self.cfg.read_text(),before)
  def test_first_steps_are_explained(self):
   self.flags=0; self.guilds=[[],[{'id':str(self.S),'name':'Home'}]]
-  out=self.go(answers=['','','','','','','','n']); self.assertIn('Presence Intent',self.err); self.assertIn('client_id=9&',out)
+  out=self.go(answers=['','','','','','','','','n']); self.assertIn('Presence Intent',self.err); self.assertIn('client_id=9&',out)
   self.guilds=[[]]
   with self.assertRaisesRegex(RuntimeError,'no server'): self.go('--list')
  def test_several_servers(self):
   self.guilds=[{'id':str(self.S),'name':'Home'},{'id':str(self.S2),'name':'Work'}]
   with self.assertRaisesRegex(ValueError,'(?s)add --server.*Work'): self.go('--role','friends')
   self.go('--server','work','--role','friends'); self.assertEqual(self.disc()['guild_id'],self.S2); self.assertIn(f'/guilds/{self.S2}/roles',self.asked)
-  self.asked.clear(); self.go(answers=['','2','','','','','','']); self.assertIn(f'/guilds/{self.S2}/roles',self.asked)
+  self.asked.clear(); self.go(answers=['','2','','','','','','','']); self.assertIn(f'/guilds/{self.S2}/roles',self.asked)
  def test_names_cannot_control_the_terminal(self):
-  out=self.go(answers=['evil','1','','','','','','','n','n']); self.assertIn('a?[31mx',out); self.assertNotIn('\x1b',out)
+  out=self.go(answers=['evil','1','','','','','','','','n','n']); self.assertIn('a?[31mx',out); self.assertNotIn('\x1b',out)
  def test_requests_to_discord(self):
   import urllib.error,email.message
   def head(**k):

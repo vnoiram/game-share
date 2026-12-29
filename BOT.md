@@ -90,7 +90,7 @@ Discord の仕様で、返信を操作できるのはコマンドから 15 分�
 
 Cloudflare、IPoE、共有 IP などの詳細は [NETWORK.md](NETWORK.md) を参照してください。
 
-Discord でログイン中は 5 分ごと（`allow_ttl` が 15 分より短い場合はその 3 分の 1 ごと）に TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。許可が切れたときの通知はありません。遊んでいない間に切れる設計なので、次に遊ぶときに `/allow` をやり直してもらいます。
+Discord でログイン中は 5 分ごと（`allow_ttl` が 15 分より短い場合はその 3 分の 1 ごと）に TTL が延長されます。ログアウト後は `allow_ttl`（既定 1 時間）で失効します。最大寿命は 24 時間です。許可が切れると、1 分以内を目安に `discord.expiry_channel_id` のチャンネルへ本人へのメンション付きで知らせます（IP は載せません）。未設定なら `notify_channel_id` に送り、どちらも未設定なら知らせません。取り消しや `suspend` で終わった場合は知らせません。
 
 延長条件は次のいずれかです。
 
@@ -166,7 +166,7 @@ Beginning of a username or nickname (Enter: done, -: clear the list): ali
 Numbers, separated by commas (Enter: skip, -: none): 1
 ```
 
-管理者、`/allow` を使える人・ロール・チャンネル、通知先、在席判定のボイスチャンネル、サーバーの順に聞きます。最後に書き込む内容を表示し、`y` と答えたときだけ保存します。
+管理者、`/allow` を使える人・ロール・チャンネル、通知先、期限切れの通知先、在席判定のボイスチャンネル、サーバーの順に聞きます。最後に書き込む内容を表示し、`y` と答えたときだけ保存します。
 
 - トークンは `bot.env`（OpenRC は `/etc/conf.d/game-share-bot`）から読みます。書かれていなければ入力を求め、そのファイルに保存します。
 - bot がまだどのサーバーにもいなければ招待用の URL を、Presence Intent が OFF なら警告を表示します。
@@ -203,7 +203,7 @@ Discord 側では、管理者が `/gs-config setup` を実行すると、設定�
 設定は Discord コマンドでも変更できます。`admin_user_ids` への登録が必要です。変更は config へ永続化されます。
 
 ```text
-/gs-config setup|voice-add|voice-remove|ttl|profile-toggle|show|role|notify-channel|public-ip|token-ttl
+/gs-config setup|voice-add|voice-remove|ttl|profile-toggle|show|role|notify-channel|expiry-channel|public-ip|token-ttl
 /gs status|profile-on|profile-off|revoke
 ```
 

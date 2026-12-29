@@ -2676,6 +2676,7 @@ DISCORD_SETTABLE = {
     'allow_ttl': _is_duration,
     'allowed_role_id': lambda v: v is None or _snowflake(v),
     'notify_channel_id': lambda v: v is None or _snowflake(v),
+    'expiry_channel_id': lambda v: v is None or _snowflake(v),
     'public_ip': lambda v: isinstance(v, str) and _valid_ipv4(v) and ipaddress.IPv4Address(v).is_global,
     'token_ttl': lambda v: type(v) is int and 60 <= v <= 3600,
 }
@@ -2783,6 +2784,7 @@ SETUP_OPTIONS = {
     'role': ('allowed_role_id', 'role', False, 'Which role is needed for /allow? None: no role.'),
     'channel': ('allowed_channel_ids', 'text', True, 'Where may /allow be used? None: everywhere.'),
     'notify': ('notify_channel_id', 'text', False, 'Where to announce allows? Everyone in that channel sees the IP addresses.'),
+    'expiry': ('expiry_channel_id', 'text', False, 'Where to tell players that their allow has ended (no IP address)? None: where allows are announced.'),
     'voice': ('voice_channel_ids', 'voice', True, 'Being in which voice channels keeps an allow alive?'),
 }
 
@@ -3082,11 +3084,15 @@ def run_bot(config_path):
     client = bot_client(discord)
     tree = app_commands.CommandTree(client)
     loop_holder = {}
-    def notify(text):
-        ch = client.get_channel(cfg.get('notify_channel_id') or 0)
+    def notify(text, channel=None):
+        ch = client.get_channel(channel or cfg.get('notify_channel_id') or 0)
         if ch and loop_holder.get('loop'):
             import asyncio
-            asyncio.run_coroutine_threadsafe(ch.send(text), loop_holder['loop'])
+            async def send():
+                try: await ch.send(text)
+                except Exception as e:  # e.g. no permission to write there
+                    print(f'WARNING: could not write to the channel {getattr(ch, "id", "")}: {e!r}', file=sys.stderr)
+            asyncio.run_coroutine_threadsafe(send(), loop_holder['loop'])
     expiry_tasks = set()
     link_messages = {}  # token hash -> (interaction, its loop) of the message with the link
     async def finish_link(message, text):
@@ -3342,7 +3348,7 @@ def run_bot(config_path):
         keys = ['admin_user_ids','allowed_user_ids','rate_limit','locked','config_via_discord','webhook_secret']
         if cfg.get('reload_config') is True:  # otherwise a restart applies these
             keys += ['allowed_role_id','allowed_channel_ids','allow_ttl','max_allow_lifetime','token_ttl',
-                     'public_ip','notify_channel_id','voice_channel_ids']
+                     'public_ip','notify_channel_id','expiry_channel_id','voice_channel_ids']
         for k in keys:
             if k in fresh: cfg[k] = fresh[k]
             else: cfg.pop(k, None)  # removing a key (e.g. a secret) must revoke it
@@ -3493,6 +3499,12 @@ def run_bot(config_path):
         if not await require_admin(interaction): return
         if await refuse_locked(interaction, 'notify_channel_id'): return
         await set_cfg(interaction, 'notify_channel_id', channel.id, f'通知先: {channel.name}')
+    @config_group.command(name='expiry-channel', description='許可が切れたことを本人に知らせるチャンネルを設定（IPは出ません）')
+    @admin
+    async def expiry_cmd(interaction, channel: discord.TextChannel):
+        if not await require_admin(interaction): return
+        if await refuse_locked(interaction, 'expiry_channel_id'): return
+        await set_cfg(interaction, 'expiry_channel_id', channel.id, f'期限切れの通知先: {channel.name}')
     @config_group.command(name='public-ip', description='公開DNATの宛先制限IPを設定')
     @admin
     async def public_ip_cmd(interaction, ip: str):
@@ -3535,6 +3547,7 @@ def run_bot(config_path):
             line('/allow に必要なロール', 'allowed_role_id', '@&', 'なし', '`/gs-config role`'),
             line('/allow を使えるチャンネル', 'allowed_channel_ids', '#', 'すべて', '`/gs-config setup channel:` で追加方法を表示'),
             line('許可の通知先', 'notify_channel_id', '#', 'なし', '`/gs-config notify-channel`（見られる全員に IP が見えます）'),
+            line('期限切れの通知先', 'expiry_channel_id', '#', '許可の通知先と同じ', '`/gs-config expiry-channel`（IP は出ません）'),
             line('在席判定のボイスチャンネル', 'voice_channel_ids', '#', 'なし', '`/gs-config voice-add`'))), ephemeral=True)
     tree.add_command(config_group)
     async def revoke_user(uid, **req):
@@ -3661,6 +3674,8 @@ def run_bot(config_path):
                 if res.returncode == 0: live_allow_pairs = parse_allow_pairs(res.stdout)
             except (OSError, subprocess.SubprocessError):
                 live_allow_pairs = None
+            def ended(user, profile):
+                notify(f'<@{user}> {profile} の許可が切れました。遊ぶときは、もう一度 /allow を実行してください', cfg.get('expiry_channel_id'))
             enabled_profiles = None
             try:
                 res = await asyncio.to_thread(helper, 'profiles')
@@ -3673,11 +3688,14 @@ def run_bot(config_path):
                 ip = g['ip'] if isinstance(g, dict) else g
                 if live_allow_pairs is not None and (profile, ip) not in live_allow_pairs:
                     # suspend/CLI unallow removed it: do not resurrect.
-                    granted.pop((user, profile), None); save_tokens(); continue
+                    granted.pop((user, profile), None); save_tokens()
+                    # The real expiry may be a moment before the one noted here.
+                    if isinstance(g, dict) and g.get('expires', 0) <= time.time() + 60: ended(user, profile)
+                    continue
                 # The helper sets the real expiry, from the config as it is now.
                 if live_allow_pairs is not None and isinstance(g, dict): g['expires'] = live_allow_pairs[(profile, ip)]
                 if isinstance(g, dict) and g.get('expires', 0) <= int(time.time()):
-                    granted.pop((user, profile), None); save_tokens(); continue
+                    granted.pop((user, profile), None); save_tokens(); ended(user, profile); continue
                 issued = g.get('issued', 0) if isinstance(g, dict) else 0
                 max_life = duration(cfg.get('max_allow_lifetime') or '24h')
                 if issued and int(time.time()) - issued >= max_life:
@@ -3694,7 +3712,10 @@ def run_bot(config_path):
                 except Exception as e:  # one bad round must not end all renewals
                     print(f'WARNING: renewal round failed: {e}', file=sys.stderr)
                 waited = 0  # in steps: a shorter TTL set meanwhile counts at once
-                while waited < renew_interval(cfg.get('allow_ttl')): await asyncio.sleep(20); waited += 20
+                while waited < renew_interval(cfg.get('allow_ttl')):
+                    await asyncio.sleep(20); waited += 20
+                    # Tell a player at once that the allow has ended.
+                    if any(isinstance(g, dict) and g.get('expires', 0) <= time.time() for g in list(granted.values())): break
                 reopen_server()
         loop_holder['ticker'] = asyncio.create_task(ticker())  # keep a reference
     token = os.environ.get('DISCORD_TOKEN') or cfg.get('token')
