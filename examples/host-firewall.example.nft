@@ -32,6 +32,12 @@ table inet host_firewall {
 		udp dport 41641 accept
 		# SSH from the admin address only
 		ip saddr $SSH_ADMIN tcp dport $SSH_PORT accept
+		# Over IPv6 only with mode "tailscale"; otherwise game-share closes it:
+		# ip6 saddr 2001:db8::/64 tcp dport $SSH_PORT accept
+		# Profiles with "ipv6": "to-v4": game-share converts on this host, so
+		# these packets arrive here. It has already dropped everyone without an
+		# allow, and everything sent to these ports directly.
+		meta nfproto ipv6 meta l4proto { tcp, udp } th dport 61001-65000 ct status dnat accept
 		# Reverse proxy for the bot's one-time links
 		# tcp dport { 80, 443 } accept
 	}
@@ -44,5 +50,8 @@ table inet host_firewall {
 		ct status dnat accept
 		# Only on a Tailscale subnet router or exit node:
 		# iifname "tailscale0" accept
+		# Containers, or LAN devices that use this host as their router:
+		# iifname "docker0" accept
+		# iifname "eth1" accept
 	}
 }

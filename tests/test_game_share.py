@@ -3,7 +3,8 @@ from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 REAL_SLEEP=time.sleep
-loader=importlib.machinery.SourceFileLoader('game_share',str(Path(__file__).with_name('game-share')))
+ROOT=Path(__file__).resolve().parent.parent
+loader=importlib.machinery.SourceFileLoader('game_share',str(ROOT/'game-share'))
 spec=importlib.util.spec_from_loader(loader.name,loader); g=importlib.util.module_from_spec(spec); loader.exec_module(g)
 # Never touch an installed game-share: on a Pi where it is already set up,
 # running this suite as root must not overwrite /var/lib/game-share or read
@@ -27,7 +28,9 @@ def live_for(s,ts,guard_only=False):
   ('ip','postrouting'):{'type':'nat','hook':'postrouting','prio':99,'policy':'accept'},
   ('ip','gate'):{},('ip','forward'):{'type':'filter','hook':'forward','prio':-5,'policy':'accept'},
   ('ip','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'},
-  ('ip6',rev):{},('ip6','prerouting'):{'type':'filter','hook':'prerouting','prio':-101,'policy':'accept'},
+  ('ip6',rev):{},('ip6','prerouting'):{'type':'nat','hook':'prerouting','prio':-101,'policy':'accept'},
+  ('ip6','postrouting'):{'type':'nat','hook':'postrouting','prio':99,'policy':'accept'},
+  ('ip6','output'):{'type':'filter','hook':'output','prio':-5,'policy':'accept'},
   ('ip6','forward'):{'type':'filter','hook':'forward','prio':-5,'policy':'accept'},
   ('ip6','input'):{'type':'filter','hook':'input','prio':-5,'policy':'accept'}}
  for (fam,name),meta in chains.items():
@@ -566,7 +569,7 @@ class SelfReviewTests(unittest.TestCase):
   rc,_=self.doctor_run(copy.deepcopy(self.s),live,['Local listener overlaps tcp/25565: 0.0.0.0:25565'])
   self.assertEqual(rc,1)
  def test_systemd_unit_state_directory(self):
-  unit=(Path(__file__).with_name('game-share-expire.service')).read_text()
+  unit=(ROOT/'services/systemd/game-share-expire.service').read_text()
   self.assertIn('StateDirectory=game-share',unit)
   self.assertIn('TimeoutStartSec=',unit)
 
@@ -990,7 +993,7 @@ class LeakFix631Tests(unittest.TestCase):
              self.assertNotIn('Python',urllib.request.urlopen.call_args[0][0].get_header('User-agent'))
          batch=run.call_args[1]['input']
          self.assertIn('flush set',batch); self.assertIn('add element',batch)
-         self.assertEqual(run.call_count,1)
+         self.assertEqual(sum('input' in c.kwargs for c in run.call_args_list),1)
      with patch.object(urllib.request,'urlopen',side_effect=OSError('down')):
          with self.assertRaises(ValueError):
              g.update_blocklist(feeds=['https://example.invalid/x'])
@@ -1050,11 +1053,15 @@ class SelfReview6311Tests(unittest.TestCase):
   self.assertEqual((seg3,created3),('c'*32,True))
  def test_old_granted_ip_unallow_on_overwrite(self):
   granted={('u1','MC'):{'ip':'8.8.8.8','expires':999}}
-  self.assertEqual(g.old_granted_ip(granted,'u1','MC','8.8.4.4'),'8.8.8.8')
-  self.assertIsNone(g.old_granted_ip(granted,'u1','MC','8.8.8.8'))
-  self.assertIsNone(g.old_granted_ip(granted,'u2','MC','8.8.4.4'))
-  granted[('u2','Other')]={'ip':'8.8.8.8'}; self.assertEqual(g.old_granted_ip(granted,'u1','MC','8.8.4.4'),'8.8.8.8')
-  granted[('u2','MC')]={'ip':'8.8.8.8'}; self.assertIsNone(g.old_granted_ip(granted,'u1','MC','8.8.4.4'))  # same household
+  old=lambda user,*new: g.old_granted_ips(granted,user,'MC',new)
+  self.assertEqual(old('u1','8.8.4.4'),['8.8.8.8'])
+  self.assertEqual(old('u1','8.8.8.8'),[])
+  self.assertEqual(old('u2','8.8.4.4'),[])
+  granted[('u2','Other')]={'ip':'8.8.8.8'}; self.assertEqual(old('u1','8.8.4.4'),['8.8.8.8'])
+  granted[('u2','MC')]={'ip':'8.8.8.8'}; self.assertEqual(old('u1','8.8.4.4'),[])  # same household
+  granted[('u3','MC')]={'ip':'8.8.8.8','ips':['8.8.8.8','2600:1::/64']}
+  self.assertEqual(old('u3','8.8.4.4'),['2600:1::/64'])  # the shared IPv4 address stays
+  self.assertEqual(old('u3','8.8.4.4','2600:1::/64'),[])
  def test_profile_off_ticker_no_renew(self):
   enabled=g.parse_enabled_profiles('MC: 1/1 saved ON\nValheim: 0/2 saved ON\nMy Game: 1/2 saved ON\n')
   self.assertEqual(enabled,{'MC','My Game'})
@@ -1356,7 +1363,7 @@ class ProfileRemovalTests(unittest.TestCase):
    if l.endswith('accept') and 'ifname "tailscale0"' in l: self.assertIn('ct original ip daddr 100.100.10.20',l)
  def test_replies_pass_before_port_drops(self):
   r=g.render(self.state(),'100.100.10.20'); reply='  ct direction reply counter accept'; drop=' tcp dport 25565 counter drop'
-  for fam,name in (('ip','input'),('ip','forward'),('ip6','prerouting'),('ip6','forward'),('ip6','input')):
+  for fam,name in (('ip','input'),('ip','forward'),('ip6','forward'),('ip6','input')):
    c=self.chain(r,fam,name)
    self.assertLess(c.index(reply),min(i for i,l in enumerate(c) if l.endswith(drop)),(fam,name))
  def test_ipv6_is_closed_the_same_way_in_every_mode(self):
@@ -1373,7 +1380,7 @@ class ProfileRemovalTests(unittest.TestCase):
     s=self.state(); s['mode']=mode; r=g.render(s,'100.100.10.20',guard_only=guard)
     for name in ('input','forward'): self.assertEqual(self.chain(r,'ip6',name).count(rule),n)
   s=self.state(); s['rules']=[]; s['reserved']=[]; s['allows']=[]
-  self.assertNotIn('ip6 saddr',g.render(s,'100.100.10.20'))  # nothing registered: hands off
+  self.assertNotIn(rule,g.render(s,'100.100.10.20'))  # nothing registered: hands off
  def test_meters_forget_idle_addresses(self):
   # Without a timeout they fill up with every scanner that ever knocked.
   s=self.state(); s['dosban_ports']=None
@@ -1466,8 +1473,10 @@ class ProfileRemovalTests(unittest.TestCase):
   fwd=[i for i,x in enumerate(live) if x.get('rule',{}).get('family')=='ip' and x['rule']['chain']=='forward']
   swapped=list(live); swapped[fwd[0]],swapped[fwd[-1]]=live[fwd[-1]],live[fwd[0]]
   self.assertFalse(g.matches(swapped,s,ts))
-  old=[x for x in live if not any(x.get(k,{}).get('family')=='ip6' and x[k].get('name',x[k].get('chain')) in ('prerouting','forward') for k in ('chain','rule'))]
-  self.assertTrue(g.is_ours(old)); self.assertFalse(g.matches(old,s,ts))
+  # 6.34 had no IPv6 forwarding, and versions before only an input chain.
+  for names in (('postrouting','output'),('postrouting','output','prerouting','forward')):
+   old=[x for x in live if not any(x.get(k,{}).get('family')=='ip6' and x[k].get('name',x[k].get('chain')) in names for k in ('chain','rule'))]
+   self.assertTrue(g.is_ours(old)); self.assertFalse(g.matches(old,s,ts))
  def test_del_and_boot_cleanup_end_allows(self):
   s=self.state(); g.mutate(s,argparse.Namespace(cmd='del',ids=['1'],profile=None)); self.assertEqual(s['allows'],[])
   self.assertIn('ct original proto-dst 25565 counter drop',g.render(s,'100.100.10.20'))

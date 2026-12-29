@@ -24,8 +24,8 @@ chmod 640 /etc/game-share/config.json
 python3 -m venv /opt/game-share-bot
 /opt/game-share-bot/bin/pip install discord.py
 
-# root 操作の入口を 1 つだけ許可（sudo が無い Alpine では game-share-bot.doas を使う）
-install -m 440 game-share-bot.sudoers /etc/sudoers.d/game-share-bot
+# root 操作の入口を 1 つだけ許可（sudo が無い Alpine では auth/game-share-bot.doas を使う）
+install -m 440 auth/game-share-bot.sudoers /etc/sudoers.d/game-share-bot
 visudo -c
 ```
 
@@ -34,7 +34,7 @@ systemd の場合:
 ```sh
 install -m 600 /dev/null /etc/game-share/bot.env
 vi /etc/game-share/bot.env          # DISCORD_TOKEN=... を 1 行書く
-install -m 644 game-share-bot.service /etc/systemd/system/
+install -m 644 services/systemd/game-share-bot.service /etc/systemd/system/
 systemctl edit --full game-share-bot.service   # venv を使う場合は ExecStart を変更
 systemctl enable --now game-share-bot.service
 ```
@@ -42,7 +42,7 @@ systemctl enable --now game-share-bot.service
 OpenRC の場合:
 
 ```sh
-install -m 755 game-share-bot.openrc /etc/init.d/game-share-bot
+install -m 755 services/openrc/game-share-bot.openrc /etc/init.d/game-share-bot
 install -m 600 /dev/null /etc/conf.d/game-share-bot
 vi /etc/conf.d/game-share-bot       # export DISCORD_TOKEN=... と、venv を使う場合は command / command_args
 rc-update add game-share-bot default
@@ -75,13 +75,13 @@ bot は既定の `/etc/game-share/config.json` だけに対応します。
 
 プロファイルを省略して `/allow` とだけ打つと、そのアカウントが前回指定したプロファイルが自動で選ばれます。前回指定は bot の状態ファイル（`bot-tokens.json` の `last_profile`）にアカウントごとに保存され、bot 再起動後も残ります。まだ一度も指定していないアカウントは、プロファイル指定を求められます。前回プロファイルが bot で使える範囲から外れている場合も、指定し直しを求められます。
 
-許可されるのは、ボタンを押したときのグローバル IPv4 だけです。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。著名なクローラーは IP でも拒否します（[永続ブロックリスト](PROTECTION.md#永続ブロックリスト)）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
+許可されるのは、ボタンを押したときのグローバル IP だけです。既定では IPv4 で、プロファイルの `ipv6` が有効なら IPv6（`/64` 単位）も許可します。その場合、もう片方の種類の IP もブラウザが調べて一緒に許可し、通知に自己申告と表示します（[設定](CONFIG.md#接続先と受け口)）。開いた画面の「このIPを許可する」ボタンで確定します。チャットのリンクプレビューやセキュリティ製品の自動検査が URL を読み込んだだけでは、許可も消費もされません。`/allow` の返信では、Discord のリンクプレビューも抑制しています。著名なクローラーは IP でも拒否します（[永続ブロックリスト](PROTECTION.md#永続ブロックリスト)）。webhook で受け取った URL を Discord に貼る場合は、`<URL>` のように山括弧で囲むとプレビューされません。
 
 URL 付きの返信は、結果が決まると自動で削除され、代わりに次の案内が届きます。どちらも本人へのメンション付きで、本人にしか見えません。
 
 - 承認: `承認されました（Minecraft） IP: 203.0.113.5`。許可が切れる条件も添えます
 - 期限切れ: `期限切れになりました（Minecraft）。IPは許可されていません。…`
-- `/unallow` や管理者の `/revoke` で URL を無効にした場合: `URLは取り消されました（Minecraft）`
+- `/unallow` や管理者の `/gs revoke` で URL を無効にした場合: `URLは取り消されました（Minecraft）`
 
 Discord の仕様で、返信を操作できるのはコマンドから 15 分間です。`token_ttl` を 900 秒以上にすると、それより後の削除と案内はできません。開く前に bot を再起動した場合も同じです（URL 自体は使えます）。
 
@@ -96,7 +96,7 @@ Discord でログイン中は 5 分ごと（`allow_ttl` が 15 分より短い�
 
 - Discord プレゼンスがオフラインでない
 - 設定したボイスチャンネル（`discord.voice_channel_ids`）に参加している
-- 実際のゲーム通信がある（allow の forward ルールの nft カウンタが増えている）
+- 実際のゲーム通信がある（allow の accept ルールの nft カウンタが増えている。転送は forward、IPv6 の変換は input）
 
 URL 公開先はリバースプロキシ想定です。`trust_forwarded_for` 有効時は、`client_ip_header` で指定したヘッダ（既定は `X-Forwarded-For`）を実 IP として使います。
 
@@ -230,9 +230,11 @@ sudo systemctl restart game-share-bot     # OpenRC: sudo rc-service game-share-b
 
 `discord.public_ip` を設定すると、公開 DNAT の宛先をその IP に制限します。グローバル IP が NIC に直接付いている場合は設定を推奨します。クラウドの 1:1 NAT（NIC はプライベート IP）では一致しないため、`null` のままにしてください。
 
+IPv6 では `discord.public_ip6` が同じ役割です。Discord からは `/gs-config public-ip` に IPv6 アドレスを書くと設定できます。
+
 `discord.guild_id` を設定すると、コマンドはそのサーバーへ即時同期されます。
 
-`/profiles` では、プロファイル一覧（ON/OFF、ポート）と接続先（global IP:port）を表示します。有効な alias がある場合は `alias: MC, マイクラ -> Minecraft` の形でも表示します。
+`/profiles` では、プロファイル一覧（ON/OFF、ポート）と接続先（global IP:port）を表示します。`ipv6` が有効なら IPv6 の接続先も表示します。有効な alias がある場合は `alias: MC, マイクラ -> Minecraft` の形でも表示します。
 
 プロファイル定義とレート制限（`rate_pps`）はサーバー側設定のみです。Discord 側では変更できません。
 
@@ -244,7 +246,7 @@ HTTP 受け口は、ループバックに bind してリバースプロキシの
 
 起動時ランダム値は初回起動時に生成され、`bot-tokens.json` に保存されます。再起動しても同じ値が使われ、発行済み URL は自身の有効期限まで有効です。パス側と `token` 側の 64 文字ランダム値は毎回別々に生成され、両方が保存されたハッシュと一致しなければ許可されません。
 
-同じユーザー・プロファイルで IP が変わって再許可された場合、旧 IP の許可は取り消されます。プロファイルが OFF（DORMANT）の間、bot は許可を延長しません。
+同じユーザー・プロファイルで IP が変わって再許可された場合、旧 IP の許可は取り消されます。IPv4 と IPv6 の両方を許可していた場合も、新しく許可した組に入れ替わります。プロファイルが OFF（DORMANT）の間、bot は許可を延長しません。
 
 ## webhook
 
@@ -262,7 +264,7 @@ bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secre
 
 受け口は単体でも待ち受けられます。
 
-`discord.http_bind: "0.0.0.0"` で全インターフェースに bind します。
+`discord.http_bind: "0.0.0.0"` で全インターフェースに bind します。`"::"` は IPv4 と IPv6 の両方です（公開側の IPv6 は game-share が閉じます）。
 
 `discord.tls_cert` と `tls_key` を設定すると、HTTPS で直接待ち受けます。証明書は Let's Encrypt 等を使ってください。
 
@@ -280,7 +282,7 @@ bot の代わりに汎用 webhook で受ける場合は、`discord.webhook_secre
 
 パスは TCP と TLS の接続後に初めて分かるため、ポート自体は開いて見えます。
 
-接続を溜めて bot を止める攻撃を防ぐため、20 秒以内にリクエストを送り終えない接続は切ります。同時接続は全体で 200、1 つの IP から 10 までです（`trust_forwarded_for` 有効時は全体の上限だけ）。
+接続を溜めて bot を止める攻撃を防ぐため、20 秒以内にリクエストを送り終えない接続は切ります。同時接続は全体で 200、1 つの IP（IPv6 は `/64`）から 10 までです（`trust_forwarded_for` 有効時は全体の上限だけ）。
 
 リバースプロキシの背後では、bot が切ってもプロキシが訪問者へ 502 などを返します。訪問者との接続も切るには、プロキシ側でもパスを絞ってください。nginx の例です（`444` は応答せずに切る指定）。webhook などを使う場合は、そのパスの `location` も足します。
 
@@ -319,7 +321,7 @@ standalone では、certbot が確認の間だけ自分で待ち受けます。�
 certbot certonly --standalone --http-01-port 8080 -d games.example.com
 ```
 
-確認元の IP は決まっていないので、80 への転送は送信元を絞らず、常に有効にしておきます。更新時以外は待ち受けるものがありません。ホスト側の FW を使っている場合は、そのポートも許可してください。公開側の IPv6 は game-share が閉じるため、ドメインに AAAA レコードは付けません。
+確認元の IP は決まっていないので、80 への転送は送信元を絞らず、常に有効にしておきます。更新時以外は待ち受けるものがありません。ホスト側の FW を使っている場合は、そのポートも許可してください。公開側の IPv6 は、`ipv6` が有効なプロファイルがあってもゲームのポート以外を閉じるため、このドメインに AAAA レコードは付けません。
 
 bot は非 root なので、`/etc/letsencrypt` の秘密鍵を直接は読めません。次の内容を `/etc/letsencrypt/renewal-hooks/deploy/game-share` に置き、`chmod 755` してください。更新のたびに bot が読める場所へコピーします。
 
@@ -354,7 +356,7 @@ sudo certbot renew --dry-run
 
 ### Cloudflare Tunnel（cloudflared）
 
-基本の手順は [README.md](README.md#構成例-cloudflare-tunnel-を-bot-の前段に置く) にあります。`cloudflared` は bot と同じホストで動かしてください。
+基本の手順は [README.md](../README.md#構成例-cloudflare-tunnel-を-bot-の前段に置く) にあります。`cloudflared` は bot と同じホストで動かしてください。
 
 - `cloudflared` からは外へ接続するだけなので、受信ポートの開放は不要です。外向きを制限している場合は、7844 番の TCP と UDP を許可します（[公式の一覧](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-with-firewall/)）。
 - BAN 中の友人もページを開けるので、対象の BAN なら自分で解除できます（[BAN](PROTECTION.md#ban)）。

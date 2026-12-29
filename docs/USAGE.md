@@ -40,6 +40,19 @@ sudo game-share allow MC 203.0.113.5 --ttl 6h
 
 期限切れは既存のワンショット expire で自動削除されます。
 
+### IPv6
+
+プロファイルの `ipv6` が有効なら、IPv6 も同じコマンドで許可できます。アドレスを 1 つ書くと、その `/64` を許可します。
+
+```sh
+sudo game-share ipv6 Minecraft to-v4                      # このホストで IPv4 に変換（ON のまま切り替え可）
+sudo game-share ipv6 Factorio on --target6 fd00:1234::100 # IPv6 のまま転送
+sudo game-share ipv6 Minecraft off                        # 閉じる。IPv6 の許可も消える
+sudo game-share allow Minecraft 2400:1234:5678:9a00::5    # 2400:1234:5678:9a00::/64 を許可
+```
+
+config に書いたプロファイルでは、`ipv6` コマンドの変更は次の `sync-config` で config の値に戻ります。`add` と `create` にも `--ipv6` と `--target6` を付けられます。`"ipv6": "on"` のプロファイルのサーバーを替えるときは、`retarget` に `--target6` も付けます（付けないと IPv6 は前のサーバーのままで、その旨を表示します）。準備は [NETWORK.md](NETWORK.md#ipv6-で遊ぶ) を参照してください。`unban`、`block`、`blocklist-exempt` にも IPv6 を書けます。
+
 Tailscale 経由の転送とは独立した公開経路です。
 
 ## 2 台での中継（A → B → ゲームサーバー）
@@ -87,7 +100,7 @@ config のプロファイル定義に `aliases`（文字列の配列）を書く
 }
 ```
 
-この場合、`/allow MC`、`/allow マイクラ`、`sudo game-share allow MC <IP>`、`on --profile MC`、`switch MC` などはすべて `Minecraft` として扱われます。CLI の `allow` / `unallow`、`on` / `off` / `del` / `list` の `--profile`、`switch`、`retarget`、ルールへのプロファイル割り当て（`add --profile`、`profile`）で解決されます。webhook の `profile` と `discord.profiles` の要素にも alias を書けます。
+この場合、`/allow MC`、`/allow マイクラ`、`sudo game-share allow MC <IP>`、`on --profile MC`、`switch MC` などはすべて `Minecraft` として扱われます。CLI の `allow` / `unallow`、`on` / `off` / `del` / `list` の `--profile`、`switch`、`retarget`、`ipv6`、ルールへのプロファイル割り当て（`add --profile`、`profile`）で解決されます。webhook の `profile` と `discord.profiles` の要素にも alias を書けます。
 
 重複した alias は、後から読み込んだプロファイルのその alias だけが無効になります。先に読み込んだ方が有効です。プロファイル自体や他の alias は使えます。
 
@@ -135,9 +148,9 @@ TTL 付きで ON のルールに再度 `on` しても、期限は消えません
 
 再起動後は、起動時フックが期限を確認し、期限切れルールを削除したうえで、有効なルールと allow を復旧します。再起動後に転送を再開したくない場合は、事前に `sudo game-share suspend` を実行してください。
 
-不一致のまま期限が来ていない場合は、expire が終了コード 1 で知らせます。
+不一致のまま期限が来ていない場合は、expire が終了コード 1 で知らせます。IPv4 と IPv6 のテーブルの両方か片方が削除されている場合は、`expire` と `sync-bans` が復旧します。
 
-対象を絞った `off`、`del`、`unreserve` は、全 OFF になる場合に限り不一致状態でも行えます。
+対象を絞った `off`、`del`、`unreserve` は、全 OFF になる場合に限り不一致状態でも行えます。`ipv6 <プロファイル> off` は行えません。すぐ止めるには `suspend` を使います。
 
 期限切れ時に nft テーブルが手動削除されていても、遮断用ガードテーブルを再設置します。古い DNAT conntrack の復帰を防ぐためです。
 
@@ -145,14 +158,14 @@ Tailscale が停止していても、最後に使った Tailscale IP で `off`�
 
 ## 長期間動かすとき
 
-状態ファイル、nft のセット、bot のメモリは、動かし続けても増え続けません。例外は BAN の履歴で、3 回で永久 BAN にするため消さずに残します（1 万件で約 0.2MB）。
+状態ファイル、nft のセット、bot と IPv6 変換のメモリは、動かし続けても増え続けません。例外は BAN の履歴で、3 回で永久 BAN にするため消さずに残します（1 万件で約 0.2MB）。
 
 止まる原因になりやすいのは、期限や変化のある次のものです。
 
 | もの | 起きること | 対処 |
 |---|---|---|
 | Tailscale のキー | 既定では 180 日で切れ、`tailscale`／`both` の接続が止まる | 管理画面でこのホストの [Key expiry を無効](https://tailscale.com/kb/1028/key-expiry)にするか、期限前に再認証する |
-| グローバル IP | 回線の再接続などで変わると、友人に渡した接続先と `discord.public_ip` が古くなる | 新しい IP を伝え直し、`public_ip` を設定している場合は更新する |
+| グローバル IP | 回線の再接続などで変わると、友人に渡した接続先と `discord.public_ip`（IPv6 は `public_ip6`）が古くなる。IPv6 は `target6` も変わることがある | 新しい IP を伝え直し、設定している場合は更新する |
 | ブロックリスト | 自動では更新されない | [cron で 1 日 1 回更新する](PROTECTION.md#blocklist) |
 | HTTPS の証明書 | bot が直接 HTTPS を受ける場合、更新が止まると URL を開けなくなる | [自動更新](BOT.md#lets-encrypt)を設定する。Tunnel なら不要 |
 | 24 時間を超える連続プレイ | `max_allow_lifetime`（既定 24 時間）で許可が終わる | `/allow` をやり直す |
@@ -181,7 +194,7 @@ sudo game-share unreserve tcp 25565
 
 明示した config ファイルが存在しない場合、設定を使う操作はエラーになります。タイプミスで空設定として動くことはありません。
 
-緊急停止系（off、del、suspend、expire、unreserve）と list、preview、doctor は例外です。タイプミスした config に引きずられないよう、存在しない明示 config を無視します。
+緊急停止系（off、del、suspend、expire、unreserve、unallow、sync-bans）と list、preview、doctor は例外です。タイプミスした config に引きずられないよう、存在しない明示 config を無視します。
 
 `validate-config` は既定パスでも `config.json` の存在を必須とします。
 
@@ -193,15 +206,15 @@ sudo game-share unreserve tcp 25565
 
 candidate は `create --on` では有効化できません。作成と有効化の時に警告が出ます。
 
-例示 config のカスタムプリセットを加えると、`validate-config` は 55 件と表示します。
+例示 config のカスタムプリセットを加えると、`validate-config` は 56 件と表示します。
 
-転送は IPv4 のみです。転送先は既定では RFC1918 かつ直接到達可能な LAN に限定します。状況に応じてグローバル IP の転送先が必要な場合は、config の `allow_global_targets: true` で許可できます（既定 `false`）。CGNAT（100.64.0.0/10、Tailscale IP）は `allow_global_targets` 不要ですが、`mode` が `both`／`public` の場合のみ選択でき、経路が tailscale0 経由でなければ拒否します（public で受けて Tailscale 先ホストへ転送する用途）。ループバック等は転送先にできません。
+IPv4 の転送先は既定では RFC1918 かつ直接到達可能な LAN に限定します。状況に応じてグローバル IP の転送先が必要な場合は、config の `allow_global_targets: true` で許可できます（既定 `false`）。CGNAT（100.64.0.0/10、Tailscale IP）は `allow_global_targets` 不要ですが、`mode` が `both`／`public` の場合のみ選択でき、経路が tailscale0 経由でなければ拒否します（public で受けて Tailscale 先ホストへ転送する用途）。ループバック等は転送先にできません。
 
 Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
 
-予約ポートは IPv6 でも遮断します。Pi ローカルの同ポートへの到達、他ツール（Docker など）による IPv6 の転送、このホストを経由して LAN 内の IPv6 アドレスへ直接届く通信が対象で、公開側も Tailscale 側も同じです。
+予約ポートは、IPv6 でも許可した通信以外を遮断します。Pi ローカルの同ポートへの到達、他ツール（Docker など）による IPv6 の転送、このホストを経由して LAN 内の IPv6 アドレスへ直接届く通信が対象で、公開側も Tailscale 側も同じです。
 
-`mode` が `both` か `public` で、ポートを 1 つでも登録している場合は、**インターネット側からの IPv6 をポートに関係なく全て drop します**（公開は IPv4 だけのため）。このホスト宛と、このホストを経由する転送の両方です。
+`mode` が `both` か `public` で、ポートを 1 つでも登録している場合は、**インターネット側からの IPv6 を、ポートに関係なく全て drop します**。例外は、`ipv6` が有効なプロファイルで許可した相手の、そのゲームのポートだけです。このホスト宛と、このホストを経由する転送の両方です。
 
 - **IPv6 で SSH している場合は、適用すると切れます。** IPv4 か Tailscale で接続してください。リバースプロキシも IPv4 で受けてください。
 - 通すもの: Tailscale 経由、ループバック、リンクローカル／ULA（`fe80::/10`、`fc00::/7`）からの通信、こちらから始めた通信への応答、ICMPv6（IPv6 の動作に必要）。
@@ -222,9 +235,9 @@ Pi 自身の IP や、ゲートウェイ経由の転送先は拒否します。
 
 テーブルが手動で flush されたり、同数で改変・並べ替えされたりすると、不一致として検出されます。
 
-fingerprint はカーネルに関係する状態だけで計算します。有効ルール、予約ポート、Tailscale IP です。名前や TTL だけの変更は不一致になりません。
+fingerprint はカーネルに関係する状態だけで計算します。有効ルール（IPv6 の設定を含む）、許可、予約ポート、Tailscale IP などです。名前や TTL だけの変更は不一致になりません。
 
-OFF や削除の後も conntrack は残ります。再 ON 時に既存接続が復帰する可能性があります。
+OFF や削除のときは、該当する conntrack も消します。`conntrack` コマンドが無い環境では残るため、再 ON 時に既存接続が復帰することがあります。
 
 `doctor` は問題があると終了コード 1 を返します。対象は次のようなものです。
 
@@ -235,6 +248,7 @@ OFF や削除の後も conntrack は残ります。再 ON 時に既存接続が�
 - 状態不一致
 - 状態ファイルや設定ファイルの権限
 - ローカルリスナー競合
+- IPv6 の転送や経路の問題、IPv6 変換プロセスの停止（`ipv6` が有効なプロファイルが ON のとき）
 
 外部 NAT ルールの手動確認警告だけでは失敗しません。
 

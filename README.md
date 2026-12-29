@@ -1,6 +1,6 @@
-# game-share 6.34
+# game-share 7.0
 
-自宅の LAN にあるゲームサーバーへ、友人だけを IPv4 の TCP/UDP 転送で通すツールです。Linux の nftables を使います。
+自宅の LAN にあるゲームサーバーへ、友人だけを TCP/UDP の転送で通すツールです。Linux の nftables を使います。IPv4 が基本で、IPv6 はプロファイルごとに有効にできます。
 
 | `mode` | 友人の接続方法 | 向いている場合 |
 |---|---|---|
@@ -17,7 +17,7 @@ sudo sh install.sh --dry-run        # 何をするか確認
 sudo sh install.sh                  # bot も使う場合は --bot を付ける
 sudo vi /etc/game-share/config.json
 sudo game-share validate-config
-sudo game-share apply
+sudo game-share sync-config         # 設定を反映。前の版からの更新では、先に sudo game-share apply
 sudo game-share doctor
 ```
 
@@ -26,7 +26,7 @@ Debian／Ubuntu（systemd）と Alpine（OpenRC）に対応しています。更
 ### 適用する前に
 
 - **SSH のポートは登録しないでください。** 登録したポートは、OFF や削除の後もこのホスト自身のサービスへ届かなくなります（[解放の方法](docs/USAGE.md#予約ポートの解放)）。
-- **`public`／`both` でポートを登録すると、インターネット側からの IPv6 は全ポート drop します。** IPv6 で SSH している場合は切れるので、IPv4 か Tailscale で接続してください。
+- **`public`／`both` でポートを登録すると、インターネット側からの IPv6 は、許可した友人のゲーム通信を除いて全ポート drop します。** IPv6 で SSH している場合は切れるので、IPv4 か Tailscale で接続してください。
 - **登録していないポートは閉じません。** 公開ホストでは、[既定 drop のファイアウォール](docs/INSTALL.md#既定-drop-のファイアウォール公開ホストでは必須)を必ず設定してください。
 - 公開ホストでは、管理元や DNS の IP を `discord.ignore_ips` に入れてください（[公開ホストでの注意](docs/PROTECTION.md#公開ホストでの注意)）。
 
@@ -50,6 +50,32 @@ sudo game-share allow Minecraft 203.0.113.5 --ttl 6h
 sudo game-share allows
 sudo game-share unallow Minecraft 203.0.113.5 --no-ban   # --no-ban なしでは 1 時間 BAN
 ```
+
+### IPv6 でも遊べるようにする
+
+ゲームによって IPv6 に対応しているかが違うため、プロファイルごとに選びます。既定は `off` です。
+
+```json
+"profiles": {
+  "Minecraft": { "preset": "minecraft-java", "ipv6": "to-v4" },
+  "Factorio":  { "preset": "factorio", "ipv6": "on", "target6": "fd00:1234::100" }
+}
+```
+
+| `ipv6` | 動作 | 使う場面 |
+|---|---|---|
+| `"off"`（既定） | IPv6 は閉じたまま | 友人のゲームが IPv6 で接続できない |
+| `"to-v4"` | このホストが IPv6 を IPv4 に変換する | ゲームサーバーが IPv4 だけで動いている。迷ったらこちら |
+| `"on"` | IPv6 のままゲームサーバーへ転送する | ゲームサーバーが IPv6 で待ち受けている。`target6` にその IPv6 アドレスを書く |
+
+どちらも、**友人のゲームが IPv6 の接続先を指定できること**が前提です。書いたら `sudo game-share sync-config` で反映します。友人の IPv6 は `/64`（家庭や端末ごとの単位）で許可します。
+
+```sh
+sudo game-share allow Minecraft 2400:1234:5678:9a00::5   # 2400:1234:5678:9a00::/64 を許可
+sudo game-share ipv6 Minecraft off                       # config を使わずに切り替える場合
+```
+
+必要な準備と注意点は [NETWORK.md](docs/NETWORK.md#ipv6-で遊ぶ) を参照してください。
 
 BAN とブロックリストの操作です。
 
@@ -83,7 +109,7 @@ Tailscale で遊ぶ場合は、管理画面でこのホストを友人に Node S
    "client_ip_header": "CF-Connecting-IP"
    ```
 
-IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申告になります（[仕組みと、避ける方法](docs/NETWORK.md#cloudflare-を通す場合)）。
+`ipv6` が `off` のプロファイルでは、IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申告になります（[仕組みと、避ける方法](docs/NETWORK.md#cloudflare-を通す場合)）。
 
 友人にゲームの接続先として渡すのは、`games.example.com` ではなくグローバル IP です。設定ファイルで管理する方法などは [BOT.md](docs/BOT.md#cloudflare-tunnelcloudflared) を参照してください。
 
@@ -96,11 +122,24 @@ IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申�
 | [BOT.md](docs/BOT.md) | Discord bot、webhook、HTTPS と Let's Encrypt |
 | [PROTECTION.md](docs/PROTECTION.md) | BAN、ブロックリスト、レート制限、状態遷移図 |
 | [CONFIG.md](docs/CONFIG.md) | `config.json` の全項目 |
-| [NETWORK.md](docs/NETWORK.md) | 友人に伝えること、IPoE や共有 IP の注意点 |
+| [NETWORK.md](docs/NETWORK.md) | 友人に伝えること、IPv6、IPoE や共有 IP の注意点 |
 | [TESTING.md](docs/TESTING.md) | テストと、外部からの確認 |
+
+## フォルダ
+
+| 場所 | 中身 |
+|---|---|
+| `game-share` | 本体 |
+| `install.sh`、`test.sh` | 導入と更新、テスト |
+| `services/systemd/`、`services/openrc/` | 起動時フック、起動時ガード、bot、IPv6 変換のサービス |
+| `services/legacy/` | 旧版が使っていた timer と logrotate の設定。今の版では使いません |
+| `auth/` | bot 用の sudoers と doas |
+| `data/` | ゲームのカタログ、クローラーの IP |
+| `examples/` | 設定とファイアウォールの見本 |
+| `tests/`、`docs/` | テスト、説明 |
 
 ## 制約
 
-- 転送は IPv4 のみです（[IPv6 は将来の候補](docs/NETWORK.md#ipv6-での転送未対応将来の候補)）。転送先は、既定では直接届く LAN の IP に限ります。
+- 転送先は、既定では直接届く LAN の IP に限ります。
 - ゲームのポート一覧には未確認の候補値を含みます。
 - Raspberry Pi 実機での統合試験は未実施です。

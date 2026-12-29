@@ -1,0 +1,21 @@
+[Unit]
+Description=game-share IPv6 to IPv4 relay (unprivileged)
+# Started and stopped by game-share itself, only while a profile with
+# "ipv6": "to-v4" is ON. Do not enable it.
+
+[Service]
+ExecStart=/usr/local/sbin/game-share relay
+Restart=on-failure
+RestartSec=2
+# Only passes bytes on. Who gets in is decided by the firewall rules.
+DynamicUser=true
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

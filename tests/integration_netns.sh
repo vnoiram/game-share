@@ -4,8 +4,8 @@
 #   sudo sh tests/integration_netns.sh [path/to/game-share]
 #
 # GSIT_ONLY=core|public|relay|conflict|compat|paths|permanent|lists|matrix|robust|damaged|
-# random runs one part; parts are independent and may
-# run at the same time.
+# random|ipv6|convert runs one part; parts are independent and may
+# run at the same time. GSIT_SLOW=3 waits longer, for slow machines.
 #
 # Builds five namespaces (pi / lan / friend / internet / LAN behind the
 # friend, which doubles as a second game-share host) joined by TUN pairs relayed in
@@ -35,7 +35,7 @@ PASS=0; FAIL=0
 want() { [ -z "${GSIT_ONLY:-}" ] || [ "$GSIT_ONLY" = "$1" ]; }
 
 cleanup() {
-  for pid in $PIDS; do kill "$pid" 2>/dev/null || true; done
+  for pid in $PIDS $(cat "$WORK/relay.pid" 2>/dev/null); do kill "$pid" 2>/dev/null || true; done
   ip netns del "$P" 2>/dev/null || true
   ip netns del "$L" 2>/dev/null || true
   ip netns del "$F" 2>/dev/null || true
@@ -70,6 +70,20 @@ cat > "$WORK/bin/systemd-run" <<EOF
 [ "\$(cat $WORK/timer_state)" = active ] || exit 1
 echo active > $WORK/timer_state
 EOF
+# The relay is a real process, started the way systemd would.
+cat >> "$WORK/bin/systemctl" <<EOF
+case "\$*" in
+  *game-share-relay*)
+    pid=\$(cat $WORK/relay.pid 2>/dev/null)
+    case "\$1" in
+      start) [ ! -e $WORK/no_relay ] || exit 5
+        setsid "\${PYTHON:-python3}" -I $WORK/gs.py "$GS" $WORK relay >>$WORK/relay.log 2>&1 </dev/null & echo \$! > $WORK/relay.pid ;;
+      stop) kill "\$pid" 2>/dev/null; rm -f $WORK/relay.pid ;;
+    esac ;;
+esac
+EOF
+sed -i '/^  is-active)/i\  is-active) case "$2" in game-share-relay*) [ -s '"$WORK"'/relay.pid ] \&\& kill -0 "$(cat '"$WORK"'/relay.pid 2>/dev/null)" 2>/dev/null \&\& echo active || echo inactive ;; *) cat '"$WORK"'/timer_state ;; esac ;;' "$WORK/bin/systemctl"
+chmod 711 "$WORK"; : > "$WORK/relay.log"; chmod 666 "$WORK/relay.log"
 chmod 755 "$WORK/bin/tailscale" "$WORK/bin/systemctl" "$WORK/bin/systemd-run"
 echo '{}' > "$WORK/etc/config.json"; chmod 600 "$WORK/etc/config.json"
 
@@ -92,8 +106,9 @@ if (work / 'old_nft').exists():  # stand-in for a kernel/nft without dynset dele
         if data and 'delete @allowed' in data: raise RuntimeError('Operation not supported (stub)')
         return real_run(args, data)
     g.run = old_run
-g.PRESET_FILE = Path(gs_path).resolve().with_name('game-presets.json')
-g.CRAWLER_FILE = Path(gs_path).resolve().with_name('crawler-ips.json')
+g.PRESET_FILE = Path(gs_path).resolve().parent / 'data' / 'game-presets.json'
+g.CRAWLER_FILE = Path(gs_path).resolve().parent / 'data' / 'crawler-ips.json'
+g.RELAY_FILE = work / 'run' / 'relay.json'
 real = g.cmd_path
 g.self_command = lambda: [sys.executable, '-I', __file__, gs_path, str(work)]
 g.cmd_path = lambda n: str(work / 'bin' / n) if n in ('tailscale', 'systemctl', 'systemd-run') or (work / 'bin' / n).exists() else real(n)
@@ -109,7 +124,8 @@ EOF
 # relay NS_A IF_A NS_B IF_B ...  (TUN pairs copied in both directions)
 cat > "$WORK/net.py" <<'EOF'
 import os, socket, sys, time
-cmd = sys.argv[1]
+cmd = sys.argv[1]; slow = float(os.environ.get('GSIT_SLOW') or 1)
+def family(host): return socket.AF_INET6 if ':' in host else socket.AF_INET
 if cmd == 'relay':
     import ctypes, fcntl, select, struct
     libc = ctypes.CDLL(None, use_errno=True)
@@ -161,7 +177,7 @@ elif cmd == 'probe':
     fam = socket.AF_INET6 if ':' in host else socket.AF_INET
     try:
         s = socket.socket(fam, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM)
-        s.settimeout(1.5)
+        s.settimeout(1.5 * slow)
         if len(sys.argv) > 5: s.bind((sys.argv[5], int(sys.argv[6])))  # source address, port
         if proto == 'tcp':
             s.connect((host, port)); s.sendall(b'hi'); print(s.recv(2048).decode())
@@ -176,7 +192,7 @@ elif cmd == 'bulk':  # full-size TCP segments both ways across the smaller MTU
     while d := s.recv(65536): n += d.count(b'z')
     print(f'bulk={n}')
 elif cmd == 'flood':  # one UDP flow, many packets: count the replies
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[4], 0))
+    s = socket.socket(family(sys.argv[2]), socket.SOCK_DGRAM); s.bind((sys.argv[4], 0))
     s.connect((sys.argv[2], int(sys.argv[3]))); s.settimeout(0.5); n = 0
     for i in range(1500):
         s.send(b'x')
@@ -185,7 +201,7 @@ elif cmd == 'flood':  # one UDP flow, many packets: count the replies
         while True: s.recv(2048); n += 1
     except socket.timeout: print('LIMITED' if 100 <= n < 1200 else f'replies={n}')
 elif cmd == 'push':  # UDP server that keeps sending to everyone who ever wrote to it
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[3] if len(sys.argv) > 3 else '0.0.0.0', int(sys.argv[2]))); s.settimeout(0.05); peers = set()
+    s = socket.socket(family((sys.argv + [''])[3]), socket.SOCK_DGRAM); s.bind((sys.argv[3] if len(sys.argv) > 3 else '0.0.0.0', int(sys.argv[2]))); s.settimeout(0.05); peers = set()
     while True:
         try: peers.add(s.recvfrom(2048)[1])
         except socket.timeout: pass
@@ -193,7 +209,7 @@ elif cmd == 'push':  # UDP server that keeps sending to everyone who ever wrote 
             try: s.sendto(b'p', peer)
             except OSError: pass
 elif cmd == 'follow':  # write once, then only listen: does the return path stop after FLAG?
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((sys.argv[4], 0)); s.settimeout(2)
+    s = socket.socket(family(sys.argv[2]), socket.SOCK_DGRAM); s.bind((sys.argv[4], 0)); s.settimeout(2 * slow * slow)
     result = 'NEVER'
     try:
         s.sendto(b'x', (sys.argv[2], int(sys.argv[3]))); s.recv(2048)
@@ -223,7 +239,7 @@ elif cmd == 'scan6':  # every TCP port: how many answer at all (open or refused)
     print(f'answered={n}')
 elif cmd == 'storm':  # a flood of new connections from many source ports
     for port in range(2000, 2900):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if sys.argv[2] == 'udp' else socket.SOCK_STREAM)
+        s = socket.socket(family(sys.argv[3]), socket.SOCK_DGRAM if sys.argv[2] == 'udp' else socket.SOCK_STREAM)
         s.setblocking(False); s.bind((sys.argv[5], port))
         try: s.connect_ex((sys.argv[3], int(sys.argv[4]))); sys.argv[2] == 'udp' and s.send(b'x')
         except OSError: pass
@@ -232,7 +248,7 @@ elif cmd == 'storm':  # a flood of new connections from many source ports
     time.sleep(0.3)
 elif cmd == 'hold':
     host, port, flag, out = sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
-    s = socket.create_connection((host, port), timeout=1.5); s.sendall(b'1')
+    s = socket.create_connection((host, port), 1.5 * slow, (sys.argv[6], 0) if len(sys.argv) > 6 else None); s.sendall(b'1')
     first = s.recv(2048).decode()
     while not os.path.exists(flag): time.sleep(0.05)
     try: s.sendall(b'2'); second = s.recv(2048).decode() or 'CLOSED'
@@ -270,6 +286,14 @@ fresh() { # parts must not see each other's tables or saved state
   rm -rf "$WORK/state"; mkdir "$WORK/state"; echo '{}' > "$WORK/etc/config.json"
 }
 kernel_line() { gs list 2>&1 | grep '^Kernel' || true; }
+
+cat > "$WORK/relset.py" <<'EOF'
+import json, sys
+s = json.load(open(sys.argv[1]))
+for a in s['allows']: a['expires'] = 1
+json.dump(s, open(sys.argv[1], 'w'))
+EOF
+sed 's/^define SSH_PORT = .*/define SSH_PORT = 2222/; s/^define SSH_ADMIN = .*/define SSH_ADMIN = { 9.9.9.12 }/' "$(dirname "$GS")/examples/host-firewall.example.nft" > "$WORK/fw6.nft"
 
 echo "== setup namespaces"
 ip netns add "$P"; ip netns add "$L"; ip netns add "$F"; ip netns add "$W"; ip netns add "$G"
@@ -500,7 +524,7 @@ run_ok "unreserve tcp 30002" gs unreserve tcp 30002 --yes
 run_ok "unban" gs unban 9.9.9.10
 run_ok "allow it again" gs allow pub 9.9.9.10 --ttl 1h
 expect "works again" "$(wprobe udp 9.9.9.1 30000 9.9.9.10 4000)" "lan:*"
-FW="$(dirname "$GS")/host-firewall.example.nft"
+FW="$(dirname "$GS")/examples/host-firewall.example.nft"
 sed 's/^define SSH_PORT = .*/define SSH_PORT = 2222/; s/^define SSH_ADMIN = .*/define SSH_ADMIN = { 9.9.9.12 }/' "$FW" > "$WORK/fw.nft"
 expect "without host firewall: unmanaged port is public" "$(wprobe tcp 9.9.9.1 2222 9.9.9.10 0)" "pi:*"
 run_ok "host firewall example loads" inp nft -f "$WORK/fw.nft"
@@ -652,7 +676,7 @@ bl() { inp nft list set ip game_share_managed blocklist; }
 echo '{"mode":"both"}' > "$WORK/etc/config.json"
 run_ok "add target" gs add udp 30000 "$LANIP" 3000 --profile perm
 spawn "$L" push 3000 "$LANIP"; sleep 0.4
-gpt=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sources"]["openai-gptbot"]["nets"][0].split("/")[0])' "$(dirname "$GS")/crawler-ips.json")
+gpt=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sources"]["openai-gptbot"]["nets"][0].split("/")[0])' "$(dirname "$GS")/data/crawler-ips.json")
 has() { inp nft get element ip game_share_managed blocklist "{ $1 }" >/dev/null 2>&1 && echo yes || echo no; }
 expect "shipped crawlers are blocked from the first rule on" "$(has "$gpt")" "yes"
 expect "an ordinary visitor reaches other ports" "$(wprobe tcp 9.9.9.1 2222 9.9.9.11 0)" "[!T]*"
@@ -1207,14 +1231,224 @@ run_ok "OpenRC" setup --init openrc
 expect "OpenRC files placed" "$(cd "$R" && find . -type f | sort | tr '\n' ' ')" "*init.d/game-share-expire*init.d/game-share-guard*"
 fi
 
+if want ipv6 || want convert; then
+if [ $HAVE6 = 0 ]; then echo "== IPv6 forwarding: skipped, this kernel has no IPv6"; else
+A=2600:a::10; A2=2600:a::77; B=2600:b::10; C=2600:c::10; PUB6=2600:9::1; OTHER6=2600:9::5; LAN6=fd02::10
+ip -n "$P" addr add $PUB6/64 dev wan0 nodad; ip -n "$P" addr add $OTHER6/64 dev wan0 nodad
+ip -n "$W" addr add 2600:9::2/64 dev inet0 nodad; ip -n "$P" route add 2600::/16 via 2600:9::2
+for a in $A $A2 $B $C; do ip -n "$W" addr add $a/128 dev inet0 nodad; done
+ip -n "$P" addr add fd02::1/64 dev lan0 nodad; ip -n "$L" addr add $LAN6/64 dev eth0 nodad
+ip -n "$P" addr add 2600:77::1/64 dev lan0 nodad; ip -n "$L" addr add 2600:77::10/64 dev eth0 nodad
+ip -n "$W" route add 2600:77::/64 via $PUB6; ip -n "$L" route add default via fd02::1
+ip -n "$F" route add fd02::/64 via $TS6 2>/dev/null || true
+ip netns exec "$P" sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
+spawn6() { ns=$1; shift; ip netns exec "$ns" python3 -I "$WORK/net.py" "$@" & PIDS="$PIDS $!"; }
+# The IPv6 server answers "six:", the IPv4 one "four:"
+spawn6 "$L" serve tcp 3101 six v6; spawn6 "$L" serve udp 3102 six v6; spawn6 "$L" push 3103 $LAN6
+spawn6 "$L" serve tcp 3201 gameb; spawn6 "$L" serve udp 3202 four; spawn6 "$L" push 3203 "$LANIP"
+sleep 0.5
+set6() { inp nft list set ip6 game_share_managed "$1" | tr -d '\n\t'; }
+delay() { [ "$1" = ipv6 ] || sleep "${GSIT_SLOW:-1}"; }  # the relay looks for changes four times a second
+for part in ipv6 convert; do
+want $part || continue
+fresh
+echo '{"mode":"both"}' > "$WORK/etc/config.json"
+if [ $part = ipv6 ]; then
+  echo "== IPv6 to the server's IPv6 address (ipv6: on)"
+  seen=six:fd02::1; T=310; opt="--ipv6 on --target6 $LAN6"
+else
+  echo "== IPv6 converted to IPv4 on this host (ipv6: to-v4)"
+  seen=*:$PILAN; T=320; opt="--ipv6 to-v4"
+fi
+# shellcheck disable=SC2086
+add6() { gs add "$1" "$2" "$LANIP" "$T$3" --profile "$4" $opt; }
+run_fail "an IPv6 allow needs a profile that serves IPv6" "Unknown profile" gs allow six $A
+gs add tcp 30100 "$LANIP" ${T}1 --profile six >/dev/null 2>&1
+run_fail "off by default: an IPv6 allow is refused" "does not serve IPv6" gs allow six $A
+expect "off by default: closed" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+if [ $part = ipv6 ]; then
+  run_fail "on needs an address" "Specify --target6" gs ipv6 six on
+  run_ok "switch it on" gs ipv6 six on --target6 $LAN6
+else run_ok "switch it on" gs ipv6 six to-v4; fi
+run_ok "a second port, UDP" add6 udp 30101 2 six
+run_ok "a third one, whose server keeps sending" add6 udp 30102 3 six
+expect "list shows it" "$(gs list)" "*#1 IPv6: *"
+expect "kernel matches" "$(kernel_line)" "*matching revision*"
+delay $part
+expect "ON without allow: closed" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+run_ok "allow an address" gs allow six $A --ttl 1h
+expect "it counts by its /64" "$(gs allows)" "six 2600:a::/64 until*"
+expect "kernel matches with an IPv6 allow" "$(kernel_line)" "*matching revision*"
+expect "TCP reaches the server" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+expect "UDP too" "$(wprobe udp $PUB6 30101 $A 0)" "$seen"
+expect "from a new address of the same household" "$(wprobe udp $PUB6 30101 $A2 0)" "$seen"
+expect "at the other address of this host" "$(wprobe udp $OTHER6 30101 $A 0)" "$seen"
+expect "equal source and game port" "$(wprobe udp $PUB6 30101 $A 30101)" "$seen"
+expect "bulk TCP" "$(ip netns exec "$W" timeout 30 python3 -I "$WORK/net.py" bulk $PUB6 30100 $A 2>&1)" "bulk=$([ $part = ipv6 ] && echo 0 || echo 200000)"
+expect "others: closed" "$(wprobe tcp $PUB6 30100 $B 0)" "TIMEOUT"
+expect "an unregistered port: closed to the allowed one as well" "$(wprobe tcp $PUB6 2222 $A 0)" "TIMEOUT"
+expect "IPv4 still needs its own allow" "$(wprobe tcp 9.9.9.1 30100 9.9.9.10 0)" "TIMEOUT"
+expect "a LAN address behind this host is not redirected" "$(wprobe udp 2600:77::10 30101 $A 0)" "TIMEOUT"
+expect "Tailscale: reaches the server over IPv6" "$(probe tcp $TS6 30100)" "$seen"
+expect "Tailscale: not at the LAN address of this host" "$(probe tcp fd02::1 30100)" "TIMEOUT"
+expect "Tailscale: IPv4 as before" "$(probe udp $TS4 30101)" "*:$PILAN"
+expect "bot counters see it" "$(gs allow six 9.9.9.10 --ttl 1h >/dev/null; echo '{"op":"counters"}' | gs bot-helper)" '*"2600:a::/64", "udp", 30101*'
+expect "both kinds side by side" "$(wprobe udp 9.9.9.1 30101 9.9.9.10 0) $(wprobe udp $PUB6 30101 $A 0)" "*:$PILAN $seen"
+expect "per-packet rate limit" "$(ip netns exec "$W" python3 -I "$WORK/net.py" flood $PUB6 30101 $A)" "LIMITED"
+echo "-- ending it"
+hold6() { rm -f "$WORK/flag"; ip netns exec "$W" python3 -I "$WORK/net.py" hold $PUB6 30100 "$WORK/flag" "$WORK/hold.txt" $A & HOLD=$!; sleep 1; "$@" >/dev/null 2>&1; touch "$WORK/flag"; wait $HOLD || true; }
+cut6() {
+  name=$1; shift; rm -f "$WORK/fl" "$WORK/fl.ready" "$WORK/fl.out"
+  ip netns exec "$W" python3 -I "$WORK/net.py" follow $PUB6 30102 $A "$WORK/fl" "$WORK/fl.out" & fpid=$!
+  n=0; while [ ! -e "$WORK/fl.ready" ] && [ $n -lt 60 ]; do n=$((n+1)); sleep 0.1; done
+  "$@" >"$WORK/cmd.txt" 2>&1 || ng "$name: command" "$(tail -1 "$WORK/cmd.txt")"
+  touch "$WORK/fl"; wait $fpid || true; expect "$name" "$(cat "$WORK/fl.out")" "CUT"
+}
+hold6 gs unallow six $A --no-ban
+expect "unallow cuts a running TCP connection" "$(cat "$WORK/hold.txt")" "*:*|TIMEOUT"
+expect "the IPv4 allow stays" "$(gs allows)" "six 9.9.9.10*"
+gs allow six $A --ttl 1h >/dev/null; cut6 "unallow stops what the server sends" gs unallow six $A --no-ban
+gs allow six $A --ttl 1h >/dev/null; cut6 "off stops it" gs off --profile six
+expect "dormant: closed" "$(wprobe udp $PUB6 30101 $A 0)" "TIMEOUT"
+gs on --profile six >/dev/null; delay $part
+expect "on again: back" "$(wprobe udp $PUB6 30101 $A 0)" "$seen"
+cut6 "turning IPv6 off stops it" gs ipv6 six off
+expect "and ends the IPv6 allow, not the IPv4 one" "$(gs allows | tr '\n' ' ')" "six 9.9.9.10*s left) "
+expect "IPv4 goes on" "$(wprobe udp 9.9.9.1 30101 9.9.9.10 0)" "*:$PILAN"
+# shellcheck disable=SC2086
+run_ok "and on" gs ipv6 six ${opt#--ipv6 }; gs allow six $A --ttl 1h >/dev/null; delay $part
+expect "back again" "$(wprobe udp $PUB6 30101 $A 0)" "$seen"
+echo "-- BAN and lists"
+storm udp $PUB6 30101 $B
+expect "a flood without an allow is dropped, not banned" "$(set6 ban)" "*[!:]"
+case "$(set6 ban)" in *2600:b*) ng "not banned" "$(set6 ban)" ;; *) ok "indeed not in the set" ;; esac
+storm udp $PUB6 30101 $A
+expect "a flood with one is banned" "$(set6 ban)" "*2600:a::*"
+expect "and loses the allow at once" "$(set6 allowed | grep -c 2600:a || true)" "0"
+expect "it is out" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+run_ok "sync-bans" gs sync-bans
+expect "the saved allow is gone too" "$(gs allows | grep -c 2600:a || true)" "0"
+run_ok "redraw" gs apply
+expect "the ban survives" "$(set6 ban)" "*2600:a::*"
+inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+run_ok "reboot: guard" gs boot-guard
+expect "guard: closed" "$(wprobe tcp $PUB6 30100 $B 0)" "TIMEOUT"
+run_ok "reboot: hook" gs expire --boot; delay $part
+expect "the ban survives that as well" "$(set6 ban)" "*2600:a::*"
+run_ok "allowing it again lifts the ban" gs allow six $A --ttl 1h
+expect "in" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+run_ok "unallow with a ban" gs unallow six $A
+expect "banned" "$(set6 ban)" "*2600:a::*"
+run_ok "unban by any address of the /64" gs unban $A2
+expect "lifted" "$(set6 ban | grep -c 2600:a || true)" "0"
+gs allow six $A --ttl 1h >/dev/null 2>&1
+run_ok "block a network" gs block 2600:a::/32
+expect "out in spite of the allow" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+expect "redraw keeps it" "$(gs apply >/dev/null 2>&1; set6 blocklist)" "*2600:a::/32*"
+run_ok "exempt one household" gs blocklist-exempt $A
+expect "in" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+gs block 2600:a::/32 --remove >/dev/null; gs blocklist-exempt $A --remove >/dev/null
+cut6 "blocking stops what the server sends" gs block 2600:a::/32
+run_ok "remove the network" gs block 2600:a::/32 --remove
+echo '{"history":{"2600:a::/64":2}}' > "$WORK/state/ban-history.json"; gs unallow six $A >/dev/null 2>&1
+expect "the third ban is for good" "$(gs block)" "2600:a::/64  3 bans*"
+run_ok "remove it" gs block 2600:a::/64 --remove
+gs allow six $A --ttl 1h >/dev/null 2>&1
+expect "in" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+echo '{"mode":"both","discord":{"ignore_ips":["2600:a::1"]}}' > "$WORK/etc/config.json"; run_ok "ignore_ips with an IPv6 address" gs sync-config
+storm udp $PUB6 30101 $A
+expect "is never banned" "$(set6 ban | grep -c 2600:a || true)" "0"
+echo "-- next to the host firewall, and by mode"
+run_ok "host firewall example loads" inp nft -f "$WORK/fw6.nft"
+expect "allowed game traffic passes" "$(wprobe tcp $PUB6 30100 $A 0) $(wprobe udp $PUB6 30101 $A 0)" "$seen $seen"
+expect "Tailscale passes" "$(probe udp $TS6 30101)" "$seen"
+inp nft delete table inet host_firewall
+echo '{"mode":"public"}' > "$WORK/etc/config.json"; run_ok "mode=public" gs sync-config
+expect "Tailscale: closed" "$(probe tcp $TS6 30100)" "TIMEOUT"
+expect "public: open" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+echo '{"mode":"tailscale"}' > "$WORK/etc/config.json"; run_ok "mode=tailscale" gs sync-config
+expect "public: closed" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+expect "Tailscale: open" "$(probe tcp $TS6 30100)" "$seen"
+expect "kernel matches" "$(kernel_line)" "*matching revision*"
+echo '{"mode":"both"}' > "$WORK/etc/config.json"; run_ok "mode=both" gs sync-config
+inp python3 -I "$WORK/relset.py" "$WORK/state/rules.json"; run_ok "the IPv6 allow runs out" gs expire
+expect "closed" "$(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT"
+if [ $part = ipv6 ]; then
+  echo "-- targets"
+  spawn6 "$F" serve tcp 3104 peer v6; sleep 0.3
+  run_ok "a Tailscale target" gs add tcp 30110 100.64.0.2 3104 --profile rel --ipv6 on --target6 fd7a:115c:a1e0::2
+  gs allow rel $A --ttl 1h >/dev/null
+  expect "crosses the tailnet" "$(wprobe tcp $PUB6 30110 $A 0)" "peer:$TS6"
+  expect "not from Tailscale back into it" "$(probe tcp $TS6 30110)" "TIMEOUT"
+  gs del --profile rel --yes >/dev/null
+  run_ok "a global target on the LAN" gs add tcp 30111 "$LANIP" 3101 --profile glo --ipv6 on --target6 2600:77::10
+  gs allow glo $A --ttl 1h >/dev/null
+  expect "works" "$(wprobe tcp $PUB6 30111 $A 0)" "six:2600:77::1"
+  gs allow glo 2600:77::99 >/dev/null 2>&1; gs unallow glo 2600:77::99 >/dev/null 2>&1
+  expect "its network is never banned" "$(set6 ban | grep -c 2600:77 || true)" "0"
+  run_fail "a target behind a gateway is refused" "directly reachable" gs add tcp 30112 "$LANIP" 3101 --profile far --ipv6 on --target6 2600:b::10
+  run_fail "this host as target is refused" "this host itself" gs add tcp 30112 "$LANIP" 3101 --profile far --ipv6 on --target6 $PUB6
+  inp sh -c 'echo 0 > /proc/sys/net/ipv6/conf/all/forwarding'
+  run_fail "doctor reports missing forwarding" "IPv6 forwarding is disabled" gs doctor
+  run_fail "turning a profile on is refused" "Nothing was changed" gs ipv6 six on --target6 fd02::11
+  run_ok "but an IPv4 player can still be allowed" gs allow six 9.9.9.11 --ttl 1h
+  expect "and gets in" "$(wprobe udp 9.9.9.1 30101 9.9.9.11 0)" "*:$PILAN"
+else
+  echo "-- the relay"
+  gs allow six $A --ttl 1h >/dev/null
+  rp=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rules"][1]["relay_port"])' "$WORK/state/rules.json")
+  rp1=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["rules"][0]["relay_port"])' "$WORK/state/rules.json")
+  expect "its own port is closed, allow or not" "$(wprobe udp $PUB6 "$rp" $A 0) $(probe udp $TS6 "$rp")" "TIMEOUT TIMEOUT"
+  expect "it runs without privileges" "$(ps -o uid= -p "$(cat "$WORK/relay.pid")" | tr -d ' ')" "65534"
+  expect "needs no IPv6 forwarding" "$(inp sh -c 'echo 0 > /proc/sys/net/ipv6/conf/all/forwarding'; wprobe tcp $PUB6 30100 $A 0)" "$seen"
+  # A neighbour in the same network can set a route to it, and may even know the address.
+  rip=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["relay_ip"])' "$WORK/state/rules.json")
+  ip -n "$W" route add "$rip" via $PUB6; ip -n "$W" addr add fd99::9/128 dev inet0 nodad; ip -n "$P" route add fd99::/64 via 2600:9::2
+  direct() { echo "$(wprobe tcp "$rip" "$rp1" "$1" 0) $(wprobe udp "$rip" "$rp" "$1" 0)"; }
+  expect "a neighbour cannot reach it directly" "$(direct $B) $(direct fd99::9)" "TIMEOUT TIMEOUT TIMEOUT TIMEOUT"
+  for how in "delete table ip6 game_share_managed" "delete table ip game_share_managed" "flush ruleset"; do
+    for by in expire sync-bans; do
+      # shellcheck disable=SC2086
+      inp nft $how; run_ok "$how: $by" gs $by
+      expect "restores the rules" "$(kernel_line)" "*matching revision*"
+    done
+    expect "and closes it again" "$(wprobe udp "$rip" "$rp" $B 0) $(wprobe tcp $PUB6 2222 $B 0) $(wprobe tcp $PUB6 30100 $A 0)" "TIMEOUT TIMEOUT $seen"
+  done
+  inp nft flush ruleset; run_ok "only the guard, the relay still runs" gs boot-guard
+  expect "closed to neighbours as well" "$(direct $B) $(direct fd99::9)" "TIMEOUT TIMEOUT TIMEOUT TIMEOUT"
+  run_ok "back to the full rules" gs expire --boot
+  inp nft delete table ip game_share_managed; inp nft delete table ip6 game_share_managed
+  expect "the rules vanish: it is out of reach" "$(wprobe tcp $PUB6 "$rp1" $A 0) $(wprobe udp $PUB6 "$rp" $A 0) $(probe udp $TS6 "$rp") $(wprobe tcp $PUB6 30100 $A 0)" "REFUSED [RT]* [RT]* REFUSED"
+  inp ip -6 addr flush dev lo scope global
+  run_ok "the periodic check restores rules and address" gs expire; expect "back" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
+  kill "$(cat "$WORK/relay.pid")"; sleep 0.5
+  expect "it died: closed" "$(wprobe udp $PUB6 30101 $A 0)" "[RT]*"  # refused, or silence
+  : > "$WORK/no_relay"
+  run_fail "doctor reports it" "relay is not running" gs doctor
+  rm "$WORK/no_relay"; run_ok "the periodic check starts it again" gs expire; delay $part
+  expect "back" "$(wprobe udp $PUB6 30101 $A 0)" "$seen"
+  run_ok "suspend" gs suspend
+  expect "nothing to convert: it does not run" "$(ls "$WORK/run" 2>&1; kill -0 "$(cat "$WORK/relay.pid" 2>/dev/null)" 2>&1 | wc -l)" "1"
+  expect "its address is gone too" "$(inp ip -6 addr show dev lo | grep -c "$rip" || true)" "0"
+  expect "no complaints" "$(cat "$WORK/relay.log")" ""
+fi
+done
+fi; fi
+
 if want random; then
 fresh
 echo "== random operations compared with a model (GSIT_SEED, GSIT_STEPS)"
-RS="$HERE/random_states.py"
+RS="$HERE/random_states.py"; export GSIT_6=$HAVE6
 ip -n "$L" addr add 192.168.77.20/24 dev eth0 2>/dev/null || true
 ip -n "$W" addr add 9.9.9.13/24 dev inet0
 ip -n "$F" route replace "$PILAN/32" via "$TS4" dev ts-peer
 for x in "$P pi" "$L lan" "$F peer"; do ip netns exec "${x% *}" python3 -I "$RS" serve "${x#* }" & PIDS="$PIDS $!"; done
+if [ $HAVE6 = 1 ]; then
+ip -n "$P" addr add 2600:9::1/64 dev wan0 nodad; ip -n "$W" addr add 2600:9::2/64 dev inet0 nodad; ip -n "$P" route add 2600::/16 via 2600:9::2
+for a in 2600:a::10 2600:b::10 2600:b::11; do ip -n "$W" addr add $a/128 dev inet0 nodad; done
+ip -n "$P" addr add fd02::1/64 dev lan0 nodad; ip -n "$L" addr add fd02::10/64 dev eth0 nodad
+inp sh -c 'echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
+fi
 sleep 0.4
 if python3 -I "$RS" run "$P" "$L" "$F" "$W" ip netns exec "$P" "${PYTHON:-python3}" -I "$WORK/gs.py" "$GS" "$WORK"; then
   ok "every answer matches the model"; else ng "every answer matches the model" "see above"; fi

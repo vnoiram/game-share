@@ -3,9 +3,9 @@
 # /etc/init.d/game-share-expire, then:
 #   rc-update add game-share-expire default
 # Runs expire --boot once at boot: deletes TTL rules whose one-shot
-# never fired and installs the guard table without reopening forwards.
+# never fired and restores the remaining rules and allows.
 # The one-shot itself is a sleep process installed by game-share.
-description="game-share boot check (expire unfired TTL rules, install guard)"
+description="game-share boot check (expire due TTL rules, restore the rest)"
 
 start() {
 	ebegin "Running game-share boot check"

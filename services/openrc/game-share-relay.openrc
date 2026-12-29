@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+# IPv6 to IPv4 relay for OpenRC (Alpine). Install as
+# /etc/init.d/game-share-relay. Do not add it to a runlevel: game-share
+# starts and stops it, only while a profile with "ipv6": "to-v4" is ON.
+description="game-share IPv6 to IPv4 relay (unprivileged)"
+supervisor=supervise-daemon
+command=/usr/local/sbin/game-share
+command_args=relay
+command_user="nobody:nobody"
+respawn_delay=2

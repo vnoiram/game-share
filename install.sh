@@ -73,16 +73,15 @@ if [ -e "$DEST/usr/local/sbin/game-share" ] && ! cmp -s "$HERE/game-share" "$DES
   echo "previous version kept as /etc/game-share/game-share.previous"
 fi
 put 755 game-share /usr/local/sbin/game-share
-put 644 game-presets.json /etc/game-share/game-presets.json
-put 644 crawler-ips.json /etc/game-share/crawler-ips.json
+put 644 data/game-presets.json /etc/game-share/game-presets.json
+put 644 data/crawler-ips.json /etc/game-share/crawler-ips.json
 if [ -e "$DEST/etc/game-share/config.json" ]; then echo "config.json kept"
-else put 600 game-share-config.example.json /etc/game-share/config.json; fi
+else put 600 examples/game-share-config.example.json /etc/game-share/config.json; fi
 
 # --- boot hook
 if [ "$INIT" = systemd ]; then
   do_ install -d -m 755 "$DEST/etc/systemd/system"
-  put 644 game-share-expire.service /etc/systemd/system/game-share-expire.service
-  put 644 game-share-guard.service /etc/systemd/system/game-share-guard.service
+  for u in expire guard relay; do put 644 services/systemd/game-share-$u.service /etc/systemd/system/game-share-$u.service; done
   if [ -e "$DEST/etc/systemd/system/game-share-expire.timer" ]; then  # polling timer of old versions
     system_ systemctl disable --now game-share-expire.timer
   fi
@@ -90,8 +89,7 @@ if [ "$INIT" = systemd ]; then
   system_ systemctl enable game-share-expire.service game-share-guard.service
 else
   do_ install -d -m 755 "$DEST/etc/init.d"
-  put 755 game-share-expire.openrc /etc/init.d/game-share-expire
-  put 755 game-share-guard.openrc /etc/init.d/game-share-guard
+  for u in expire guard relay; do put 755 services/openrc/game-share-$u.openrc /etc/init.d/game-share-$u; done
   system_ rc-update add game-share-expire default
   system_ rc-update add game-share-guard boot
 fi
@@ -109,13 +107,13 @@ if [ $BOT = 1 ]; then
   system_ chown root:game-share-bot /etc/game-share/config.json
   do_ chmod 640 "$DEST/etc/game-share/config.json"
   if have sudo; then
-    if have visudo; then visudo -cqf "$HERE/game-share-bot.sudoers" || die "sudoers file rejected"; fi
+    if have visudo; then visudo -cqf "$HERE/auth/game-share-bot.sudoers" || die "sudoers file rejected"; fi
     do_ install -d -m 750 "$DEST/etc/sudoers.d"
-    put 440 game-share-bot.sudoers /etc/sudoers.d/game-share-bot
+    put 440 auth/game-share-bot.sudoers /etc/sudoers.d/game-share-bot
   elif have doas && [ -d "$DEST/etc/doas.d" ]; then
-    put 600 game-share-bot.doas /etc/doas.d/game-share-bot.conf
+    put 600 auth/game-share-bot.doas /etc/doas.d/game-share-bot.conf
   else
-    echo "TODO: neither sudo nor /etc/doas.d found; add game-share-bot.doas to your doas configuration"
+    echo "TODO: neither sudo nor /etc/doas.d found; add auth/game-share-bot.doas to your doas configuration"
   fi
   secret() { # target: create an empty private file once
     [ -e "$DEST$1" ] || { do_ install -d -m 755 "$DEST$(dirname "$1")"; do_ install -m 600 /dev/null "$DEST$1"; }
@@ -123,7 +121,7 @@ if [ $BOT = 1 ]; then
   venv=/opt/game-share-bot/bin/python
   if [ "$INIT" = systemd ]; then
     secret /etc/game-share/bot.env
-    put 644 game-share-bot.service /etc/systemd/system/game-share-bot.service
+    put 644 services/systemd/game-share-bot.service /etc/systemd/system/game-share-bot.service
     if [ -x "$DEST$venv" ]; then
       do_ sed -i "s|^ExecStart=/usr/local|ExecStart=$venv /usr/local|" "$DEST/etc/systemd/system/game-share-bot.service"
     fi
@@ -131,15 +129,20 @@ if [ $BOT = 1 ]; then
     echo "bot: run game-share discord-setup (asks for the token, writes it to /etc/game-share/bot.env), then: systemctl enable --now game-share-bot"
   else
     secret /etc/conf.d/game-share-bot
-    put 755 game-share-bot.openrc /etc/init.d/game-share-bot
+    put 755 services/openrc/game-share-bot.openrc /etc/init.d/game-share-bot
     echo "bot: run game-share discord-setup (asks for the token, writes it to /etc/conf.d/game-share-bot), then: rc-update add game-share-bot default; rc-service game-share-bot start"
     if [ -x "$DEST$venv" ]; then echo "     and: command=$venv / command_args=\"/usr/local/sbin/game-share bot\""; fi
   fi
   [ -x "$DEST$venv" ] || echo "bot: discord.py is needed, e.g.: python3 -m venv /opt/game-share-bot && /opt/game-share-bot/bin/pip install discord.py, then run this script again"
 fi
 
+# The relay keeps running the old program until it is restarted.
+if [ "$INIT" = systemd ]; then system_ systemctl try-restart game-share-relay.service
+elif [ -z "$DEST" ] && [ $DRY = 0 ] && rc-service game-share-relay status >/dev/null 2>&1; then rc-service game-share-relay restart; fi
+
 if [ -e "$DEST/etc/systemd/system/game-share-bot.service" ] || [ -e "$DEST/etc/init.d/game-share-bot" ]; then
   echo "If the bot is already running, restart it to use this version (game-share-bot service)"
 fi
 [ $DRY = 0 ] || { echo "dry run: nothing was changed"; exit 0; }
-echo "OK. Next: edit /etc/game-share/config.json, then run: game-share validate-config; game-share apply; game-share doctor"
+echo "OK. Next: edit /etc/game-share/config.json, then run: game-share validate-config; game-share sync-config; game-share doctor"
+echo "After an update: game-share apply (then sync-config if the config has changed)"

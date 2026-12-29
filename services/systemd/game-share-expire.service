@@ -1,5 +1,5 @@
 [Unit]
-Description=game-share boot check (expire unfired TTL rules, install guard)
+Description=game-share boot check (expire due TTL rules, restore the rest)
 After=tailscaled.service network.target
 
 [Service]
@@ -8,6 +8,9 @@ ExecStart=/usr/local/sbin/game-share expire --boot
 TimeoutStartSec=900
 StateDirectory=game-share
 StateDirectoryMode=0700
+# /run/game-share/relay.json tells the relay what to convert (ipv6: to-v4).
+RuntimeDirectory=game-share
+RuntimeDirectoryPreserve=yes
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

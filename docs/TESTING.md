@@ -16,11 +16,13 @@ Tailscale 本体と Node Sharing は再現しません。
 
 ```sh
 sudo sh tests/integration_netns.sh
-# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / permanent / lists / matrix / robust / damaged / random（同時に実行できます）
+# 一部だけ: GSIT_ONLY=core / public / relay / conflict / compat / paths / permanent / lists / matrix / robust / damaged / random / ipv6 / convert（同時に実行できます）
 sudo env GSIT_ONLY=public sh tests/integration_netns.sh
 ```
 
 `random` は、複数プロファイル・公開・Tailscale・BAN・再起動・ホスト側ファイアウォールをランダムに組み合わせ、操作のたびに実際の通信の結果を、仕様だけから書いたモデル（`tests/random_states.py`）と照合します。`GSIT_SEED` で同じ操作を再現し、`GSIT_STEPS` で長くできます。
+
+`ipv6` は IPv6 のままの転送、`convert` は IPv4 への変換の確認です。IPv6 が無効なカーネルでは、この 2 つと `random` の IPv6 の分は自動で飛ばします。遅い機械では `GSIT_SLOW=2` のように待ち時間を延ばせます。
 
 ## 外部からの確認
 
@@ -31,6 +33,8 @@ python external_check.py games.example.com --game tcp/25565 --game udp/19132 --u
 ```
 
 許可前は閉じている、URL を開いてボタンを押すと繋がる、使っていないポートは閉じている、`/unallow` で再び閉じる、の順に確認します。
+
+IPv6 の確認は `--ipv6` を付けます。その端末が IPv6 で外につながることが条件です。
 
 - 自分が管理しているサーバーだけに使ってください。
 - ドメインが Cloudflare などのプロキシを通る場合は、ドメインの代わりにサーバーのグローバル IP を指定してください。

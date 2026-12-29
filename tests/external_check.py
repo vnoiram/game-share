@@ -2,6 +2,7 @@
 """公開ホストの外部確認。友人側の端末（Tailscale と VPN は切る）で実行する。
 
   python external_check.py games.example.com --game tcp/25565 --game udp/19132
+  python external_check.py games.example.com --ipv6 --game tcp/25565
 
 1. 許可前: ゲームのポートが閉じている
 2. ワンタイム URL を開き、ボタンを押す（手動）
@@ -34,7 +35,7 @@ def port(text):
 
 def probe(ip, proto, number, timeout):
     """'open', 'refused' (閉じているが応答あり) or 'silent'."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as s:
+    with socket.socket(socket.AF_INET6 if ':' in ip else socket.AF_INET, socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
         try:
             s.connect((ip, number))
@@ -50,15 +51,17 @@ def probe(ip, proto, number, timeout):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('host', help='サーバーのドメインかグローバル IPv4')
+    ap.add_argument('host', help='サーバーのドメインかグローバル IP')
     ap.add_argument('--game', type=port, action='append', required=True, metavar='PROTO/PORT', help='許可で開くポート（複数可）')
     ap.add_argument('--closed', type=port, action='append', default=[], metavar='PROTO/PORT', help='閉じているはずのポートを追加')
     ap.add_argument('--unallow', action='store_true', help='最後に /unallow の動作も確認する')
+    ap.add_argument('--ipv6', action='store_true', help='IPv6 で確認する（プロファイルの ipv6 が有効な場合）')
     ap.add_argument('--timeout', type=float, default=3, help='1 ポートの待ち時間（秒）')
     args = ap.parse_args()
     for stream in (sys.stdout, sys.stderr): stream.reconfigure(errors='replace')
 
-    try: ip = socket.gethostbyname(args.host)
+    family = socket.AF_INET6 if args.ipv6 or ':' in args.host else socket.AF_INET
+    try: ip = socket.getaddrinfo(args.host, None, family, socket.SOCK_STREAM)[0][4][0]
     except OSError as e: print(f'名前解決できません: {args.host}: {e}', file=sys.stderr); return 2
     if not ipaddress.ip_address(ip).is_global:
         print(f'{ip} はグローバル IP ではないため、外部からの確認になりません。', file=sys.stderr); return 2
