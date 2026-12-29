@@ -21,14 +21,14 @@ sudo game-share apply
 sudo game-share doctor
 ```
 
-Debian／Ubuntu（systemd）と Alpine（OpenRC）に対応しています。更新も同じスクリプトです。手動での導入、更新、アンインストールは [INSTALL.md](INSTALL.md) を参照してください。
+Debian／Ubuntu（systemd）と Alpine（OpenRC）に対応しています。更新も同じスクリプトです。手動での導入、更新、アンインストールは [INSTALL.md](docs/INSTALL.md) を参照してください。
 
 ### 適用する前に
 
-- **SSH のポートは登録しないでください。** 登録したポートは、OFF や削除の後もこのホスト自身のサービスへ届かなくなります（[解放の方法](USAGE.md#予約ポートの解放)）。
+- **SSH のポートは登録しないでください。** 登録したポートは、OFF や削除の後もこのホスト自身のサービスへ届かなくなります（[解放の方法](docs/USAGE.md#予約ポートの解放)）。
 - **`public`／`both` でポートを登録すると、インターネット側からの IPv6 は全ポート drop します。** IPv6 で SSH している場合は切れるので、IPv4 か Tailscale で接続してください。
-- **登録していないポートは閉じません。** 公開ホストでは、[既定 drop のファイアウォール](INSTALL.md#既定-drop-のファイアウォール公開ホストでは必須)を必ず設定してください。
-- 公開ホストでは、管理元や DNS の IP を `discord.ignore_ips` に入れてください（[公開ホストでの注意](PROTECTION.md#公開ホストでの注意)）。
+- **登録していないポートは閉じません。** 公開ホストでは、[既定 drop のファイアウォール](docs/INSTALL.md#既定-drop-のファイアウォール公開ホストでは必須)を必ず設定してください。
+- 公開ホストでは、管理元や DNS の IP を `discord.ignore_ips` に入れてください（[公開ホストでの注意](docs/PROTECTION.md#公開ホストでの注意)）。
 
 ## 使い方
 
@@ -83,24 +83,24 @@ Tailscale で遊ぶ場合は、管理画面でこのホストを友人に Node S
    "client_ip_header": "CF-Connecting-IP"
    ```
 
-IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申告になります（[仕組みと、避ける方法](NETWORK.md#cloudflare-を通す場合)）。
+IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申告になります（[仕組みと、避ける方法](docs/NETWORK.md#cloudflare-を通す場合)）。
 
-友人にゲームの接続先として渡すのは、`games.example.com` ではなくグローバル IP です。設定ファイルで管理する方法などは [BOT.md](BOT.md#cloudflare-tunnelcloudflared) を参照してください。
+友人にゲームの接続先として渡すのは、`games.example.com` ではなくグローバル IP です。設定ファイルで管理する方法などは [BOT.md](docs/BOT.md#cloudflare-tunnelcloudflared) を参照してください。
 
 ## 詳しい説明
 
 | ファイル | 内容 |
 |---|---|
-| [INSTALL.md](INSTALL.md) | 手動導入、ファイアウォール、更新、アンインストール |
-| [USAGE.md](USAGE.md) | TTL、alias、2 台での中継、長期間動かすとき、予約ポート、制約 |
-| [BOT.md](BOT.md) | Discord bot、webhook、HTTPS と Let's Encrypt |
-| [PROTECTION.md](PROTECTION.md) | BAN、ブロックリスト、レート制限、状態遷移図 |
-| [CONFIG.md](CONFIG.md) | `config.json` の全項目 |
-| [NETWORK.md](NETWORK.md) | 友人に伝えること、IPoE や共有 IP の注意点 |
-| [TESTING.md](TESTING.md) | テストと、外部からの確認 |
+| [INSTALL.md](docs/INSTALL.md) | 手動導入、ファイアウォール、更新、アンインストール |
+| [USAGE.md](docs/USAGE.md) | TTL、alias、2 台での中継、長期間動かすとき、予約ポート、制約 |
+| [BOT.md](docs/BOT.md) | Discord bot、webhook、HTTPS と Let's Encrypt |
+| [PROTECTION.md](docs/PROTECTION.md) | BAN、ブロックリスト、レート制限、状態遷移図 |
+| [CONFIG.md](docs/CONFIG.md) | `config.json` の全項目 |
+| [NETWORK.md](docs/NETWORK.md) | 友人に伝えること、IPoE や共有 IP の注意点 |
+| [TESTING.md](docs/TESTING.md) | テストと、外部からの確認 |
 
 ## 制約
 
-- 転送は IPv4 のみです（[IPv6 は将来の候補](NETWORK.md#ipv6-での転送未対応将来の候補)）。転送先は、既定では直接届く LAN の IP に限ります。
+- 転送は IPv4 のみです（[IPv6 は将来の候補](docs/NETWORK.md#ipv6-での転送未対応将来の候補)）。転送先は、既定では直接届く LAN の IP に限ります。
 - ゲームのポート一覧には未確認の候補値を含みます。
 - Raspberry Pi 実機での統合試験は未実施です。
