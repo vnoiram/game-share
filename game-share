@@ -2383,6 +2383,12 @@ def renew_interval(allow_ttl):
     return max(20, min(300, ttl // 3))
 
 
+def spoken(value):
+    """A duration such as 90m in Japanese."""
+    n = duration(value)
+    return ''.join(f'{x}{unit}' for x, unit in ((n // 3600, '時間'), (n % 3600 // 60, '分'), (n % 60, '秒')) if x)
+
+
 def release_memory():
     """Hand back what loading and compiling this program left behind."""
     import ctypes, gc
@@ -3207,7 +3213,9 @@ def run_bot(config_path):
             remarks = (('（IPv6で接続したため、IPは自己申告）' if reported else '')
                        + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
             notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました" + remarks)
-            finish_link_soon(message, f"承認されました（{t['profile']}） IP: {client_ip}" + remarks)
+            finish_link_soon(message, f"承認されました（{t['profile']}） IP: {client_ip}" + remarks
+                             + f"\nDiscordがオフラインでゲームもしていない状態が{spoken(cfg.get('allow_ttl') or '1h')}ほど続くか、"
+                               f"承認から{spoken(cfg.get('max_allow_lifetime') or '24h')}たつと切れます。切れたら、もう一度 /allow を実行してください")
             self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
                             '許可しました。ゲームに接続できます。\n')
         def do_POST(self):

@@ -2228,7 +2228,8 @@ class BotBehaviourTests(unittest.TestCase):
   async def twice(url,invoke,i): await press(url,invoke,i); await press(url,invoke,i)
   async def wait(url,invoke,i): await asyncio.sleep(1.3)
   async def revoke(url,invoke,i): await invoke.commands['unallow'](i)
-  ok='<@7> 承認されました（MC） IP: 8.8.8.8'
+  ok='<@7> 承認されました（MC） IP: 8.8.8.8\nDiscordがオフラインでゲームもしていない状態が1時間ほど続くか、承認から24時間たつと切れます。切れたら、もう一度 /allow を実行してください'
+  self.assertEqual([g.spoken(x) for x in ('90m','1d','45s')],['1時間30分','24時間','45秒'])
   self.assertEqual(case(twice),['DELETED',ok])
   self.assertEqual(case(press,broken=True),[ok])     # dismissed by hand
   self.assertEqual(case(press,late=True),[])         # Discord no longer takes changes
