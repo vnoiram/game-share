@@ -2789,10 +2789,10 @@ SETUP_OPTIONS = {
 }
 
 
-def discord_api(token):
+def discord_api(token, source=''):
     """GET from Discord. No gateway connection, so a running bot is not disturbed."""
-    import urllib.request, urllib.error, urllib.parse
-    if not re.fullmatch(r'[A-Za-z0-9._-]+', token): raise ValueError('The bot token contains characters no token has')
+    import http.client, urllib.request, urllib.error, urllib.parse
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', token): raise ValueError(f'The bot token{source} contains characters no token has')
     def get(path, **query):
         url = 'https://discord.com/api/v10' + path + ('?' + urllib.parse.urlencode(query) if query else '')
         for attempt in range(4):
@@ -2802,23 +2802,24 @@ def discord_api(token):
                     return json.loads(r.read(MAX_JSON_BYTES))
             except urllib.error.HTTPError as e:
                 e.close()
-                if e.code == 401: raise RuntimeError('Discord does not accept the bot token; check it or press Reset Token') from None
+                if e.code == 401: raise RuntimeError(f'Discord does not accept the bot token{source}; correct it, or press Reset Token for a new one') from None
                 if e.code == 429 and attempt < 3:
                     try: wait = float(e.headers.get('Retry-After') or 1)
                     except ValueError: wait = 1
                     if wait <= 30: time.sleep(wait); continue
                 raise RuntimeError(f'Discord answered {e.code} to {path}') from None
-            except (OSError, ValueError) as e: raise RuntimeError(f'Cannot reach Discord: {e}') from None
+            except (OSError, ValueError, http.client.HTTPException) as e: raise RuntimeError(f'Cannot reach Discord: {e}') from None
     return get
 
 
 def find_discord_token(disc):
-    if os.environ.get('DISCORD_TOKEN'): return os.environ['DISCORD_TOKEN']
+    """(token, where it came from)"""
+    if os.environ.get('DISCORD_TOKEN'): return os.environ['DISCORD_TOKEN'], ' from DISCORD_TOKEN'
     for path in TOKEN_FILES:
         try: m = re.findall(r'''(?m)^\s*(?:export\s+)?DISCORD_TOKEN=["']?([^"'\s]+)''', path.read_text())
         except (OSError, ValueError): continue
-        if m: return m[-1]
-    return disc.get('token')
+        if m: return m[-1], f' in {path}'
+    return disc.get('token'), ' in the config (discord.token)'
 
 
 def ask(prompt):
@@ -2852,20 +2853,22 @@ def discord_setup(config_path, args):
     if all(is_id(x) for v in given.values() for x in v) and (not args.server or is_id(args.server)) and not guided and not args.list:
         get = None  # nothing to look up
     else:
-        token = find_discord_token(disc)
+        token, source = find_discord_token(disc)
         if not token:
+            source = ''
             if not sys.stdin.isatty(): raise ValueError('No bot token found (DISCORD_TOKEN, ' + ', '.join(map(str, TOKEN_FILES)) + ')')
             import getpass
             try: token = getpass.getpass('Bot token (Developer Portal > Bot > Reset Token; not shown): ').strip()
             except (EOFError, KeyboardInterrupt): print(); raise RuntimeError('Cancelled; nothing was changed') from None
             save_token = next((p for p in TOKEN_FILES if p.exists()), None)
-        get = discord_api(token)
+        get = discord_api(token, source)
         app = get('/applications/@me')
         if save_token:
             old = save_token.read_text()
             write_private(save_token, old + ('\n' if old and not old.endswith('\n') else '')
                           + ('export ' if save_token == TOKEN_FILES[1] else '') + f'DISCORD_TOKEN={token}\n', save_token.stat())
             print(f'OK: token saved to {save_token}')
+        elif not source: print('NOTE: the token is not saved: ' + ' or '.join(map(str, TOKEN_FILES)) + ' does not exist yet (install.sh --bot creates it)', file=sys.stderr)
         if not int(app.get('flags') or 0) & (1 << 12 | 1 << 13):
             print('WARNING: Presence Intent is off, so the bot cannot start. Turn it on: Developer Portal > Bot > Privileged Gateway Intents', file=sys.stderr)
         invite = f'https://discord.com/oauth2/authorize?client_id={app["id"]}&scope=bot+applications.commands&permissions=3072'
@@ -2877,16 +2880,16 @@ def discord_setup(config_path, args):
             servers = [(int(x['id']), plain(x['name'])) for x in get('/users/@me/guilds')]
     def by_name(options, name, what):
         """The one ID of that name; options are (id, label, names)."""
-        if is_id(name): return int(name)
         want = name.lstrip('@#').casefold()
-        hits = [x for x in options if want in (n.casefold() for n in x[2] if n)]
-        if len(hits) == 1: return hits[0][0]
+        # Anybody can take any nickname or display name; only usernames are unique.
+        hits = [x for x in options if want in (n.casefold() for n in (x[2][:1] if what == 'member' else x[2]) if n)]
+        if len(hits) == 1: print(f'{name}: {hits[0][1]}  {hits[0][0]}'); return hits[0][0]
         near = hits or [x for x in options if any(want in n.casefold() for n in x[2] if n)]
-        raise ValueError(f'{"Several" if hits else "No"} {what} named {name!r}' + (
-            '; use the ID:' if hits else '. Similar:' if near else ' (Discord searches usernames and server nicknames, not display names)' if what == 'member' else '') + ''.join(f'\n  {x[0]}  {x[1]}' for x in near[:20]))
+        raise ValueError(f'{"Several" if hits else "No"} {what}{"" if hits or what != "member" else " with the username"} {name!r}' + (
+            '; use the ID:' if hits else '. Similar (give the @username or the ID):' if near and what == 'member' else '. Similar:' if near else ' (Discord searches usernames and server nicknames, not display names)' if what == 'member' else '') + ''.join(f'\n  {x[0]}  {x[1]}' for x in near[:20]))
     guild = None
     if get:
-        if args.server: guild = by_name([(*x, [x[1]]) for x in servers], args.server, 'server')
+        if args.server: guild = int(args.server) if is_id(args.server) else by_name([(*x, [x[1]]) for x in servers], args.server, 'server')
         elif len(servers) == 1: guild = servers[0][0]
         elif guided:
             print('Which server?')
@@ -2895,7 +2898,7 @@ def discord_setup(config_path, args):
         if guild and guild not in dict(servers): raise ValueError('The bot is not in that server')
     elif args.server: guild = int(args.server)
     def users(name):
-        found = [(int(m['user']['id']), m) for m in get(f'/guilds/{guild}/members/search', query=name.lstrip('@')[:32], limit=50) if not m['user'].get('bot')]
+        found = [(int(m['user']['id']), m) for m in get(f'/guilds/{guild}/members/search', query=name.lstrip('@')[:32], limit=1000) if not m['user'].get('bot')]
         out = []
         for i, m in found:
             names = [plain(m['user'].get('username')), plain(m.get('nick')), plain(m['user'].get('global_name'))]
@@ -2929,6 +2932,8 @@ def discord_setup(config_path, args):
             print(f'\n{question}')
             if kind != 'user':
                 if not lists[kind]: print('  (there are none the bot can see)'); continue
+                unseen = [x for x in now if x not in [y[0] for y in lists[kind]]]
+                if unseen: print('  set now, but not visible to the bot (a new choice replaces it): ' + ', '.join(map(str, unseen)))
                 answer = pick([x[:2] for x in lists[kind]], many, now)
                 if answer is not None: chosen[key] = answer if many else (answer or [None])[0]
                 continue
@@ -2939,6 +2944,7 @@ def discord_setup(config_path, args):
                 if name == '-': chosen[key] = []; print('  cleared'); continue
                 found = [(int(name), name)] if is_id(name) else [x[:2] for x in users(name)]
                 if not found: print('  nobody found. Discord searches usernames and server nicknames, not display names'); continue
+                if len(found) > 40: print(f'  {len(found)} found; type more of the name'); continue
                 ids = [found[0][0]] if is_id(name) else pick(found, True)
                 chosen[key] = list(dict.fromkeys([*chosen.get(key, now), *(ids or [])]))
         if disc.get('guild_id') != guild and ask('\nUse the commands in this server only? They then appear at once. [y/N] ').lower() == 'y': chosen['guild_id'] = guild
@@ -2948,6 +2954,9 @@ def discord_setup(config_path, args):
     new = change(disc)
     if not new: print('Nothing to change.'); return 0
     print('\n"discord" in ' + str(config_path) + ':\n' + ',\n'.join(f'  "{k}": {json.dumps(v)}' for k, v in new.items()))
+    for key, before, after in (('allowed_user_ids', 'everyone in the server', 'the users'), ('allowed_channel_ids', 'every channel', 'the channels')):
+        if new.get(key) and not disc.get(key): print(f'NOTE: so far {before} could use /allow; from now on only {after} listed here')
+        elif key in new and not new[key]: print(f'NOTE: with an empty {key}, /allow works for {before}' if key == 'allowed_user_ids' else 'NOTE: /allow will work in every channel')
     if guided and ask('Write this? [y/N] ').lower() != 'y': print('Not written.'); return 1
     save_discord(config_path, change)
     print('OK: written. Restart the bot to use it: ' + ('systemctl restart game-share-bot' if init_system() == 'systemd' else 'rc-service game-share-bot restart'))
@@ -3085,7 +3094,10 @@ def run_bot(config_path):
     tree = app_commands.CommandTree(client)
     loop_holder = {}
     def notify(text, channel=None):
-        ch = client.get_channel(channel or cfg.get('notify_channel_id') or 0)
+        channel = channel or cfg.get('notify_channel_id')
+        if not channel: return
+        ch = client.get_channel(channel)
+        if not ch: print(f'WARNING: the bot cannot see the channel {channel} (deleted, or no View Channel permission)', file=sys.stderr)
         if ch and loop_holder.get('loop'):
             import asyncio
             async def send():
@@ -3221,7 +3233,7 @@ def run_bot(config_path):
             notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました" + remarks)
             finish_link_soon(message, f"承認されました（{t['profile']}） IP: {client_ip}" + remarks
                              + f"\nDiscordがオフラインでゲームもしていない状態が{spoken(cfg.get('allow_ttl') or '1h')}ほど続くか、"
-                               f"承認から{spoken(cfg.get('max_allow_lifetime') or '24h')}たつと切れます。切れたら、もう一度 /allow を実行してください")
+                               f"承認から{spoken(cfg.get('max_allow_lifetime') or '24h')}ほどたつと切れます。切れたら、もう一度 /allow を実行してください")
             self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
                             '許可しました。ゲームに接続できます。\n')
         def do_POST(self):
@@ -3534,6 +3546,8 @@ def run_bot(config_path):
             lines = ',\n'.join(f'"{k}": {json.dumps(list(dict.fromkeys([*(cfg.get(k) or []), i])))}' for k, _, i in picked)
             text = ('サーバーで次を実行すると追加されます。\n```\nsudo game-share discord-setup ' + ' '.join(f'--{o} {i}' for _, o, i in picked)
                     + '\n```config.json を直接編集する場合は、`discord` の同じ名前の行を置き換えて、bot を再起動してください。\n```json\n' + lines + '\n```')
+            for k, _, _i in picked:
+                if not cfg.get(k): text = ('⚠️ 今は' + ('全員が /allow を使えますが、追加すると登録した人だけ' if k == 'allowed_user_ids' else 'すべてのチャンネルで /allow を使えますが、追加すると登録したチャンネルだけ') + 'になります。\n') + text
             await interaction.response.send_message(text if len(text) <= 2000 else text.split('config.json')[0], ephemeral=True); return
         def line(title, key, mark, empty, how):
             v = cfg.get(key) or []; v = v if isinstance(v, list) else [v]
