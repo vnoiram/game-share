@@ -1964,6 +1964,22 @@ class BotHttpTests(unittest.TestCase):
    self.assertEqual((ask(url,'2001:db8::1')[0],ask(url,'2001:db8::1',b'ip=9.9.9.9')[0]),(400,400)); self.assertEqual(calls,[])
   self.run_bot(off,trust_forwarded_for=True,ipv4_lookup=False)
   with self.assertRaises(ValueError): g.validate_discord({'ipv4_lookup':1})
+ def test_ipv4_lookup_switch_only_affects_ipv6_visitors(self):
+  import urllib.request,urllib.error
+  def ask(url,headers,data=None):
+   try:
+    with urllib.request.urlopen(urllib.request.Request(url,data=data,headers=headers),timeout=5) as r: return r.status,r.read().decode()
+   except urllib.error.HTTPError as e: return e.code,e.read().decode()
+  for setting in ({},{'ipv4_lookup':True},{'ipv4_lookup':False}):
+   on=setting.get('ipv4_lookup',True)
+   for trust,header,seen in ((True,'8.8.8.8','8.8.8.8'),(True,'::ffff:8.8.8.8','8.8.8.8'),(True,'2001:db8::1',None),(False,'2001:db8::1','127.0.0.1')):
+    def body(invoke,calls,cfg):
+     url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); h={'CF-Connecting-IP':header}
+     code,page=ask(url,h); self.assertEqual((code,'<script' in page),(200,seen is None) if seen or on else (400,False))
+     code,_=ask(url,h,b'ip=9.9.9.9')
+     want=seen or ('9.9.9.9' if on else None)
+     self.assertEqual(code,200 if want else 400); self.assertEqual([c['ip'] for c in calls if c['op']=='allow'],[want] if want else [])
+    with self.subTest(setting=setting,trust=trust,header=header): self.run_bot(body,trust_forwarded_for=trust,client_ip_header='CF-Connecting-IP',**setting)
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):
