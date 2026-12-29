@@ -40,6 +40,7 @@ sudo game-share list
 sudo game-share off --profile Minecraft
 sudo game-share suspend                                                   # すべて止める
 sudo game-share tui                                                       # 画面で操作
+sudo game-share discord-setup                                             # bot を使う場合: ユーザーやチャンネルを名前で選んで設定
 ```
 
 `public` と `both` では、ON にしたうえで友人の IP を許可します。ON だけでは誰も接続できません。

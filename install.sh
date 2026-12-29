@@ -128,11 +128,11 @@ if [ $BOT = 1 ]; then
       do_ sed -i "s|^ExecStart=/usr/local|ExecStart=$venv /usr/local|" "$DEST/etc/systemd/system/game-share-bot.service"
     fi
     system_ systemctl daemon-reload
-    echo "bot: write DISCORD_TOKEN=... to /etc/game-share/bot.env, then: systemctl enable --now game-share-bot"
+    echo "bot: run game-share discord-setup (asks for the token, writes it to /etc/game-share/bot.env), then: systemctl enable --now game-share-bot"
   else
     secret /etc/conf.d/game-share-bot
     put 755 game-share-bot.openrc /etc/init.d/game-share-bot
-    echo "bot: write 'export DISCORD_TOKEN=...' to /etc/conf.d/game-share-bot, then: rc-update add game-share-bot default; rc-service game-share-bot start"
+    echo "bot: run game-share discord-setup (asks for the token, writes it to /etc/conf.d/game-share-bot), then: rc-update add game-share-bot default; rc-service game-share-bot start"
     if [ -x "$DEST$venv" ]; then echo "     and: command=$venv / command_args=\"/usr/local/sbin/game-share bot\""; fi
   fi
   [ -x "$DEST$venv" ] || echo "bot: discord.py is needed, e.g.: python3 -m venv /opt/game-share-bot && /opt/game-share-bot/bin/pip install discord.py, then run this script again"

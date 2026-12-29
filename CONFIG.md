@@ -275,6 +275,7 @@ bot を使わない場合（Tailscale のみ、CLI allow のみ）は省略で�
 | `token_ttl` | `/gs-config token-ttl` |
 
 上記以外はすべてサーバー側設定のみです。
+ユーザー、ロール、チャンネルの ID は、サーバーで `sudo game-share discord-setup` を実行すると、名前で選んで書き込めます（[説明](BOT.md#名前で選んで設定する)）。
 `profiles` と `rate_pps` は、`locked` の指定がなくても常に Discord から変更できません。
 
 ### 接続先と受け口

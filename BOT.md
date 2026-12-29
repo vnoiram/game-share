@@ -146,8 +146,41 @@ grep VmRSS /proc/$(pgrep -of 'game-share bot')/status   # systemd 以外
 2. 左メニュー「Bot」→「Add Bot」を選びます。同じ画面の「Privileged Gateway Intents」で Presence Intent だけを ON にして保存します。「Reset Token」でトークンを取得してください。トークンはサーバー側でのみ保持し、公開しないでください。他人が自分のサーバーへ bot を追加できないよう、「Installation」の Install Link を None にしてから「Public Bot」を OFF にします。`guild_id` か `allowed_user_ids` の設定も推奨します。
 3. 左メニュー「OAuth2」→「URL Generator」で、スコープ `bot` と `applications.commands` にチェックします。Bot Permissions は最小限（Send Messages 程度）でよいです。生成された URL を開き、参加させたい Discord サーバーを選んで「認証」します。サーバー管理権限が必要です。
 4. bot がサーバーに参加し、オンライン表示になれば参加完了です。スラッシュコマンド `/allow` が候補に出ることを確認してください。グローバル同期は反映まで数分かかる場合があります。`discord.guild_id` を設定すると、そのサーバーへ即時同期されます。
-5. サーバー側 config の `discord` 節に `public_base_url` と自分の `admin_user_ids`（Discord ユーザー ID）を設定します。上の「bot の導入」の手順で起動してください。
+5. サーバー側 config の `discord` 節に `public_base_url` を設定し、`sudo game-share discord-setup` で自分を管理者に登録します（[名前で選んで設定する](#名前で選んで設定する)）。上の「bot の導入」の手順で起動してください。
 6. 以後の日常設定と運用は Discord コマンドで実施します。
+
+### 名前で選んで設定する
+
+config には Discord の名前ではなく ID を書きます。`discord-setup` は、名前の候補から番号で選ぶと、ID を調べて `config.json` に書き込みます。
+
+```sh
+sudo game-share discord-setup
+```
+
+```text
+Who may administer the bot (/gs, /gs-config)?
+  now: none
+Beginning of a username or nickname (Enter: done, -: clear the list): ali
+    1  Ali (@alice)
+    2  Alicia A (@alicia)
+Numbers, separated by commas (Enter: skip, -: none): 1
+```
+
+管理者、`/allow` を使える人・ロール・チャンネル、通知先、在席判定のボイスチャンネル、サーバーの順に聞きます。最後に書き込む内容を表示し、`y` と答えたときだけ保存します。
+
+- トークンは `bot.env`（OpenRC は `/etc/conf.d/game-share-bot`）から読みます。書かれていなければ入力を求め、そのファイルに保存します。
+- bot がまだどのサーバーにもいなければ招待用の URL を、Presence Intent が OFF なら警告を表示します。
+- bot の起動前でも、動作中でも使えます。discord.py は不要です。
+- メンバーはユーザー名かサーバー内ニックネームの先頭で探します。Discord の仕様で、表示名では見つかりません。
+
+名前や ID をオプションで直接指定することもできます。人、チャンネルは追加、ロールと通知先は置き換えです。確認なしで書き込みます。
+
+```sh
+sudo game-share discord-setup --admin alice --user bob --user carol --notify '#game-log'
+sudo game-share discord-setup --list                          # 名前と ID の一覧だけ表示
+```
+
+Discord 側では、管理者が `/gs-config setup` を実行すると、設定状況と次の手順が表示されます。`user` や `channel` を選ぶと、サーバーで実行するコマンドと、config に貼り付けられる ID を表示します。`/allow` を使える人と管理者は、Discord からは変更できません。
 
 ### 利用者と管理者の制限
 
@@ -163,14 +196,14 @@ grep VmRSS /proc/$(pgrep -of 'game-share bot')/status   # systemd 以外
 
 このリスト自体は Discord から変更できません。
 
-未登録者が設定コマンドを使うと、自分のユーザー ID が表示されます。運用者がサーバー側で追加してください。
+未登録者が設定コマンドを使うと、自分のユーザー ID と、サーバーで実行する登録用コマンドが表示されます。
 
 ### Discord コマンドでの設定と運用
 
 設定は Discord コマンドでも変更できます。`admin_user_ids` への登録が必要です。変更は config へ永続化されます。
 
 ```text
-/gs-config voice-add|voice-remove|ttl|profile-toggle|show|role|notify-channel|public-ip|token-ttl
+/gs-config setup|voice-add|voice-remove|ttl|profile-toggle|show|role|notify-channel|public-ip|token-ttl
 /gs status|profile-on|profile-off|revoke
 ```
 

@@ -2545,6 +2545,131 @@ class OperatorSafetyTests(unittest.TestCase):
    with patch.object(g,'cmd_exists',lambda n: n in have),patch.object(g,'cmd_path',lambda n: n): self.assertEqual(g.helper_command()[0::3],[tool,'bot-helper']); self.assertEqual(g.helper_command()[1],'-n')
 
 
+class DiscordSetupTests(unittest.TestCase):
+ """Names in, IDs written; Discord itself is a stand-in."""
+ S,S2=100000000000000001,100000000000000002
+ def setUp(self):
+  d=tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup); self.d=Path(d.name); self.cfg=self.d/'config.json'
+  self.config(allowed_user_ids=[5]); self.env=self.d/'bot.env'; self.env.write_text('# x\nDISCORD_TOKEN="abc.d-e_f"\n'); self.env.chmod(0o600)
+  self.guilds=[{'id':str(self.S),'name':'Home'}]; self.flags=1<<13; self.tokens=[]; self.asked=[]
+  user=lambda i,name,nick=None,glob=None,**k: {'nick':nick,'user':{'id':str(200000000000000000+i),'username':name,'global_name':glob,**k}}
+  self.members=[user(1,'alice','Ali'),user(2,'alicia',glob='Alicia A'),user(3,'alibot',bot=True),user(4,'evil','a\x1b[31mx')]
+  ch=lambda i,name,type,parent=None: {'id':str(300000000000000000+i),'name':name,'type':type,'parent_id':parent,'position':i}
+  self.channels=[ch(1,'Lobby',4),ch(2,'general',0,'300000000000000001'),ch(3,'games',0),ch(4,'Voice',2),ch(5,'general',0),ch(6,'forum',15)]
+  self.roles=[{'id':str(self.S),'name':'@everyone'},{'id':'400000000000000001','name':'Friends'},{'id':'400000000000000002','name':'SomeBot','managed':True}]
+ def config(self,**disc):
+  self.cfg.write_text(json.dumps({'profiles':{},'preset_file':'mine.json','discord':{'public_base_url':'https://x.example','webhook_secret':'keep-me-secret-000',**disc}})); self.cfg.chmod(0o640)
+ def api(self,token):
+  self.tokens.append(token)
+  def get(path,**q):
+   self.asked.append(path)
+   if path=='/applications/@me': return {'id':'9','flags':self.flags}
+   if path=='/users/@me/guilds': return self.guilds.pop(0) if isinstance(self.guilds[0],list) else self.guilds
+   if path.endswith('/channels'): return self.channels
+   if path.endswith('/roles'): return self.roles
+   if path.endswith('/members/search'):
+    n=q['query'].casefold(); return [m for m in self.members if any((x or '').casefold().startswith(n) for x in (m['user']['username'],m['nick']))]
+   raise AssertionError(path)
+  return get
+ def go(self,*argv,answers=(),tty=True,password='new.tok-en'):
+  answers=list(answers); out=io.StringIO(); err=io.StringIO(); self.prompts=[]
+  def answer(prompt):
+   self.prompts.append(prompt)
+   if not answers: raise EOFError
+   return answers.pop(0)
+  with patch.object(g,'DIR',self.d/'state'),patch.object(g,'discord_api',self.api),patch.object(g,'TOKEN_FILES',[self.env,self.d/'conf.d']),patch('builtins.input',answer),patch('getpass.getpass',lambda p:password),\
+       patch.dict(g.os.environ),patch.object(sys.stdin,'isatty',return_value=tty),patch.object(sys,'argv',['game-share','--config',str(self.cfg),'discord-setup',*argv]):
+   g.os.environ.pop('DISCORD_TOKEN',None)
+   with redirect_stdout(out),redirect_stderr(err),patch.object(out,'isatty',return_value=tty): self.rc=g.main_once()
+  self.assertEqual(answers,[]); self.err=err.getvalue(); return out.getvalue()
+ def disc(self): return json.loads(self.cfg.read_text())['discord']
+ def test_guided_choice_is_written(self):
+  out=self.go(answers=['ali','1','','ali','2','','1','2,3','1','-','y','y'])
+  d=self.disc(); self.assertEqual(self.tokens,['abc.d-e_f'])
+  self.assertEqual((d['admin_user_ids'],d['allowed_user_ids'],d['allowed_role_id'],d['guild_id']),([200000000000000001],[5,200000000000000002],400000000000000001,self.S))
+  self.assertEqual((d['allowed_channel_ids'],d['notify_channel_id']),([300000000000000005,300000000000000002],300000000000000003))
+  self.assertNotIn('voice_channel_ids',d)  # "none" where nothing was set is no change
+  self.assertEqual((d['webhook_secret'],json.loads(self.cfg.read_text())['preset_file'],self.cfg.stat().st_mode&0o777),('keep-me-secret-000','mine.json',0o640))
+  self.assertIn('Ali (@alice)',out); self.assertIn('Lobby / #general',out); self.assertIn('"admin_user_ids": [200000000000000001]',out)
+  for hidden in ('alibot','SomeBot','@everyone','forum','keep-me','abc.d-e_f'): self.assertNotIn(hidden,out)
+ def test_nothing_is_written_without_a_yes(self):
+  before=self.cfg.read_text()
+  out=self.go(answers=['','','','','','','n']); self.assertIn('Nothing to change',out)
+  self.go(answers=['','','','1','','','n','n']); self.assertEqual(self.rc,1)
+  with self.assertRaisesRegex(RuntimeError,'nothing was changed'): self.go(answers=['','','','1'])  # Ctrl-D half way
+  self.assertEqual(self.cfg.read_text(),before)
+ def test_choices_can_be_kept_cleared_and_retyped(self):
+  self.config(allowed_role_id=400000000000000001,allowed_channel_ids=[300000000000000003],allowed_user_ids=[5])
+  out=self.go(answers=['','-','ali','1','','-','x','9','1 2','','','n','y'])
+  self.assertIn('answer with the numbers',out); self.assertIn('1* @Friends',out); d=self.disc()
+  self.assertEqual((d['allowed_user_ids'],d['allowed_role_id'],len(d['allowed_channel_ids']),d.get('guild_id')),([200000000000000001],None,2,None))
+ def test_names_as_options(self):
+  self.go('--user','@Alice','--user','alicia','--notify','#games','--voice','voice','--role','friends','--admin','200000000000000009',tty=False)
+  d=self.disc(); self.assertEqual(d['allowed_user_ids'],[5,200000000000000001,200000000000000002]); self.assertEqual(d['admin_user_ids'],[200000000000000009])
+  self.assertEqual((d['notify_channel_id'],d['voice_channel_ids'],d['allowed_role_id']),(300000000000000003,[300000000000000004],400000000000000001))
+  self.assertIn('Nothing to change',self.go('--user','alice'))
+  before=self.cfg.read_text()
+  for argv,why in ((['--channel','general'],'Several.*use the ID'),(['--user','al'],'No member.*Similar'),(['--user','zed'],'not display names'),(['--role','nobody'],'No role'),(['--server','Elsewhere','--role','friends'],'No server'),(['--server',str(self.S2),'--role','friends'],'not in that server')):
+   with self.subTest(argv=argv),self.assertRaisesRegex(ValueError,'(?s)'+why): self.go(*argv)
+  self.assertEqual(self.cfg.read_text(),before)
+ def test_plain_ids_need_no_token(self):
+  self.env.unlink(); self.go('--admin','200000000000000001','--server',str(self.S),tty=False)
+  self.assertEqual((self.tokens,self.disc()['admin_user_ids'],self.disc()['guild_id']),([],[200000000000000001],self.S))
+  with self.assertRaisesRegex(ValueError,'No bot token'): self.go('--admin','alice',tty=False)
+  with self.assertRaisesRegex(ValueError,'terminal'): self.go(tty=False)
+ def test_typed_token_is_kept_in_the_private_file(self):
+  self.env.write_text('# DISCORD_TOKEN=commented'); out=self.go('--list')
+  self.assertEqual(self.env.read_text(),'# DISCORD_TOKEN=commented\nDISCORD_TOKEN=new.tok-en\n'); self.assertEqual(self.env.stat().st_mode&0o777,0o600); self.assertNotIn('new.tok-en',out)
+  self.go('--list'); self.assertEqual(self.tokens,['new.tok-en']*2)
+  self.env.unlink(); (self.d/'conf.d').touch(); self.go('--list'); self.assertEqual((self.d/'conf.d').read_text(),'export DISCORD_TOKEN=new.tok-en\n')
+ def test_list_shows_ids_and_changes_nothing(self):
+  before=self.cfg.read_text(); out=self.go('--list',tty=False)
+  for x in ('Home','300000000000000003  #games','400000000000000001  @Friends','300000000000000004  Voice'): self.assertIn(x,out)
+  self.assertEqual(self.cfg.read_text(),before)
+ def test_first_steps_are_explained(self):
+  self.flags=0; self.guilds=[[],[{'id':str(self.S),'name':'Home'}]]
+  out=self.go(answers=['','','','','','','','n']); self.assertIn('Presence Intent',self.err); self.assertIn('client_id=9&',out)
+  self.guilds=[[]]
+  with self.assertRaisesRegex(RuntimeError,'no server'): self.go('--list')
+ def test_several_servers(self):
+  self.guilds=[{'id':str(self.S),'name':'Home'},{'id':str(self.S2),'name':'Work'}]
+  with self.assertRaisesRegex(ValueError,'(?s)add --server.*Work'): self.go('--role','friends')
+  self.go('--server','work','--role','friends'); self.assertEqual(self.disc()['guild_id'],self.S2); self.assertIn(f'/guilds/{self.S2}/roles',self.asked)
+  self.asked.clear(); self.go(answers=['','2','','','','','','']); self.assertIn(f'/guilds/{self.S2}/roles',self.asked)
+ def test_names_cannot_control_the_terminal(self):
+  out=self.go(answers=['evil','1','','','','','','','n','n']); self.assertIn('a?[31mx',out); self.assertNotIn('\x1b',out)
+ def test_requests_to_discord(self):
+  import urllib.error,email.message
+  def head(**k):
+   m=email.message.Message(); [m.__setitem__(a.replace('_','-'),b) for a,b in k.items()]; return m
+  replies=[]; seen=[]
+  def urlopen(req,timeout):
+   seen.append(req); x=replies.pop(0)
+   if isinstance(x,Exception): raise x
+   return io.BytesIO(x)
+  err=lambda code,**k: urllib.error.HTTPError('u',code,'',head(**k),io.BytesIO())
+  with patch('urllib.request.urlopen',urlopen),patch.object(g.time,'sleep') as sleep:
+   replies[:]=[err(429,Retry_After='2.5'),b'{"a":1}']; self.assertEqual(g.discord_api('t.k')('/x',query='あ&b'),{'a':1}); sleep.assert_called_once_with(2.5)
+   self.assertEqual((seen[1].full_url,seen[1].get_header('Authorization')),('https://discord.com/api/v10/x?query=%E3%81%82%26b','Bot t.k')); self.assertTrue(seen[1].get_header('User-agent').startswith('DiscordBot ('))
+   for reply,why in ((err(401),'token'),(err(403),'403'),(err(429,Retry_After='900'),'429'),(OSError('down'),'Cannot reach'),(b'<html>','Cannot reach')):
+    replies[:]=[reply]
+    with self.assertRaisesRegex(RuntimeError,why) as e: g.discord_api('t.k')('/x')
+    self.assertNotIn('t.k',str(e.exception))
+  with self.assertRaises(ValueError): g.discord_api('a\nb')
+ def test_guide_inside_discord(self):
+  import types
+  thing=lambda i: types.SimpleNamespace(id=i)
+  def body(invoke,calls,cfg):
+   self.assertIn('discord-setup --admin 8',invoke('setup',uid=8))
+   text=invoke('setup'); self.assertIn('✅ 管理者: <@7>',text); self.assertIn('⬜ /allow を使える人: 全員',text); self.assertIn('/gs-config voice-add',text); self.assertLess(len(text),2000)
+   text=invoke('setup',user=thing(12),channel=thing(34)); self.assertIn('discord-setup --user 12 --channel 34',text)
+   snippet=text.split('```json\n')[1].split('\n```')[0]; self.assertEqual(json.loads('{'+snippet+'}'),{'allowed_user_ids':[12],'allowed_channel_ids':[34]})
+   self.assertEqual(calls,[])  # shown, never written from here
+  BotHttpTests.run_bot(self,body)
+  def locked(invoke,calls,cfg): self.assertNotIn('/gs-config voice-add',invoke('setup'))
+  BotHttpTests.run_bot(self,locked,locked=['voice_channel_ids'])
+ longest_sleep=None
+
 class TuiTests(unittest.TestCase):
  """Keys pressed -> the CLI command that runs."""
  def press(self,keys,rules,h=24,w=100):
