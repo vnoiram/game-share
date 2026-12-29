@@ -1796,7 +1796,7 @@ class BotHttpTests(unittest.TestCase):
     sent.append(text)
     if '?token=' in text: self.assertTrue(kw['suppress_embeds'] and kw['ephemeral']); self.assertRegex(text,r'<http\S+>$')
    async def defer(**_): pass
-   i=types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=guild,
+   i=types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=guild,is_expired=lambda:True,
     response=types.SimpleNamespace(send_message=send,defer=defer,is_done=lambda:False),followup=types.SimpleNamespace(send=send))
    asyncio.run(commands[name](i,**kw)); return sent[-1]
   invoke.commands=commands
@@ -2203,6 +2203,43 @@ class BotBehaviourTests(unittest.TestCase):
   renews,kept=out[0]
   if renews: self.assertEqual(renews[0],{'op':'renew','profile':'MC','ip':'8.8.8.8'})
   return bool(renews),kept
+ def test_message_with_the_link_is_replaced_by_the_outcome(self):
+  # Only the requester sees either message, so the address may be named.
+  import asyncio,types
+  def person(uid=7,late=False,broken=False):
+   log=[]
+   async def send(text,**kw): self.assertTrue(kw['ephemeral']); log.append(text)
+   async def defer(**_): pass
+   async def delete():
+    if broken: raise RuntimeError('gone')
+    log.append('DELETED')
+   return log,types.SimpleNamespace(user=types.SimpleNamespace(id=uid,roles=[]),channel_id=1,guild_id=None,is_expired=lambda:late,delete_original_response=delete,
+    response=types.SimpleNamespace(send_message=send,defer=defer),followup=types.SimpleNamespace(send=send))
+  def case(then,answers=None,**kw):
+   log,i=person(**kw)
+   def body(invoke,calls,cfg):
+    async def go():
+     await invoke.commands['allow'](i,profile='MC'); self.assertTrue(log[0].startswith('<@7> MC'))
+     await then(log[0].split(': ',1)[1].strip('<>'),invoke,i); await asyncio.sleep(.1)
+    asyncio.run(go())
+   with patch.object(sys,'stderr',io.StringIO()): self.run_bot(body,answers=answers,trust_forwarded_for=True)
+   return log[1:]
+  async def press(url,invoke,i): return await asyncio.to_thread(self.get,url)
+  async def twice(url,invoke,i): await press(url,invoke,i); await press(url,invoke,i)
+  async def wait(url,invoke,i): await asyncio.sleep(1.3)
+  async def revoke(url,invoke,i): await invoke.commands['unallow'](i)
+  ok='<@7> 承認されました（MC） IP: 8.8.8.8'
+  self.assertEqual(case(twice),['DELETED',ok])
+  self.assertEqual(case(press,broken=True),[ok])     # dismissed by hand
+  self.assertEqual(case(press,late=True),[])         # Discord no longer takes changes
+  self.assertIn('BAN',case(press,answers={'allow':(0,g.STILL_BANNED+'\n')})[1])
+  replies=[(1,''),(0,'')]; self.assertEqual(case(twice,answers={'allow':lambda r:replies.pop(0)}),['DELETED',ok])  # failed, then worked
+  with patch.object(g,'clamp_token_ttl',lambda v:1):
+   gone=case(wait); self.assertEqual((len(gone),gone[0]),(2,'DELETED')); self.assertRegex(gone[1],'^<@7> 期限切れ')
+   # Pressed in time, but approved only after the deadline: one outcome, not two.
+   self.assertEqual(case(press,answers={'allow':lambda r:(REAL_SLEEP(1.2),(0,''))[1]}),['DELETED',ok])
+   late=case(press,answers={'allow':lambda r:(REAL_SLEEP(1.2),(1,''))[1]}); self.assertEqual(len(late),2); self.assertIn('期限切れ',late[1])
+  gone=case(revoke); self.assertIn('DELETED',gone); self.assertTrue(any('URLは取り消されました' in x for x in gone))
  def test_idle_rounds_ask_the_helper_for_nothing_but_the_bans(self):
   # Every call is a sudo run with its log lines, all day long.
   def body(invoke,calls,cfg):

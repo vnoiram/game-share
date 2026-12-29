@@ -2895,6 +2895,25 @@ def run_bot(config_path):
         if ch and loop_holder.get('loop'):
             import asyncio
             asyncio.run_coroutine_threadsafe(ch.send(text), loop_holder['loop'])
+    expiry_tasks = set()
+    link_messages = {}  # token hash -> (interaction, its loop) of the message with the link
+    async def finish_link(message, text):
+        # The answer to a command can be changed for 15 minutes, and only the
+        # person who gave the command sees it: the address stays private.
+        if not message or message[0].is_expired(): return
+        interaction = message[0]
+        for step in (interaction.delete_original_response,
+                     lambda: interaction.followup.send(f'<@{interaction.user.id}> {text}', ephemeral=True)):
+            try: await step()
+            except Exception as e:  # dismissed by the user, Discord unreachable
+                print(f'WARNING: could not update the message with the link: {e!r}', file=sys.stderr)
+    def finish_link_soon(message, text):  # from the HTTP threads
+        if message and not message[1].is_closed():
+            asyncio.run_coroutine_threadsafe(finish_link(message, text), message[1])
+    def expired_text(profile): return f'期限切れになりました（{profile}）。IPは許可されていません。もう一度 /allow を実行してください'
+    async def expire_link(h, entry):
+        await asyncio.sleep(max(0, entry['expires'] - time.time()))
+        await finish_link(link_messages.pop(h, None), expired_text(entry['profile']))
     attempts = {}
     http_attempts = {}
     def http_rate_limited(ip):
@@ -2979,7 +2998,8 @@ def run_bot(config_path):
                 h, t = self.find_link(u)
                 # Claim it before the slow allow below, so two simultaneous
                 # requests cannot both redeem a one-time link.
-                if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None)
+                message = None
+                if t is not None and _valid_ipv4(client_ip): tokens.pop(h, None); message = link_messages.pop(h, None)
             if t is None: self.reply(403, LINK_DEAD); return
             # Forwarding is IPv4 only; the link stays valid for a retry.
             bad = None if reported else self.bad_client_ip()
@@ -2988,6 +3008,8 @@ def run_bot(config_path):
             ok = try_helper('allow', profile=t['profile'], ip=client_ip)
             if not ok:
                 tokens[h] = t  # a failed redeem does not consume the link
+                if message and t['expires'] > time.time(): link_messages[h] = message
+                else: finish_link_soon(message, expired_text(t['profile']))
                 try_ensure_server()
                 self.reply(403, '許可できませんでした。少し待ってからもう一度開いてください。続く場合は管理者に連絡してください。\n'); return
             banned = STILL_BANNED in ok.stdout.splitlines()
@@ -2996,9 +3018,10 @@ def run_bot(config_path):
             save_tokens()
             if old_ip and not try_helper('unallow', profile=t['profile'], ip=old_ip):
                 notify(f"旧IP {old_ip} のunallowに失敗しました（{t['profile']}）")
-            notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました"
-                   + ('（IPv6で接続したため、IPは自己申告）' if reported else '')
-                   + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
+            remarks = (('（IPv6で接続したため、IPは自己申告）' if reported else '')
+                       + ('（BAN 中のため、解除されるまで接続できません）' if banned else ''))
+            notify(f"<@{t['user']}> {client_ip} を {t['profile']} に許可しました" + remarks)
+            finish_link_soon(message, f"承認されました（{t['profile']}） IP: {client_ip}" + remarks)
             self.reply(200, '許可しましたが、このIPはBAN中のため、まだ接続できません。管理者に連絡してください。\n' if banned else
                             '許可しました。ゲームに接続できます。\n')
         def do_POST(self):
@@ -3190,8 +3213,13 @@ def run_bot(config_path):
         save_tokens()
         url = make_allow_url(cfg['public_base_url'], startup_seg, seg, tok)
         await interaction.response.send_message(
-            f'{chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に、ゲームをする端末で、VPNを切って開き、ボタンを押してください（そのときのIPだけが許可されます）: <{url}>',
+            f'<@{interaction.user.id}> {chosen} 用に{clamp_token_ttl(cfg.get("token_ttl", 300)) // 60}分以内に、ゲームをする端末で、VPNを切って開き、ボタンを押してください（そのときのIPだけが許可されます）: <{url}>',
             ephemeral=True, suppress_embeds=True)  # no preview: Discord need not fetch the link
+        h = hashlib.sha256(tok.encode()).hexdigest(); entry = tokens.get(h)
+        if entry is None: return
+        link_messages[h] = (interaction, asyncio.get_running_loop())
+        task = asyncio.create_task(expire_link(h, entry))
+        expiry_tasks.add(task); task.add_done_callback(expiry_tasks.discard)  # keep a reference
     # Server-side lock: settings named in discord.locked (or all of them
     # when discord.config_via_discord is false) cannot be changed from
     # Discord, only by editing the server config.
@@ -3291,10 +3319,10 @@ def run_bot(config_path):
         await set_cfg(interaction, 'token_ttl', seconds, f'token_ttl = {seconds}s')
     tree.add_command(config_group)
     async def revoke_user(uid, **req):
-        done = failed = 0
+        done = failed = 0; voided = []
         with state_lock:  # a link not opened yet would undo this
             for h, t in list(tokens.items()):
-                if t['user'] == uid: tokens.pop(h, None)
+                if t['user'] == uid: tokens.pop(h, None); voided.append((link_messages.pop(h, None), t['profile']))
         for (user, profile), g in list(granted.items()):
             if user != uid: continue
             ip = g['ip'] if isinstance(g, dict) else g
@@ -3304,6 +3332,7 @@ def run_bot(config_path):
             if await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip, **req): granted.pop((user, profile), None); done += 1
             else: failed += 1
         save_tokens()
+        for message, name in voided: await finish_link(message, f'URLは取り消されました（{name}）')
         return f'{done}件取り消しました' + (f'（{failed}件は失敗。サーバー側で確認してください）' if failed else '')
     gs_group = app_commands.Group(name='gs', description='game-share運用（管理者）')
     @gs_group.command(name='status', description='doctorと許可一覧')
