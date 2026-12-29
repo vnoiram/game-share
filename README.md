@@ -91,7 +91,7 @@ IPv6 で開いた友人の IP は、ブラウザが調べた IPv4 の自己申�
 | ファイル | 内容 |
 |---|---|
 | [INSTALL.md](INSTALL.md) | 手動導入、ファイアウォール、更新、アンインストール |
-| [USAGE.md](USAGE.md) | TTL、alias、2 台での中継、予約ポート、制約 |
+| [USAGE.md](USAGE.md) | TTL、alias、2 台での中継、長期間動かすとき、予約ポート、制約 |
 | [BOT.md](BOT.md) | Discord bot、webhook、HTTPS と Let's Encrypt |
 | [PROTECTION.md](PROTECTION.md) | BAN、ブロックリスト、レート制限、状態遷移図 |
 | [CONFIG.md](CONFIG.md) | `config.json` の全項目 |

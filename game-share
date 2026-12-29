@@ -1132,8 +1132,9 @@ def render(s, ts, guard_only=False):
                       ' set blocklist {','  type ipv4_addr; size 262144; flags interval; auto-merge;',' }']
         _dosban_rate = dosban_rate_pps(s)
         # One meter per port: nft 1.0.9 cannot load a name used by two rules.
+        # With a timeout, or every address that ever knocked stays until the next change.
         ban = [f'  {outside} ip saddr @ban{lan_src} counter drop', f'  {outside} ip saddr @blocklist{lan_src} counter drop',
-               *[f'  {outside} fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
+               *[f'  {outside} fib daddr type local{excl} {p} dport {n} meter dosban_{p}_{n} {{ ip saddr timeout 60s limit rate over {_dosban_rate}/second burst {_dosban_rate*2} packets }} {ban_action(s)}'
                  for p,n in sorted((public_drop_keys(s) if s.get('dosban_profile_ports', True) else set()) | {('tcp',x) for x in (s.get('dosban_ports') or MANAGEMENT_PORTS)})]]
         pre = ban + pre
         # Replies to this host's own requests pass even from a banned source:
@@ -3391,6 +3392,9 @@ def run_bot(config_path):
             # configured voice channel, or actual game traffic
             # (nft counter growth on the allow forward rules).
             refresh_cfg()
+            await asyncio.to_thread(try_helper, 'sync-bans')
+            if not granted:  # nobody to renew; each call is a sudo run and log lines
+                prev_counters.clear(); return
             online, in_voice = await users_around(client.guilds, {u for u, _ in list(granted)},
                                                   cfg.get('voice_channel_ids') or [], discord.Status.offline)
             active_ips = set()
@@ -3401,7 +3405,6 @@ def run_bot(config_path):
                 prev_counters.clear(); prev_counters.update(counters)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 pass
-            await asyncio.to_thread(try_helper, 'sync-bans')
             live_allow_pairs = None
             # Snapshot first: a link redeemed after "allows" ran is not stale.
             grants = list(granted.items())

@@ -143,6 +143,23 @@ TTL 付きで ON のルールに再度 `on` しても、期限は消えません
 
 Tailscale が停止していても、最後に使った Tailscale IP で `off`、`del`、`suspend`、期限切れ停止が行えます。`mode` が `both`／`public` なら `allow` と `apply` もできます。Tailscale IP が変わった場合は、次の `expire` か `sync-bans` で自動的に追従します。
 
+## 長期間動かすとき
+
+状態ファイル、nft のセット、bot のメモリは、動かし続けても増え続けません。例外は BAN の履歴で、3 回で永久 BAN にするため消さずに残します（1 万件で約 0.2MB）。
+
+止まる原因になりやすいのは、期限や変化のある次のものです。
+
+| もの | 起きること | 対処 |
+|---|---|---|
+| Tailscale のキー | 既定では 180 日で切れ、`tailscale`／`both` の接続が止まる | 管理画面でこのホストの [Key expiry を無効](https://tailscale.com/kb/1028/key-expiry)にするか、期限前に再認証する |
+| グローバル IP | 回線の再接続などで変わると、友人に渡した接続先と `discord.public_ip` が古くなる | 新しい IP を伝え直し、`public_ip` を設定している場合は更新する |
+| ブロックリスト | 自動では更新されない | [cron で 1 日 1 回更新する](PROTECTION.md#blocklist) |
+| HTTPS の証明書 | bot が直接 HTTPS を受ける場合、更新が止まると URL を開けなくなる | [自動更新](BOT.md#lets-encrypt)を設定する。Tunnel なら不要 |
+| 24 時間を超える連続プレイ | `max_allow_lifetime`（既定 24 時間）で許可が終わる | `/allow` をやり直す |
+| ログ | bot は許可中の人がいる間、5 分ごとに `sudo` を数回呼び、そのつど数行記録される | journald や logrotate の上限に任せる。上限を外している場合だけ注意する |
+
+ときどき `sudo game-share doctor` を実行すると、ルールや期限タイマーの異常が分かります。
+
 ## 予約ポートの解放
 
 登録したポートは、OFF や削除の後も遮断用に予約されます。そのため Pi 自身の同ポートのサービスへ、Tailscale、LAN、公開側のどこからも到達できなくなります。Pi 内部（ループバック）からは使えます。

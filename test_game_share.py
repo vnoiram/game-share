@@ -1374,6 +1374,12 @@ class ProfileRemovalTests(unittest.TestCase):
     for name in ('input','forward'): self.assertEqual(self.chain(r,'ip6',name).count(rule),n)
   s=self.state(); s['rules']=[]; s['reserved']=[]; s['allows']=[]
   self.assertNotIn('ip6 saddr',g.render(s,'100.100.10.20'))  # nothing registered: hands off
+ def test_meters_forget_idle_addresses(self):
+  # Without a timeout they fill up with every scanner that ever knocked.
+  s=self.state(); s['dosban_ports']=None
+  meters=[l for l in g.render(s,'100.100.10.20').splitlines() if ' meter ' in l]
+  self.assertTrue(meters)
+  for l in meters: self.assertRegex(l,r'meter \S+ \{ ip saddr timeout 60s limit rate over ')
  def test_meter_names_are_unique(self):
   s=self.state(); s['dosban_ports']=None
   names=[l.split(' meter ')[1].split()[0] for l in g.render(s,'100.100.10.20').splitlines() if ' meter ' in l]
@@ -2197,6 +2203,11 @@ class BotBehaviourTests(unittest.TestCase):
   renews,kept=out[0]
   if renews: self.assertEqual(renews[0],{'op':'renew','profile':'MC','ip':'8.8.8.8'})
   return bool(renews),kept
+ def test_idle_rounds_ask_the_helper_for_nothing_but_the_bans(self):
+  # Every call is a sudo run with its log lines, all day long.
+  def body(invoke,calls,cfg):
+   self.rounds(3); self.assertEqual([c['op'] for c in calls],['sync-bans']*3)
+  self.run_bot(body)
  def test_allow_is_renewed_only_while_the_player_is_around(self):
   m=self.member; busy=[['8.8.8.8','tcp',25565,5]]; more=[['8.8.8.8','tcp',25565,9]]; other=[['9.9.9.9','tcp',25565,9]]
   for name,want,kw in (
