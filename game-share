@@ -2792,6 +2792,9 @@ class CertLoader:
         return self.context
 
 
+# The bot's web endpoint: seconds to send a request, connections in all and per
+# address. Slow clients must not use up the files the bot itself needs.
+HTTP_REQUEST_SECONDS, HTTP_MAX_OPEN, HTTP_MAX_PER_IP = 20, 200, 10
 LINK_DEAD = 'リンクが無効か期限切れです。Discordで /allow を再実行してください。\n'
 NO_CLIENT_IP = '接続元のIPを確認できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
 NO_IPV4 = 'IPv6で接続されたため、許可できませんでした。サーバー側の設定の問題です。管理者に連絡してください。\n'
@@ -2967,6 +2970,7 @@ def run_bot(config_path):
         def redeem(self, u):
             reported = self.reported_ipv4() if self.may_report_ipv4() else None
             client_ip = reported or self.client_ip()
+            self.server.received(self.connection)
             with state_lock:
                 h, t = self.find_link(u)
                 # Claim it before the slow allow below, so two simultaneous
@@ -3064,6 +3068,24 @@ def run_bot(config_path):
         # Before binding: a bad certificate must not leave the port taken.
         certs = CertLoader(cfg['tls_cert'], cfg['tls_key']) if cfg.get('tls_cert') and cfg.get('tls_key') else None
         class Server(ThreadingHTTPServer):
+            open_conns = {}  # connection -> [address, when to give up on it]
+            def verify_request(self, request, client_address):
+                peers = [x[0] for x in list(self.open_conns.values())]
+                # Behind a proxy every connection has the address of the proxy.
+                if len(peers) >= HTTP_MAX_OPEN or not cfg.get('trust_forwarded_for') and peers.count(client_address[0]) >= HTTP_MAX_PER_IP:
+                    return False
+                self.open_conns[request] = [client_address[0], time.monotonic() + HTTP_REQUEST_SECONDS]
+                return True
+            def received(self, request):  # from here on the time taken is ours
+                if request in self.open_conns: self.open_conns[request][1] = float('inf')
+            def service_actions(self):  # every half second
+                import socket
+                for conn, (_, limit) in list(self.open_conns.items()):
+                    if time.monotonic() > limit:
+                        try: socket.socket.shutdown(conn, socket.SHUT_RDWR)  # its thread sees the end
+                        except OSError: pass
+            def shutdown_request(self, request):
+                self.open_conns.pop(request, None); super().shutdown_request(request)
             def get_request(self):
                 conn, addr = super().get_request()
                 if certs is None: return conn, addr

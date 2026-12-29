@@ -2006,6 +2006,46 @@ class BotHttpTests(unittest.TestCase):
      want=seen or ('9.9.9.9' if on else None)
      self.assertEqual(code,200 if want else 400); self.assertEqual([c['ip'] for c in calls if c['op']=='allow'],[want] if want else [])
     with self.subTest(setting=setting,trust=trust,header=header): self.run_bot(body,trust_forwarded_for=trust,client_ip_header='CF-Connecting-IP',**setting)
+ @unittest.skipUnless(shutil.which('openssl'),'openssl not installed')
+ def test_slow_tls_handshake_is_cut_off(self):
+  import socket
+  with tempfile.TemporaryDirectory() as tmp:
+   self.make_cert(Path(tmp),'a')
+   def body(invoke,calls,cfg):
+    invoke('allow',profile='MC')
+    for hello in (b'',b'\x16\x03\x01\x02'):  # says nothing; stops within the handshake
+     with socket.create_connection(('127.0.0.1',json.loads(cfg.read_text())['discord']['http_port']),5) as c:
+      c.sendall(hello); c.settimeout(5)
+      try: self.assertEqual(c.recv(1),b'')
+      except ConnectionResetError: pass
+    self.served(cfg)
+   with patch.object(g,'HTTP_REQUEST_SECONDS',0.3): self.run_bot(body,tls_cert=tmp+'/a.pem',tls_key=tmp+'/a.key')
+ def test_slow_clients_cannot_occupy_the_endpoint(self):
+  import socket
+  def closed(c,within):
+   c.settimeout(within)
+   try: return c.recv(1)==b''
+   except TimeoutError: return False
+   except OSError: return True
+  def body(invoke,calls,cfg):
+   url=invoke('allow',profile='MC').split(': ',1)[1].strip('<>'); port=json.loads(cfg.read_text())['discord']['http_port']
+   def start(n):
+    out=[socket.create_connection(('127.0.0.1',port),5) for _ in range(n)]
+    for c in out: c.sendall(b'GET / HTTP/1.1\r\n'); self.addCleanup(c.close)
+    return out
+   held=start(3); extra=start(1)[0]
+   self.assertEqual(closed(extra,0.2),not proxy)             # over the limit per address; a proxy is one address
+   if proxy: self.assertTrue(closed(start(2)[-1],0.2))       # but there is one for all
+   end=time.monotonic()+5
+   try:
+    while time.monotonic()<end: held[0].sendall(b'X'); REAL_SLEEP(0.05)  # dripping does not buy time
+    self.fail('still open')
+   except OSError: pass
+   self.assertTrue(closed(held[1],2)); REAL_SLEEP(0.1)
+   self.assertEqual(self.get(url),200)                     # room again; and our own slow work is not cut off
+  for proxy in (False,True):
+   with self.subTest(proxy=proxy),patch.object(g,'HTTP_REQUEST_SECONDS',0.6),patch.object(g,'HTTP_MAX_PER_IP',3),patch.object(g,'HTTP_MAX_OPEN',5):
+    self.run_bot(body,trust_forwarded_for=proxy,answers={'allow':lambda req:(REAL_SLEEP(1.2),(0,''))[1]})
  def test_dead_link_explains_itself(self):
   import urllib.request,urllib.error
   def body(invoke,calls,cfg):
