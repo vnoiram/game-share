@@ -185,6 +185,32 @@ class FixTests(unittest.TestCase):
   with patch.object(g,'init_system',return_value='systemd'), patch.object(g,'capture',side_effect=fake_capture):
    self.assertTrue(g.schedule_expiry(self.s))
   self.assertFalse(any(c[0]=='systemd-run' for c in calls))
+ def test_rearming_without_systemd_leaves_no_sleep_behind(self):
+  # Real processes: every renewal of an allow re-arms the timer.
+  def group(pid):
+   out=subprocess.run(['ps','-A','-o','pgid=,stat=,args='],capture_output=True,text=True).stdout
+   return [l for l in out.splitlines() if l.split()[0]==str(pid) and not l.split()[1].startswith('Z')]
+  def until(check):
+   for _ in range(100):
+    if check(): return True
+    time.sleep(.05)
+   return False
+  with tempfile.TemporaryDirectory() as d,patch.object(g,'DIR',Path(d)),patch.object(g,'init_system',return_value='openrc'):
+   log=Path(d)/'log'; exe=Path(d)/'exe'; exe.write_text(f'#!/bin/sh\necho start >> {log}\nsleep 1\necho end >> {log}\n'); exe.chmod(0o755)
+   read=lambda: log.read_text() if log.exists() else ''
+   with patch.object(g,'executable_path',return_value=str(exe)):
+    try:
+     with patch.object(g,'next_wakeup',return_value=int(time.time())+600):
+      self.assertTrue(g.schedule_expiry(self.s)); old=int(g.oneshot_pidfile().read_text())
+      self.assertTrue(until(lambda: len(group(old))==2),group(old))
+      self.assertTrue(g.schedule_expiry(self.s))
+      self.assertTrue(until(lambda: not group(old)),group(old)); self.assertEqual(read(),'')
+     with patch.object(g,'next_wakeup',return_value=int(time.time())):
+      self.assertTrue(g.schedule_expiry(self.s))
+     # Cancelling while expire runs, as expire itself does, lets it finish.
+     self.assertTrue(until(lambda: 'start' in read())); g.cancel_oneshot()
+     self.assertTrue(until(lambda: 'end' in read()))
+    finally: g.cancel_oneshot()
  def test_oneshot_schedule_openrc_sleep(self):
   self.add(); self.s['rules'][0]['expires']=int(time.time())+3600
   with tempfile.TemporaryDirectory() as d, \
