@@ -26,9 +26,11 @@ OFF や期限切れ時は conntrack エントリも削除します。`conntrack`
 
 前の 2 つ（自動 BAN）は、LAN（プライベート IP）、ループバック、`ignore_ips`、転送先に登録したグローバル IP（IPv6 はその `/64`）には行いません。IPv6 では、許可済みの相手だけを判定します。許可のない IPv6 は全ポートで drop 済みで、判定すると詐称で他人を BAN させられるだけだからです。このホスト内の通信（ループバック）は、BAN と blocklist の対象外です。
 
-BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例外は、このホスト自身が始めた通信への応答だけです。送信元を詐称されて DNS サーバーなどが BAN されても、名前解決は止まりません（blocklist の IP からの応答は drop します）。IPv6 の BAN と blocklist は、このホスト宛の ICMPv6 だけは止めません。同じネットワークの相手を見つける仕組み（近隣探索）まで止まるためです。
+BAN 中は 1 時間、Tailscale 経由を除く全 IN を drop します。例外は、このホスト自身が始めた通信への応答だけです。送信元を詐称されて DNS サーバーなどが BAN されても、名前解決は止まりません（blocklist の IP からの応答は drop します）。IPv6 の BAN と blocklist は、このホスト宛の ICMPv6 のうち近隣探索（同じネットワークの相手を見つける仕組み）などは止めません。新しい ping は止まります。
 
-IPv4 と IPv6 の両方を許可している友人の場合、BAN は片方の IP だけにかかります。`/gs revoke` は両方を取り消し、自己申告でない方だけを BAN します（自己申告の側は他人の IP かもしれないためです。自己申告の IP だけを許可していた場合は、どれも BAN しません）。その場合、自己申告の IP から入り直せないように、1 時間は同じ人に新しい URL を出しません（途中で戻す方法はありません。急ぐ場合は CLI の `allow` で許可してください。その許可は bot では延長されません）。CLI の `unallow` は IP ごとに指定してください。
+IPv4 と IPv6 の両方を許可している友人の場合、BAN は片方の IP だけにかかります。`/gs revoke` は両方を取り消し、自己申告でない方だけを BAN します（自己申告の側は他人の IP かもしれないためです。同じ IP で遊んでいる人がほかにいれば、その許可も消しません）。CLI の `unallow` は IP ごとに指定してください。自己申告の IP も区別せずに BAN するので、避けたい場合は `--no-ban` を付けます。
+
+`/gs revoke` の後は、別の IP（IPv4 に対する IPv6 など）から入り直せないように、1 時間は同じ人に新しい URL を出しません。許可が残っていなかった場合も同じです。途中で戻す方法はありません。急ぐ場合は CLI の `allow` で許可してください（その許可は bot では延長されません）。
 
 管理者が `/gs revoke` か CLI の `unallow` で許可を取り消すと、その IP を 1 時間 BAN します。CLI では `--no-ban` で BAN を省けます。友人が自分で実行する Discord の `/unallow` は、許可を消すだけで BAN しません。`/allow` ですぐ入り直せます。IP を指定しない一括の `unallow` は、`suspend` と同じく BAN しません。
 
@@ -42,7 +44,7 @@ BAN 中の IP も、もう一度許可すれば BAN が解除され、すぐ遊�
 |---|---|---|
 | 自動 BAN（大量の新規接続） | 解除 | 解除 |
 | CLI の `unallow` | 解除 | 解除 |
-| 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない（`/gs revoke` では、自己申告の IP を許可していた人は URL も 1 時間もらえない） | 解除 |
+| 管理者の `/gs revoke`、CLI の `unallow --revoke` | 1 時間は解除されない（`/gs revoke` では URL も 1 時間もらえない） | 解除 |
 | 永久 BAN | 解除されない（`unban` か `block --remove` が必要） | 解除されない（`unban` か `block --remove` が必要） |
 
 解除されなかった場合は、ボタンを押した後の画面に「BAN 中」と表示されます。blocklist に載っている場合も同じ表示です（`blocklist-exempt` で外します）。
@@ -275,7 +277,7 @@ stateDiagram-v2
     GRANTED: GRANTED bot が許可を記録
     [*] --> NONE
     NONE --> TOKEN: Discord の allow / webhook
-    NONE --> NONE: 権限なし・回数制限・mode=tailscale・取り消し後1時間（自己申告のIPを許可していた人）で拒否
+    NONE --> NONE: 権限なし・回数制限・mode=tailscale・/gs revoke 後1時間で拒否
     TOKEN --> REDEEMING: ボタンを押す（同時に押しても 1 件だけ）
     TOKEN --> NONE: token_ttl 経過
     TOKEN --> NONE: /gs revoke・本人の /unallow（URLを無効にする）
@@ -346,7 +348,7 @@ stateDiagram-v2
     SYNCED --> MISMATCH: 改変・適用失敗・Tailscale IP の変更・版の更新（IPv6の表も含む）
     SYNCED --> MISMATCH: 停止はできたが保存に失敗（ディスク満杯など。apply すると停止前に戻るので suspend を使う）
     MISMATCH --> SYNCED: Tailscale IP の変更だけなら、次の expire・sync-bans などで自動
-    MISMATCH --> SYNCED: apply・suspend・allow・unallow・期限到来時の expire
+    MISMATCH --> SYNCED: apply・suspend・allow・unallow・期限到来時の expire・BAN で allow が消えたときの sync-bans
     MISMATCH --> SYNCED: off・del・unreserve（全ルールが OFF になる場合のみ）
     MISMATCH --> MISMATCH: on・switch・add などは拒否
     SYNCED --> FOREIGN: 構成の異なるテーブルに置き換わった・前の版に戻した（前の版は7.0の表を扱えない）
@@ -356,7 +358,7 @@ stateDiagram-v2
 ```
 
 - NOTABLE の間は、登録済みポートも閉じていません。bot は 5 分ごと、bot が無い場合も有効な allow がある間は 30 分以内ごとに自動で復旧します。どちらも無い場合は、ルールの期限か再起動、手動の `apply` まで戻りません。既定 drop のファイアウォールを別に入れておいてください。
-- MISMATCH は自動では直しません（期限到来時と Tailscale IP の変更を除く）。手で変更した内容を、黙って上書きしないためです。
+- MISMATCH は自動では直しません（期限到来時、許可中の IP が BAN されたとき、Tailscale IP の変更を除く）。手で変更した内容を、黙って上書きしないためです。
 
 ### ⑥ IPv6 から IPv4 への変換（relay）
 
@@ -376,12 +378,12 @@ stateDiagram-v2
     UNGUARDED --> RUNNING: 起動時ガード（relay の待ち受けポートも drop）
     STOPPED --> DOWN: 起動に失敗
     DOWN --> STOPPED: to-v4 で ON のルールが無くなる
-    DOWN --> RUNNING: サービス管理が再起動（2秒後）
-    DOWN --> RUNNING: 次の expire・doctor・ルールの変更
+    DOWN --> RUNNING: サービス管理が再起動（2秒後。OpenRC は 30 分に 5 回まで）
+    DOWN --> RUNNING: 次の expire（⑤が MISMATCH の間を除く）・doctor・ルールの変更
 ```
 
 - 許可、BAN、レート制限は、IPv6 の `input` と `output` で 1 パケットずつ判定します。relay は判定をせず、許可の無い通信は relay に届きません。relay の待ち受けポート（61001〜65000 のうちルールごとに 1 つ）に直接送られた通信も drop します。
-- relay は、`lo` だけにある専用アドレスで待ち受けます。アドレスは導入ごとに `fd00::/8` から無作為に決め、`rules.json` の `relay_ip` に保存します。`nft flush ruleset` などで game-share の表が消えても、インターネットから relay を経由してゲームサーバーに届くことはありません（インターネットに経路の無いアドレスだからです。同じネットワークに直接つながった機器も、アドレスを知らなければ届きません。既定 drop のファイアウォールが残っていれば、知っていても防げます）。このアドレスは game-share が足し、`to-v4` のルールが無くなると消します。
+- relay は、`lo` だけにある専用アドレスで待ち受けます。アドレスは導入ごとに `fd00::/8` から無作為に決め、`rules.json` の `relay_ip` に保存します。`nft flush ruleset` などで game-share の表が消えても、インターネットから relay を経由してゲームサーバーに届くことはありません（インターネットに経路の無いアドレスだからです。同じネットワークに直接つながった機器も、アドレスを知らなければ届きません。知られないように、このアドレスを送信元にした通信はこのホストから外へ出しません。既定 drop のファイアウォールが残っていれば、知っていても防げます）。このアドレスは game-share が足し、`to-v4` のルールが無くなると消します。
 - 許可の終了や BAN の後は、relay からその相手への送信も止まります。relay に残った接続は、TCP は約 2 分、UDP は 3 分で片付きます。
 - 許可が続いていても、相手かゲームサーバーが TCP のデータを 2 分間受け取らない場合（フリーズなど）は、その接続を切ります。
 - ゲームサーバーから見た接続元は、IPv4 の転送と同じく、このホストの IPv4 アドレスです。

@@ -208,6 +208,15 @@ elif cmd == 'push':  # UDP server that keeps sending to everyone who ever wrote 
         for peer in peers:
             try: s.sendto(b'p', peer)
             except OSError: pass
+elif cmd == 'during':  # answers to a steady stream of packets until FLAG exists
+    s = socket.socket(family(sys.argv[2]), socket.SOCK_DGRAM); s.bind((sys.argv[4], 0)); s.setblocking(False); got = sent = 0
+    while not os.path.exists(sys.argv[5]):
+        s.sendto(b'x', (sys.argv[2], int(sys.argv[3]))); sent += 1; time.sleep(0.002)
+        try:
+            while True: s.recv(99); got += 1
+        except OSError: pass
+    # The kernel publishes a long interval set some milliseconds after the rules.
+    print('answers:', 'few' if got < 40 else got, 'sent:', 'enough' if sent > 50 else sent)
 elif cmd == 'follow':  # write once, then only listen: does the return path stop after FLAG?
     s = socket.socket(family(sys.argv[2]), socket.SOCK_DGRAM); s.bind((sys.argv[4], 0)); s.settimeout(2 * slow * slow)
     result = 'NEVER'
@@ -1348,6 +1357,20 @@ expect "redraw keeps it" "$(gs apply >/dev/null 2>&1; set6 blocklist)" "*2600:a:
 run_ok "exempt one household" gs blocklist-exempt $A
 expect "in" "$(wprobe tcp $PUB6 30100 $A 0)" "$seen"
 gs block 2600:a::/32 --remove >/dev/null; gs blocklist-exempt $A --remove >/dev/null
+echo "-- while the rules are redrawn"
+python3 -I -c 'print("add element ip game_share_managed blocklist {",",".join("5.%d.%d.%d"%(i>>15,i>>7&255,i*2&255) for i in range(40000)),"}")' | inp nft -f -
+gs block 2600:a::/32 >/dev/null; gs block 9.9.9.10 >/dev/null
+for x in "$PUB6 $A" "9.9.9.1 9.9.9.10"; do
+  rm -f "$WORK/drawn"; ip netns exec "$W" python3 -I "$WORK/net.py" during "${x% *}" 30101 "${x#* }" "$WORK/drawn" >"$WORK/during.txt" & dpid=$!
+  gs apply >/dev/null 2>&1; gs apply >/dev/null 2>&1; sleep 0.3; touch "$WORK/drawn"; wait $dpid || true
+  expect "a blocked source with an allow stays out in between: ${x#* }" "$(cat "$WORK/during.txt")" "answers: few sent: enough"
+done
+expect "the long list is still there" "$(inp nft list set ip game_share_managed blocklist | grep -o '\b5\.0\.[0-9]*\.[0-9]*' | wc -l)" "327*"
+gs block 2600:a::/32 --remove >/dev/null; gs block 9.9.9.10 --remove >/dev/null; inp nft flush set ip game_share_managed blocklist
+if [ $part = ipv6 ]; then
+  cut6 "another target: the old server is cut off" gs ipv6 six on --target6 fd02::11
+  run_ok "back to the first" gs ipv6 six on --target6 $LAN6
+fi
 cut6 "blocking stops what the server sends" gs block 2600:a::/32
 run_ok "remove the network" gs block 2600:a::/32 --remove
 echo '{"history":{"2600:a::/64":2}}' > "$WORK/state/ban-history.json"; gs unallow six $A >/dev/null 2>&1
@@ -1405,6 +1428,13 @@ else
   rip=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["relay_ip"])' "$WORK/state/rules.json")
   ip -n "$W" route add "$rip" via $PUB6; ip -n "$W" addr add fd99::9/128 dev inet0 nodad; ip -n "$P" route add fd99::/64 via 2600:9::2
   direct() { echo "$(wprobe tcp "$rip" "$rp1" "$1" 0) $(wprobe udp "$rip" "$rp" "$1" 0)"; }
+  ip netns exec "$W" python3 -I -c 'import socket; s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.bind(("2600:9::2",5999)); s.settimeout(2)
+try: print(s.recvfrom(9)[0].decode())
+except OSError: print("NOTHING")' >"$WORK/leak.txt" & lpid=$!
+  sleep 0.5; inp python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.bind((sys.argv[1],0))
+try: s.sendto(b"LEAK",("2600:9::2",5999))
+except OSError: pass  # dropped' "$rip"; wait $lpid || true
+  expect "nothing on this host sends from its address" "$(cat "$WORK/leak.txt")" "NOTHING"
   expect "a neighbour cannot reach it directly" "$(direct $B) $(direct fd99::9)" "TIMEOUT TIMEOUT TIMEOUT TIMEOUT"
   for how in "delete table ip6 game_share_managed" "delete table ip game_share_managed" "flush ruleset"; do
     for by in expire sync-bans; do

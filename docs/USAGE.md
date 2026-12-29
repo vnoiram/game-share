@@ -51,7 +51,7 @@ sudo game-share ipv6 Minecraft off                        # 閉じる。IPv6 の
 sudo game-share allow Minecraft 2400:1234:5678:9a00::5    # 2400:1234:5678:9a00::/64 を許可
 ```
 
-config に書いたプロファイルでは、`ipv6` コマンドの変更は次の `sync-config` で config の値に戻ります。`add` と `create` にも `--ipv6` と `--target6` を付けられます。`"ipv6": "on"` のプロファイルのサーバーを替えるときは、`retarget` に `--target6` も付けます（付けないと IPv6 は前のサーバーのままで、その旨を表示します）。準備は [NETWORK.md](NETWORK.md#ipv6-で遊ぶ) を参照してください。`unban`、`block`、`blocklist-exempt` にも IPv6 を書けます。
+config に書いたプロファイルでは、`ipv6` コマンドの変更は次の `sync-config` で config の値に戻ります。`add` と `create` にも `--ipv6` と `--target6` を付けられます。`"ipv6": "on"` のプロファイルのサーバーを替えるときは、`retarget` に `--target6` も付けます（付けないと IPv6 は前のサーバーのままで、その旨を表示します。逆に `--target6` だけを付けると、IPv4 は変わりません）。準備は [NETWORK.md](NETWORK.md#ipv6-で遊ぶ) を参照してください。`unban`、`block`、`blocklist-exempt` にも IPv6 を書けます。
 
 Tailscale 経由の転送とは独立した公開経路です。
 

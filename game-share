@@ -433,6 +433,11 @@ def assign_relay_ports(rules):
         if ipv6_of(r)=='to-v4' and 'relay_port' not in r: r['relay_port'] = next(free)
 
 
+def declared_target6(profile, config):
+    """The IPv6 server address the config gives this profile, as sync-config reads it."""
+    return ((config.get('profiles') or {}).get(profile) or {}).get('target6') or config.get('default_target6')
+
+
 def set_ipv6(s, rows, option, spec, config):
     """Change how these rules serve IPv6. Works while they are ON: the rules
     bind every flow to its target, so nothing continues to the old one."""
@@ -482,8 +487,10 @@ def retarget(s, profile, target, config, target6=None):
     rows=[r for r in new['rules'] if r.get('profile')==profile]
     if not rows: raise ValueError(f'Unknown profile: {profile}')
     if any(r['enabled'] for r in rows): raise ValueError('Stop profile before retargeting')
-    ip=resolve_target(target,config); new['allow_global_targets']=bool(config.get('allow_global_targets')); new['mode']=config.get('mode') or 'both'
-    for r in rows: r['target']=ip; r['target_spec']=target or config.get('default_target')
+    new['allow_global_targets']=bool(config.get('allow_global_targets')); new['mode']=config.get('mode') or 'both'
+    if target or not target6:  # --target6 alone leaves the IPv4 target as it is
+        ip=resolve_target(target,config)
+        for r in rows: r['target']=ip; r['target_spec']=target or config.get('default_target')
     six=[r for r in rows if ipv6_of(r)=='on']
     if target6 and not six: raise ValueError(f'{profile} does not forward IPv6 ("ipv6" is not "on"), so --target6 has no use')
     if target6: set_ipv6(new,six,'on',target6,config)
@@ -1434,8 +1441,10 @@ def render6(s, rev, guard_only, outside, replies, pre_closed, closed, translated
         if not guard_only:
             out = [f'  oifname != {{ "{TS_IF}", "lo" }} {p} sport {n} {listed} counter drop' for p,n in sorted(relayed)
                    for listed in (f'{DST6} @ban', 'ip6 daddr @blocklist')] + out
-        out += [f'  oifname != "lo" {p} sport {n} counter drop' for p,n in sorted(relayed)]
         closed = [*closed, *(f'  iifname != "lo" {p} dport {n} counter drop' for p,n in sorted(relayed))]
+    # Nor does anything else on this host send from its address, which the kernel
+    # would pick on a host without a global one: neighbours must not learn it.
+    if any(ipv6_of(r)=='to-v4' for r in s['rules']): out.append(f'  oifname != "lo" ip6 saddr {s["relay_ip"]} counter drop')
     # On a public host everything else that arrives over IPv6 from the internet
     # is dropped, registered port or not. Link-local and private sources are
     # the LAN; ICMPv6 is needed for IPv6 itself.
@@ -1932,7 +1941,9 @@ def _source_element(e):
     if isinstance(e, dict): return {'elem': {**e['elem'], 'val': e['elem']['val'] + '/64'}}
     return e + '/64'
 
-def restore_set_elements(saved, now=None, s=None):
+def set_elements(saved, now=None, s=None):
+    """{name: nft commands} that fill the ban and blocklist sets of new tables."""
+    texts = {}
     now = int(time.time()) if now is None else now
     kept = _load_persisted_set_elements(now)
     for name in ('ban','blocklist'):
@@ -1944,9 +1955,21 @@ def restore_set_elements(saved, now=None, s=None):
         own = (*LAN_NETS, *SELF_NETS, *LAN_NETS6, *([TS_NET] if name == 'blocklist' else []))
         parts = outside_of(parts, own)
         if name == 'blocklist': parts = with_permanent(parts, s) if s is not None else cut_out(parts, blocklist_exempt())
-        if parts:
-            err = nft_script(_set_commands(name, parts))
-            if err: print(f'WARNING: could not restore the {name} set: {err[:200]}', file=sys.stderr)
+        if parts: texts[name] = _set_commands(name, parts)
+    return texts
+
+
+def load_tables(data, sets):
+    """Tables and set elements in one transaction: loaded one after the other,
+    everyone banned or blocked could get in between, on every redraw. (The kernel
+    still publishes a long blocklist some milliseconds after the tables.) A set
+    that does not load must not hold up a stop, though: then the tables go first."""
+    if sets and not nft_script(data+''.join(sets.values())): return
+    run(['nft','-f','-'],data)
+    for name, text in sets.items():
+        err = nft_script(text)
+        if err: print(f'WARNING: could not restore the {name} set: {err[:200]}', file=sys.stderr)
+
 
 def batch(s, ts, live, guard_only=False):
     deletes = ''
@@ -2153,20 +2176,25 @@ def update_relay(s):
     try:
         try: current = json.loads(RELAY_FILE.read_text())
         except (OSError,ValueError): current = None
-        if not wanted and current is None: return True
+        if not wanted and current is None:
+            if not s.get('relay_ip'): return True  # never converted anything
+            current = {'': [None,None,s['relay_ip']]}  # the file is lost: clean up what it told of
         if wanted!=current:
             RELAY_FILE.parent.mkdir(mode=0o755,parents=True,exist_ok=True); os.chmod(RELAY_FILE.parent,0o755)
             write_private(RELAY_FILE,json.dumps(wanted),mode=0o644)
-        if wanted: run(['ip','-6','addr','replace',s['relay_ip']+'/128','dev','lo','preferred_lft','0'])  # 0: never as the source of other traffic
+        if wanted: run(['ip','-6','addr','replace',s['relay_ip']+'/128','dev','lo','preferred_lft','0'])  # 0: the last choice as the source of other traffic; the rules drop that
         for ip in {v[2] for v in current.values()} if isinstance(current,dict) and all(isinstance(v,list) and len(v)==3 for v in current.values()) else ():
             if not wanted or ip!=s['relay_ip']: capture(['ip','-6','addr','del',f'{ip}/128','dev','lo'])
         running = relay_running()
         if bool(wanted)!=running:
             act = 'start' if wanted else 'stop'
+            # Killed together with its supervisor, OpenRC takes it for started
+            # and would do nothing (32: crashed, 64: unsupervised).
+            if wanted and init_system()=='openrc' and capture(['rc-service',RELAY_SERVICE,'status'])[0] in (32,64): capture(['rc-service',RELAY_SERVICE,'zap'])
             # Without waiting: at boot this runs inside another service.
             rc,_ = capture(['rc-service',RELAY_SERVICE,act] if init_system()=='openrc' else ['systemctl',act,'--no-block',RELAY_SERVICE+'.service'])
             if rc: raise OSError(f'the service {RELAY_SERVICE} did not {act}; run install.sh again if it is missing')
-        if not wanted: RELAY_FILE.unlink()
+        if not wanted: RELAY_FILE.unlink(missing_ok=True)
         return True
     except (OSError,RuntimeError,subprocess.SubprocessError) as e:
         print(f'WARNING: IPv6 to IPv4 conversion: {e}',file=sys.stderr); return False
@@ -2344,8 +2372,7 @@ def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_fore
         except OSError as e: raise RuntimeError(f'saving the state failed ({e}). Nothing was changed') from e
     saved_sets = dump_set_elements()
     try:
-        run(['nft','-f','-'],data)
-        restore_set_elements(saved_sets,s=s)
+        load_tables(data,{} if guard_only else set_elements(saved_sets,s=s))
         update_relay(s)
     except (RuntimeError,OSError,subprocess.SubprocessError) as exc:
         raise RuntimeError(f'Apply failed; OLD kernel rules may still be active. Saved desired state may differ. Run list/apply; revoke sharing if stopping urgently. {exc}') from exc
@@ -3840,6 +3867,7 @@ def run_bot(config_path):
                 # Claim it before the slow allow below, so two simultaneous
                 # requests cannot both redeem a one-time link.
                 message = None
+                if t is not None and revoked_minutes(t['user']): t = None  # asked for just before a revoke
                 if t is not None and ips: tokens.pop(h, None); message = link_messages.pop(h, None); redeeming[h] = t['user']
             if t is None: self.reply(403, LINK_DEAD); return
             if not ips: self.reply(400, bad); return  # the link stays valid for a retry
@@ -4214,26 +4242,32 @@ def run_bot(config_path):
             line('在席判定のボイスチャンネル', 'voice_channel_ids', '#', 'なし', '`/gs-config voice-add`'))), ephemeral=True)
     tree.add_command(config_group)
     async def revoke_user(uid, **req):
-        done = failed = 0; voided = []
+        done = failed = 0; voided = []; own = req.get('own')
         while True:
             with state_lock:  # a link not opened yet would undo this
+                # By an admin: no new link either, for as long as the ban lasts.
+                # The player may have another address ready, IPv4 next to IPv6.
+                if not own: revoked[uid] = int(time.time()) + 3600
                 for h, t in list(tokens.items()):
                     if t['user'] == uid: tokens.pop(h, None); voided.append((link_messages.pop(h, None), t['profile']))
                 if uid not in redeeming.values(): break
             await asyncio.sleep(0.1)  # its allow is about to be granted, and ends below
         for (user, profile), g in list(granted.items()):
             if user != uid: continue
-            # A player's own /unallow spares an address that someone behind the
-            # same router still plays through.
-            ips = old_granted_ips(granted, user, profile) if req.get('own') else grant_ips(g)
-            # Nobody checked that a reported address is the player's own:
-            # it loses its allow, but is not banned. Instead the player gets no
-            # new link for as long as such a ban lasts.
+            # Spared: an address that someone behind the same router still plays
+            # through. An admin's revoke takes it all the same, unless this
+            # player only named it: nobody checked that it is theirs, so it is
+            # not banned either.
             told = g.get('reported') if isinstance(g, dict) else None
-            if told in ips and not req.get('own'): revoked[uid] = int(time.time()) + 3600
+            unshared = old_granted_ips(granted, user, profile)
+            ips = [ip for ip in grant_ips(g) if ip in unshared or not own and ip != told]
             left = [ip for ip in ips if not await asyncio.to_thread(try_helper, 'revoke', profile=profile, ip=ip, **(dict(req, own=True) if ip == told else req))]
-            if not left: granted.pop((user, profile), None); done += 1
-            else: failed += 1; granted[user, profile] = {**(g if isinstance(g, dict) else {}), 'ip': left[0], 'ips': left}
+            if left: failed += 1
+            else: done += 1
+            with state_lock:
+                if granted.get((user, profile)) is not g: continue  # a new link was opened meanwhile
+                if left: granted[user, profile] = {**(g if isinstance(g, dict) else {}), 'ip': left[0], 'ips': left}
+                else: granted.pop((user, profile), None)
         save_tokens()
         for message, name in voided: await finish_link(message, f'URLは取り消されました（{name}）')
         return f'{done}件取り消しました' + (f'（{failed}件は失敗。サーバー側で確認してください）' if failed else '')
@@ -4524,9 +4558,10 @@ def main_once():
     # so a slow resolver does not block expiry.
     if args.cmd in ('add','create','retarget','import-config','sync-config','refresh','ipv6'):
         pre_config=read_config(config_path, required=explicit_config)
-        if args.cmd in ('add','create','retarget'):
+        if args.cmd in ('add','create') or args.cmd=='retarget' and (args.target or not args.target6):
             resolve_target(getattr(args,'target',None),pre_config)
-        if getattr(args,'ipv6',getattr(args,'option',None))=='on' or args.cmd=='retarget' and args.target6: resolve_target6(args.target6,pre_config)
+        if getattr(args,'ipv6',getattr(args,'option',None))=='on' or args.cmd=='retarget' and args.target6:
+            resolve_target6(args.target6 or args.cmd=='ipv6' and declared_target6(args.profile,pre_config),pre_config)
         elif getattr(args,'target6',None): raise ValueError('--target6 is for "on" only')
         if args.cmd in ('import-config','sync-config'):
             for item in pre_config.get('profiles',{}).values():
@@ -4600,7 +4635,7 @@ def main_once():
                 return
             if args.remove: raise ValueError('Specify an address: block IP --remove')
             entries={**{ip:'ban' for ip in permanently_banned()},**permanent_list()}
-            for x in sorted(entries,key=lambda x: _bounds(x)): print(f"{x.removesuffix('/32')}  {'3 bans' if entries[x]=='ban' else 'manual'}")
+            for x in sorted(entries,key=lambda x: _bounds(x)): print(f"{x if ':' in x else x.removesuffix('/32')}  {'3 bans' if entries[x]=='ban' else 'manual'}")
             if not entries: print('No permanent entries')
             if s.get('block_crawlers',True): print('Crawlers: '+(', '.join(f"{k} {len(v['nets'])}" for k,v in sorted(crawler_nets(s).items())) or 'none'))
             else: print('Crawlers: not blocked (block_crawlers is false)')
@@ -4821,12 +4856,12 @@ def main_once():
                 rows=[r for r in s['rules'] if r.get('profile','')==args.profile]
                 if not rows: raise ValueError(f'Unknown profile: {args.profile}')
                 config=read_config(config_path, required=explicit_config)
-                set_ipv6(s,rows,args.option,args.target6,config); validate(s)
+                configured=declared_target6(args.profile,config); spec=args.target6 or configured
+                set_ipv6(s,rows,args.option,spec,config); validate(s)
                 declared=(config.get('profiles') or {}).get(args.profile)
-                default=config.get('default_target6')
-                wants={'ipv6':args.option, **({'target6':args.target6 or default} if args.option=='on' else {})}
+                wants={'ipv6':args.option, **({'target6':spec} if args.option=='on' else {})}
                 if declared and (ipv6_option(declared.get('ipv6'))!=args.option
-                                 or 'target6' in wants and (declared.get('target6') or default)!=wants['target6']):
+                                 or 'target6' in wants and configured!=spec):
                     print(f'NOTE: the config says otherwise for {args.profile}; the next sync-config will undo this unless you set '
                           +', '.join(f'"{k}": "{v}"' for k,v in wants.items())+' there',file=sys.stderr)
             elif args.cmd=='switch':

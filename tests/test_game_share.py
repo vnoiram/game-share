@@ -1292,7 +1292,7 @@ class PublicHostTests(unittest.TestCase):
  def test_large_blocklist_restored_over_stdin_with_ranges(self):
   with tempfile.TemporaryDirectory() as d, patch.object(g,'DIR',Path(d)), patch.object(g.subprocess,'run') as run:
    run.return_value.returncode=0
-   g.restore_set_elements({'blocklist':[{'range':['5.5.5.0','5.5.7.255']},{'prefix':{'addr':'6.6.6.0','len':24}}]*20000})
+   g.load_tables('',g.set_elements({'blocklist':[{'range':['5.5.5.0','5.5.7.255']},{'prefix':{'addr':'6.6.6.0','len':24}}]*20000}))
    self.assertLess(sum(map(len,run.call_args[0][0])),1000)
    self.assertIn('5.5.5.0-5.5.7.255, 6.6.6.0/24',run.call_args[1]['input'])
  def test_revoked_flow_with_different_target_port_is_dropped(self):
@@ -1431,7 +1431,7 @@ class ProfileRemovalTests(unittest.TestCase):
    with patch.object(g,'dump_set_elements',return_value=live): g.exempt_from_blocklist('8.8.8.1')
    self.assertIn('{ 8.8.8.0, 8.8.8.2-8.8.8.3, 9.9.9.9 }',nft.call_args[0][0])
    self.assertFalse(g.blocklisted('8.8.8.1',{'rules':[]})); self.assertTrue(g.blocklisted('8.8.8.2',{'rules':[]}))
-   g.restore_set_elements({'blocklist':['8.8.8.1','9.9.9.9']}); self.assertIn('{ 9.9.9.9 }',nft.call_args[0][0])
+   g.load_tables('',g.set_elements({'blocklist':['8.8.8.1','9.9.9.9']})); self.assertIn('{ 9.9.9.9 }',nft.call_args[0][0])
    g.update_blocklist(uniq=['8.8.8.0/31']); self.assertIn('{ 8.8.8.0 }',nft.call_args[0][0])
    with self.assertRaises(ValueError): g.exempt_from_blocklist('8.8.8.2',remove=True)
    g.exempt_from_blocklist('8.8.8.1',remove=True); self.assertEqual(g.blocklist_exempt(),set())
@@ -1463,7 +1463,7 @@ class ProfileRemovalTests(unittest.TestCase):
   for l in g.render(s,'100.100.10.20').splitlines():
    if 'add @ban' in l: self.assertIn('ip saddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 0.0.0.0/8, 127.0.0.0/8, 8.8.4.4 }',l)
   with patch.object(g,'_load_persisted_set_elements',return_value={}),patch.object(g,'nft_script',return_value='') as nft:
-   g.restore_set_elements({'ban':[{'ip':'192.168.1.5','expires_at':None},{'elem':{'val':'10.0.0.9','timeout':9}},{'ip':'8.8.8.8','expires_at':None}]})
+   g.load_tables('',g.set_elements({'ban':[{'ip':'192.168.1.5','expires_at':None},{'elem':{'val':'10.0.0.9','timeout':9}},{'ip':'8.8.8.8','expires_at':None}]}))
   self.assertEqual(nft.call_args[0][0].count('8.8.8.8'),1); self.assertNotIn('192.168',nft.call_args[0][0]); self.assertNotIn('10.0.0.9',nft.call_args[0][0])
  def test_bans_only_judge_traffic_to_this_host(self):
   for l in g.render(self.state(),'100.100.10.20').splitlines():
@@ -2229,7 +2229,7 @@ class BotBehaviourTests(unittest.TestCase):
    def body(invoke,calls,cfg):
     async def go():
      await invoke.commands['allow'](i,profile='MC'); self.assertTrue(log[0].startswith('<@7> MC'))
-     await then(log[0].split(': ',1)[1].strip('<>'),invoke,i); await asyncio.sleep(.1)
+     await then(log[0].split(': ',1)[1].strip('<>'),invoke,i); await asyncio.sleep(.4)
     asyncio.run(go())
    with patch.object(sys,'stderr',io.StringIO()): self.run_bot(body,answers=answers,trust_forwarded_for=True)
    return log[1:]

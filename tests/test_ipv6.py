@@ -80,17 +80,25 @@ class Rules(unittest.TestCase):
     def test_to_v4_stays_on_this_host(self):
         s = state('to-v4'); inp = table(s, chain='input'); out = table(s, chain='output')
         self.assertNotIn('dnat to [fd00::10]', table(s)); self.assertIn(f'dnat to [{RELAY}]:61001', table(s)); self.assertEqual(table(s, chain='postrouting'), [])
-        self.assertEqual(out[-1], '  oifname != "lo" tcp sport 61001 counter drop')
+        self.assertEqual(out[-1], f'  oifname != "lo" ip6 saddr {RELAY} counter drop')
         for listed in ('ip6 daddr & ffff:ffff:ffff:ffff:: @ban', 'ip6 daddr @blocklist'): self.assertIn(f'tcp sport 61001 {listed} counter drop', '\n'.join(out[:2]))
         # At boot the relay may already run: its port is closed there too, whether the rule is ON or not.
         for on in (True, False):
             s['rules'][0]['enabled'] = on; self.assertIn('  iifname != "lo" tcp dport 61001 counter drop', table(s, chain='input', guard_only=True))
-            self.assertEqual(table(s, chain='output', guard_only=True), ['  oifname != "lo" tcp sport 61001 counter drop']); self.assertNotIn('dnat to', table(s, guard_only=True))
+            self.assertEqual(table(s, chain='output', guard_only=True), [f'  oifname != "lo" ip6 saddr {RELAY} counter drop']); self.assertNotIn('dnat to', table(s, guard_only=True))
         s['rules'][0]['enabled'] = True
         accept = max(i for i, l in enumerate(inp) if l.endswith('accept') and 'dnat' in l)
         for closed in ('  iifname != "lo" tcp dport 61001 counter drop', '  iifname != "lo" tcp dport 25565 counter drop', '  iifname != "lo" ct status dnat meta l4proto tcp ct original proto-dst 25565 counter drop'):
             self.assertLess(accept, inp.index(closed))
         self.assertEqual(g.relay_map(s), {'tcp:61001': ['192.168.1.100', 1234, RELAY]}); s['rules'][0]['enabled'] = False; self.assertEqual(g.relay_map(s), {})
+
+    def test_every_packet_needs_an_allow_that_still_runs(self):
+        for option, chains in (('on', ('forward',)), ('to-v4', ('input', 'output'))):
+            s = state(option); accepts = [l for c in chains for l in table(s, chain=c) if A in l and l.endswith('accept')]; self.assertEqual(len(accepts), 2)
+            there, bound = ('fd00::10', 1234) if option == 'on' else (RELAY, 61001)
+            for l in accepts: self.assertRegex(l, r'ip6 [sd]addr & ffff:ffff:ffff:ffff:: @allowed counter accept$'); self.assertIn(f'ct reply ip6 saddr {there} ct reply proto-src {bound} ', l)
+            fwd = '\n'.join(table(s, chain='forward'))
+            for listed in ('iifname != "tailscale0" ip6 saddr & ffff:ffff:ffff:ffff:: @ban', 'oifname != "tailscale0" ip6 daddr & ffff:ffff:ffff:ffff:: @ban', 'iifname != "tailscale0" ip6 saddr @blocklist', 'oifname != "tailscale0" ip6 daddr @blocklist'): self.assertIn(f'  {listed} counter drop', fwd)
 
     def test_the_address_of_the_relay_is_drawn_once(self):
         drawn = set()
@@ -110,6 +118,19 @@ class Rules(unittest.TestCase):
             s['relay_ip'] = 'fd00::1'; g.update_relay(s); self.assertIn('fd00::1/128', run.call_args[0][0]); capture.assert_called_once_with(['ip', '-6', 'addr', 'del', RELAY + '/128', 'dev', 'lo'])
             capture.reset_mock(); s['rules'][0]['enabled'] = False; g.update_relay(s)
             self.assertEqual(capture.call_args_list[0][0][0], ['ip', '-6', 'addr', 'del', 'fd00::1/128', 'dev', 'lo']); self.assertFalse(g.RELAY_FILE.exists())
+
+    def test_a_lost_file_does_not_keep_the_relay(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g, 'RELAY_FILE', Path(tmp)/'run'/'relay.json'), patch.object(g, 'relay_running', return_value=True), \
+             patch.object(g, 'init_system', return_value='systemd'), patch.object(g, 'capture', return_value=(0, '')) as capture:
+            s = state('to-v4'); s['rules'][0]['enabled'] = False; self.assertTrue(g.update_relay(s)); calls = [c[0][0] for c in capture.call_args_list]
+            self.assertEqual(calls, [['ip', '-6', 'addr', 'del', RELAY + '/128', 'dev', 'lo'], ['systemctl', 'stop', '--no-block', 'game-share-relay.service']]); self.assertFalse(g.RELAY_FILE.exists())
+            capture.reset_mock(); s = state('off'); del s['relay_ip']; self.assertTrue(g.update_relay(s)); capture.assert_not_called()
+
+    def test_openrc_takes_a_killed_relay_for_started(self):
+        for status, zapped in ((64, True), (32, True), (3, False)):
+            with self.subTest(status), tempfile.TemporaryDirectory() as tmp, patch.object(g, 'RELAY_FILE', Path(tmp)/'run'/'relay.json'), patch.object(g, 'init_system', return_value='openrc'), \
+                 patch.object(g, 'run'), patch.object(g, 'capture', lambda argv: calls.append(argv[-1]) or (status if argv[-1] == 'status' else 0, '')):
+                calls = []; self.assertTrue(g.update_relay(state('to-v4'))); self.assertEqual([x for x in calls if x != 'status'], ['zap', 'start'] if zapped else ['start'])
 
     def test_modes(self):
         for option in ('on', 'to-v4'):
@@ -220,12 +241,22 @@ class Lists(unittest.TestCase):
                     ('ip', 'blocklist'): ['9.9.9.9'], ('ip6', 'blocklist'): [{'prefix': {'addr': '2600:c::', 'len': 32}}, {'range': ['2600:d::1', '2600:d::3']}]}[family, name]
             return argparse.Namespace(stdout=json.dumps({'nftables': [{'set': {'family': family, 'name': name, 'elem': elem}}]}))
         with patch.object(g.subprocess, 'run', nft): saved = g.dump_set_elements()
-        g.restore_set_elements(saved); text = ''.join(self.sent)
+        g.load_tables('',g.set_elements(saved)); text = ''.join(self.sent)
         self.assertRegex(text, r'add element ip \S+ ban \{ 8.8.8.8 timeout \d+s \}'); self.assertRegex(text, r'add element ip6 \S+ ban \{ 2600:a:0:1:: timeout \d+s, 2600:b:: \}')
         self.assertIn('blocklist { 2600:c::/32, 2600:d::1-2600:d::3 }', text)
         # After a reboot the sets are empty; one family missing must not cost the other.
-        self.sent.clear(); g.restore_set_elements({'ban': ['8.8.4.4'], 'blocklist': []}); text = ''.join(self.sent)
+        self.sent.clear(); g.load_tables('',g.set_elements({'ban': ['8.8.4.4'], 'blocklist': []})); text = ''.join(self.sent)
         self.assertIn('8.8.4.4', text); self.assertNotIn('8.8.8.8', text); self.assertIn('2600:a:0:1::', text); self.assertIn('2600:c::/32', text)
+
+    def test_tables_and_sets_are_loaded_together(self):
+        with patch.object(g, 'run') as run:
+            g.load_tables('TABLES\n', {'ban': 'BAN\n', 'blocklist': 'LIST\n'}); self.assertEqual(self.sent, ['TABLES\nBAN\nLIST\n']); run.assert_not_called()
+            # A set that does not load: the tables all the same, and the other set.
+            seen = []
+            with patch.object(g, 'nft_script', lambda text, timeout=60: seen.append(text) or ('bad' if 'BAN' in text else '')), redirect_stderr(io.StringIO()) as err:
+                g.load_tables('TABLES\n', {'ban': 'BAN\n', 'blocklist': 'LIST\n'})
+            run.assert_called_once_with(['nft', '-f', '-'], 'TABLES\n'); self.assertEqual(seen[1:], ['BAN\n', 'LIST\n']); self.assertIn('could not restore the ban set', err.getvalue()); self.assertNotIn('blocklist', err.getvalue())
+            run.reset_mock(); g.load_tables('TABLES\n', {}); run.assert_called_once()
 
     def test_damaged_entries(self):
         (g.DIR/g.BAN_ELEMENTS_FILE).write_text(json.dumps({'ban': [A, '2600:a::5', {'ip': 'x::'}], 'blocklist': ['2600:c::/32', '2600::/129', 'fe80', ':', '2600::5-2600::1', '1:2-3.4']}))
@@ -314,6 +345,18 @@ class Commands(unittest.TestCase):
                 err = self.run_main(['ipv6', 'MC', *argv], s, inspect_value=live_for(s, TS), config_text=config)[1]['stderr']
                 self.assertIn(note, err) if note else self.assertNotIn('NOTE', err)
 
+    def test_the_command_takes_the_address_from_the_config(self):
+        for top in ({}, {'default_target6': 'fd00::99'}):
+            s = state('off'); config = json.dumps({**top, 'profiles': {'MC': {'preset': 'minecraft-java', 'ipv6': 'on', 'target6': 'fd00::10'}}})
+            out = self.run_main(['ipv6', 'MC', 'on'], s, inspect_value=live_for(s, TS), config_text=config)[1]
+            self.assertEqual(out['s']['rules'][0]['target6'], 'fd00::10'); self.assertNotIn('NOTE', out['stderr'])
+
+    def test_block_lists_an_ipv6_network_as_it_is(self):
+        with patch.object(g, 'permanently_banned', return_value={'9.9.9.9': 1}), patch.object(g, 'permanent_list', return_value={'2600:1234::/32': 'manual', '8.8.8.8/32': 'manual'}), patch.object(g, 'print', create=True) as shown:
+            self.run_main(['block'], state(), inspect_value=None)
+        out = '\n'.join(c[0][0] for c in shown.call_args_list)
+        self.assertIn('2600:1234::/32  manual', out); self.assertIn('8.8.8.8  manual', out)
+
     def test_unban_names_a_mistyped_address(self):
         with self.assertRaisesRegex(ValueError, "invalid IP address: 'xyz'"): g.unban_ip('xyz')
 
@@ -342,12 +385,17 @@ class Commands(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as err: r = g.retarget(s, 'MC', '192.168.1.7', {})['rules'][0]
         self.assertEqual((r['target'], r['target6']), ('192.168.1.7', 'fd00::10')); self.assertIn('still goes to fd00::10', err.getvalue())
         self.assertEqual(g.retarget(s, 'MC', '192.168.1.7', {}, 'fd00::9')['rules'][0]['target6'], 'fd00::9')
+        for config in ({}, {'default_target': '192.168.1.99'}):  # the new IPv6 address alone: IPv4 stays where it is
+            r = g.retarget(s, 'MC', None, config, 'fd00::9')['rules'][0]; self.assertEqual((r['target'], r['target6']), (s['rules'][0]['target'], 'fd00::9'))
+            out = self.run_main(['retarget', 'MC', '--target6', 'fd00::9'], copy.deepcopy(s), inspect_value=live_for(s, TS), config_text=json.dumps(config))[1]['s']['rules'][0]
+            self.assertEqual((out['target'], out['target6']), (s['rules'][0]['target'], 'fd00::9'))
+        with self.assertRaisesRegex(ValueError, '--target'): g.retarget(s, 'MC', None, {})
         with self.assertRaisesRegex(ValueError, 'no use'): g.retarget(state('off', enabled=False), 'MC', '192.168.1.7', {}, 'fd00::9')
 
     def test_ipv6_trouble_does_not_stop_ipv4(self):
         s = state()
         with patch.object(g, 'check_routes'), patch.object(g, 'check_routes6', lambda rules, s: ['no route'] if rules else []), patch.object(g, 'checked_batch', return_value=''), \
-             patch.object(g, 'save') as save, patch.object(g, 'dump_set_elements', return_value={}), patch.object(g, 'run'), patch.object(g, 'restore_set_elements'), patch.object(g, 'update_relay'):
+             patch.object(g, 'save') as save, patch.object(g, 'dump_set_elements', return_value={}), patch.object(g, 'run'), patch.object(g, 'set_elements', return_value={}), patch.object(g, 'update_relay'):
             with redirect_stderr(io.StringIO()) as err: g.commit(s, TS, None, before6={1: g.rule_state6(s['rules'][0])})
             self.assertIn('no route', err.getvalue()); save.assert_called_once(); save.reset_mock()
             with self.assertRaisesRegex(RuntimeError, 'Nothing was changed'): g.commit(s, TS, None, before6={1: (False, 'on', 'fd00::10')})
@@ -356,7 +404,7 @@ class Commands(unittest.TestCase):
     def test_full_disk(self):
         s = state()
         with patch.object(g, 'check_routes'), patch.object(g, 'check_routes6', return_value=[]), patch.object(g, 'checked_batch', return_value='X'), patch.object(g, 'save', side_effect=OSError(28, 'full')), \
-             patch.object(g, 'dump_set_elements', return_value={}), patch.object(g, 'run') as run, patch.object(g, 'restore_set_elements'), patch.object(g, 'update_relay'):
+             patch.object(g, 'dump_set_elements', return_value={}), patch.object(g, 'run') as run, patch.object(g, 'set_elements', return_value={}), patch.object(g, 'update_relay'):
             with self.assertRaisesRegex(RuntimeError, 'Nothing was changed'): g.commit(s, TS, None)
             run.assert_not_called()
             with tempfile.TemporaryDirectory() as tmp, patch.object(g, 'DB', Path(tmp)/'rules.json'):
@@ -392,6 +440,8 @@ class Relay(unittest.TestCase):
     def test_tcp_and_udp(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o755); path = Path(tmp)/'relay.json'
+            free = [socket.create_server(('::1', 0), family=socket.AF_INET6) for _ in range(3)]; P1, P2, P3 = (x.getsockname()[1] for x in free)
+            for x in free: x.close()
             tcp = socket.create_server(('127.0.0.1', 0)); udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp.bind(('127.0.0.1', 0))
             def echo():
                 while True:
@@ -402,25 +452,25 @@ class Relay(unittest.TestCase):
                 while True: d, a = udp.recvfrom(65535); udp.sendto(d + b'!', a)
             for f in (echo, echo_udp): threading.Thread(target=f, daemon=True).start()
             write = lambda x: (path.write_text(json.dumps({k: [*v, '::1'] for k, v in x.items()})), path.chmod(0o644))
-            write({'tcp:64001': list(tcp.getsockname()), 'udp:64001': list(udp.getsockname()), 'tcp:64002': ['127.0.0.1', 1]})
+            write({'tcp:%d' % P1: list(tcp.getsockname()), 'udp:%d' % P1: list(udp.getsockname()), 'tcp:%d' % P2: ['127.0.0.1', 1]})
             code = f"import importlib.machinery as m; g=m.SourceFileLoader('g',{str(base.ROOT/'game-share')!r}).load_module(); g.run_relay({str(path)!r})"
             p = subprocess.Popen([sys.executable, '-B', '-W', 'ignore', '-c', code], stderr=subprocess.PIPE, text=True); self.addCleanup(p.stderr.close); self.addCleanup(p.wait); self.addCleanup(p.kill)
             for _ in range(100):
-                try: c = socket.create_connection(('::1', 64001), 5); break
+                try: c = socket.create_connection(('::1', P1), 5); break
                 except OSError: time.sleep(0.1)
             data = os.urandom(300000); c.sendall(data); c.shutdown(socket.SHUT_WR); got = b''
             while x := c.recv(65536): got += x
             self.assertEqual(got, data[::-1]); c.close()
-            u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); self.addCleanup(u.close); u.settimeout(5); u.connect(('::1', 64001))
+            u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); self.addCleanup(u.close); u.settimeout(5); u.connect(('::1', P1))
             for size in (0, 1, 1200, 9000): u.send(b'x'*size); self.assertEqual(u.recv(65535), b'x'*size + b'!')
-            with socket.create_connection(('::1', 64002), 5) as bad: self.assertEqual(bad.recv(1), b'')  # server down: closed, not hanging
+            with socket.create_connection(('::1', P2), 5) as bad: self.assertEqual(bad.recv(1), b'')  # server down: closed, not hanging
             # The port is taken away: both sides end at once, even if the server ignores a half close.
-            fds = lambda: len(os.listdir(f'/proc/{p.pid}/fd')); write({'tcp:64001': list(tcp.getsockname())}); time.sleep(1); before = fds()
-            deaf = socket.create_server(('127.0.0.1', 0)); write({'tcp:64003': list(deaf.getsockname()), 'tcp:64001': list(tcp.getsockname())}); time.sleep(1)
-            c = socket.create_connection(('::1', 64003), 5); c.sendall(b'x'); held = deaf.accept()[0]; held.settimeout(5); self.assertEqual(held.recv(9), b'x')
-            write({'tcp:64001': list(tcp.getsockname())}); time.sleep(1); self.assertEqual(fds(), before); write({}); time.sleep(1); deaf.close(); held.close(); c.close()
-            self.assertRaises(OSError, socket.create_connection, ('::1', 64001), 5)
-            write({'tcp:64001': list(tcp.getsockname())}); time.sleep(1); socket.create_connection(('::1', 64001), 5).close()
+            fds = lambda: len(os.listdir(f'/proc/{p.pid}/fd')); write({'tcp:%d' % P1: list(tcp.getsockname())}); time.sleep(1); before = fds()
+            deaf = socket.create_server(('127.0.0.1', 0)); write({'tcp:%d' % P3: list(deaf.getsockname()), 'tcp:%d' % P1: list(tcp.getsockname())}); time.sleep(1)
+            c = socket.create_connection(('::1', P3), 5); c.sendall(b'x'); held = deaf.accept()[0]; held.settimeout(5); self.assertEqual(held.recv(9), b'x')
+            write({'tcp:%d' % P1: list(tcp.getsockname())}); time.sleep(1); self.assertEqual(fds(), before); write({}); time.sleep(1); deaf.close(); held.close(); c.close()
+            self.assertRaises(OSError, socket.create_connection, ('::1', P1), 5)
+            write({'tcp:%d' % P1: list(tcp.getsockname())}); time.sleep(1); socket.create_connection(('::1', P1), 5).close()
 
 
 class Bot(base.BotHttpTests):
@@ -519,6 +569,58 @@ class Bot(base.BotHttpTests):
         for left, refused in ((900, True), (-5, False)):  # after a restart of the bot
             self.with_bot(lambda invoke, calls, cfg: self.assertEqual('あと15分' in invoke('allow', profile='MC'), refused), saved={'tokens': {}, 'revoked': {'7': time.time() + left}})
         for bad in ([1], {'7': 'x'}, 5): self.with_bot(lambda invoke, calls, cfg: self.assertIn('?token=', invoke('allow', profile='MC')), saved={'tokens': {}, 'revoked': bad})
+
+    @staticmethod
+    def grant(*ips, **more): return {'ip': ips[0], 'ips': list(ips), 'issued': 1, 'expires': 2**40, **more}
+    def during_revoke(self, start, then):
+        """Runs then() while the helper call of the first revoke hangs."""
+        begun, go, real = threading.Event(), threading.Event(), g.subprocess.run
+        def slow(argv, **kw):
+            if json.loads(kw['input'])['op'] == 'revoke' and not begun.is_set(): begun.set(); go.wait(9)
+            return real(argv, **kw)
+        with patch.object(g.subprocess, 'run', slow):
+            t = threading.Thread(target=start); t.start(); self.assertTrue(begun.wait(5))
+            try: then()
+            finally: go.set(); t.join()
+
+    def test_after_a_revoke_no_link_whatever_was_allowed(self):
+        import types
+        for revoke in (True, False):  # only the address it was opened from: the other one is not known, and not banned
+            def body(invoke, calls, cfg):
+                self.ask(self.link(invoke), self.V6, b'ip=')
+                invoke('revoke', user=types.SimpleNamespace(id=7, mention='x')) if revoke else invoke('unallow')
+                self.assertEqual('あと60分' in invoke('allow', profile='MC'), revoke)
+            self.with_bot(body)
+
+    def test_no_link_while_a_revoke_is_running(self):
+        import types
+        def body(invoke, calls, cfg):
+            self.during_revoke(lambda: invoke('revoke', user=types.SimpleNamespace(id=7, mention='x')), lambda: self.assertIn('あと60分', invoke('allow', profile='MC')))
+        self.with_bot(body, saved={'tokens': {}, 'granted': {'7:MC': self.grant('9.9.9.9'), '7:PW': self.grant('8.8.4.4', reported='8.8.4.4')}})
+
+    def test_a_link_handed_out_just_before_a_revoke_is_dead(self):
+        kept = {}
+        def first(invoke, calls, cfg): kept['url'] = self.link(invoke); kept['saved'] = json.loads((cfg.parent/'bot-tokens.json').read_text())
+        self.with_bot(first)
+        for revoked, code in ({}, 200), ({'7': time.time() + 900}, 403):
+            def second(invoke, calls, cfg):
+                base_url = self.link(lambda name, **kw: invoke(name, uid=8, **kw)).split('/', 3)[:3]
+                self.assertEqual(self.ask('/'.join([*base_url, kept['url'].split('/', 3)[3]]), '9.9.9.9', b'')[0], code); self.assertEqual(self.allowed(calls), ['9.9.9.9'] if code == 200 else [])
+            self.with_bot(second, saved={**kept['saved'], 'revoked': revoked})
+
+    def test_what_is_allowed_during_unallow_is_not_forgotten(self):
+        def body(invoke, calls, cfg):
+            self.during_revoke(lambda: invoke('unallow'), lambda: self.assertEqual(self.ask(self.link(invoke), '9.9.9.10', b'')[0], 200))
+            self.assertEqual(json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']['7:MC']['ip'], '9.9.9.10')
+        self.with_bot(body, ipv6='off', saved={'tokens': {}, 'granted': {'7:MC': self.grant('9.9.9.9')}})
+
+    def test_naming_the_address_of_someone_else_does_not_cut_them_off(self):
+        import types
+        def body(invoke, calls, cfg):
+            invoke('revoke', user=types.SimpleNamespace(id=7, mention='x')); self.assertEqual([c['ip'] for c in calls if c['op'] == 'revoke'], left)
+            self.assertEqual(list(json.loads((cfg.parent/'bot-tokens.json').read_text())['granted']), ['8:MC'])
+        for reported, left in (({'reported': '9.9.9.9'}, [A]), ({}, ['9.9.9.9', A])):  # one it was seen with ends for everybody
+            self.with_bot(body, saved={'tokens': {}, 'granted': {'7:MC': self.grant('9.9.9.9', A, **reported), '8:MC': self.grant('9.9.9.9')}})
 
     def test_profile_that_is_off_is_mentioned(self):
         def body(invoke, calls, cfg):
