@@ -1913,12 +1913,11 @@ def exempt_from_blocklist(ip, remove=False):
         saved['blocklist'] = left; _persist_set_elements(saved)
     return ip
 
-def dump_set_elements():
-    """{name: elements} of the ban and blocklist sets, both families together.
-    A name is missing if its IPv4 set could not be read."""
+def read_sets(names):
+    """{(family, name): elements} of the sets that could be read."""
     found = {}
     for family in ('ip','ip6'):
-        for name in ('ban','blocklist'):
+        for name in names:
             try:
                 r = subprocess.run(['nft','-j','list','set',family,TABLE,name],
                                    capture_output=True, text=True, timeout=30, check=False)
@@ -1929,6 +1928,12 @@ def dump_set_elements():
                         found[family, name] = [_source_element(e) for e in st.get('elem') or []] if (family, name) == ('ip6','ban') else st.get('elem') or []
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
+    return found
+
+def dump_set_elements():
+    """{name: elements} of the ban and blocklist sets, both families together.
+    A name is missing if its IPv4 set could not be read."""
+    found = read_sets(('ban','blocklist'))
     if any(found.values()):
         # An empty kernel set must not wipe the saved copy of that set.
         kept = _load_persisted_set_elements()
@@ -1941,12 +1946,17 @@ def _source_element(e):
     if isinstance(e, dict): return {'elem': {**e['elem'], 'val': e['elem']['val'] + '/64'}}
     return e + '/64'
 
-def set_elements(saved, now=None, s=None):
-    """{name: nft commands} that fill the ban and blocklist sets of new tables."""
+def set_elements(saved, now=None, s=None, latest=False):
+    """{name: nft commands} that fill the ban and blocklist sets of new tables.
+    latest: read the bans again at the very end. Preparing a long blocklist takes
+    a while, and the kernel may ban someone in the meantime."""
     texts = {}
     now = int(time.time()) if now is None else now
     kept = _load_persisted_set_elements(now)
-    for name in ('ban','blocklist'):
+    for name in ('blocklist','ban'):
+        if latest and name == 'ban':
+            found = read_sets(('ban',))
+            if len(found) == 2: saved = {**saved, 'ban': found['ip', 'ban'] + found['ip6', 'ban']}
         live, old = (_ban_element_parts((x or {}).get(name), now) for x in (saved, kept))
         # A set that was empty in the kernel comes back from the saved copy.
         parts = [x for six in (False, True) for x in ([e for e in live if (':' in e) == six] or [e for e in old if (':' in e) == six])]
@@ -1956,7 +1966,7 @@ def set_elements(saved, now=None, s=None):
         parts = outside_of(parts, own)
         if name == 'blocklist': parts = with_permanent(parts, s) if s is not None else cut_out(parts, blocklist_exempt())
         if parts: texts[name] = _set_commands(name, parts)
-    return texts
+    return {n: texts[n] for n in ('ban','blocklist') if n in texts}
 
 
 def load_tables(data, sets):
@@ -2372,7 +2382,7 @@ def commit(s, ts, live, persist=True, check=True, guard_only=False, persist_fore
         except OSError as e: raise RuntimeError(f'saving the state failed ({e}). Nothing was changed') from e
     saved_sets = dump_set_elements()
     try:
-        load_tables(data,{} if guard_only else set_elements(saved_sets,s=s))
+        load_tables(data,{} if guard_only else set_elements(saved_sets,s=s,latest=True))
         update_relay(s)
     except (RuntimeError,OSError,subprocess.SubprocessError) as exc:
         raise RuntimeError(f'Apply failed; OLD kernel rules may still be active. Saved desired state may differ. Run list/apply; revoke sharing if stopping urgently. {exc}') from exc

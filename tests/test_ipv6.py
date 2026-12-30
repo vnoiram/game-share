@@ -248,6 +248,23 @@ class Lists(unittest.TestCase):
         self.sent.clear(); g.load_tables('',g.set_elements({'ban': ['8.8.4.4'], 'blocklist': []})); text = ''.join(self.sent)
         self.assertIn('8.8.4.4', text); self.assertNotIn('8.8.8.8', text); self.assertIn('2600:a:0:1::', text); self.assertIn('2600:c::/32', text)
 
+    def test_a_ban_added_while_a_redraw_is_prepared_is_kept(self):
+        def nft(argv, **kw):
+            family, name = argv[4], argv[6]; reads.append((family, name))
+            late = reads.count((family, name)) > 1
+            if late and family == broken: return argparse.Namespace(stdout='')
+            elem = [] if name == 'blocklist' else {'ip': ['8.8.8.8'] + ['8.8.4.4'] * late, 'ip6': ['2600:a:0:1::'] + ['2600:b::'] * late}[family]
+            return argparse.Namespace(stdout=json.dumps({'nftables': [{'set': {'family': family, 'name': name, 'elem': elem}}]}))
+        for broken, late in ((None, True), ('ip6', False)):
+            reads = []
+            with patch.object(g.subprocess, 'run', nft), patch.object(g, 'checked_batch', return_value='TABLES\n'), patch.object(g, 'save'), patch.object(g, 'update_relay'), \
+                 patch.object(g, 'load_tables') as load, patch.object(g, 'with_permanent', side_effect=lambda parts, s: reads.append('blocklist ready') or parts):
+                g.commit({'rules': []}, '100.64.0.1', None, check=False)
+            ban = load.call_args[0][1]['ban']
+            self.assertIn('8.8.8.8', ban); self.assertIn('2600:a:0:1::', ban)  # a failed second read keeps the first
+            self.assertEqual(('8.8.4.4' in ban, '2600:b::' in ban), (late, late))
+            self.assertEqual(reads[-3:], ['blocklist ready', ('ip', 'ban'), ('ip6', 'ban')])
+
     def test_tables_and_sets_are_loaded_together(self):
         with patch.object(g, 'run') as run:
             g.load_tables('TABLES\n', {'ban': 'BAN\n', 'blocklist': 'LIST\n'}); self.assertEqual(self.sent, ['TABLES\nBAN\nLIST\n']); run.assert_not_called()
